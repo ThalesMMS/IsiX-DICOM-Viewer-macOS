@@ -687,6 +687,7 @@ import IsiXStorage
             waitForImports: { deadline in IncomingImportGate.shared.waitUntilIdle(before: deadline) },
             end: { [unowned self] in self.endQuitting() },
             reply: { terminate in NSApp.reply(toApplicationShouldTerminate: terminate) },
+            drawsImages: { draws in ImageDrawingPause.set(!draws) },
             fromMainRunLoop: { body in onMainRunLoop(body) },
             log: { message in NSLog("******** %@", message as NSString) }))
     }

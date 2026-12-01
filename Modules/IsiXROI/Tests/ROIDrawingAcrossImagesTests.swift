@@ -1,0 +1,72 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
+import Testing
+@testable import IsiXROI
+
+struct ROIDrawingAcrossImagesTests {
+
+    private let axial: [Double] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    private let coronal: [Double] = [1, 0, 0, 0, 0, -1, 0, 1, 0]
+
+    private func grid(width: Int = 512, height: Int = 512, spacing: Double = 0.7,
+                      originX: Double = -180, originY: Double = -200, orientation: [Double]? = nil) -> ROIEditingSession.ImageGrid {
+        .init(width: width, height: height, spacingX: spacing, spacingY: spacing,
+              originX: originX, originY: originY, orientation: orientation ?? axial)
+    }
+
+    private func drawn(_ type: Int, mode: Int = ROISelection.drawing, aliased: Bool = false, betweenSlices: Bool = false) -> ROIEditingSession.DrawnROI {
+        .init(mode: mode, type: type, aliased: aliased, betweenSlices: betweenSlices)
+    }
+
+    @Test func aPolygonOrAnAngleBeingDrawnGoesWithTheImage() {
+        for type in [10, 11, 12] {
+            #expect(ROIEditingSession.carriesDrawnROI(drawn(type), from: grid(), to: grid(), sameSeries: true))
+        }
+    }
+
+    @Test func onlyAROIStillBeingDrawnGoes() {
+        for mode in [ROISelection.sleep, ROISelection.selected, ROISelection.selectedModify] {
+            #expect(!ROIEditingSession.carriesDrawnROI(drawn(10, mode: mode), from: grid(), to: grid(), sameSeries: true))
+        }
+    }
+
+    @Test func theROIsDrawnWhileDraggingStay() {
+        // Length, rectangle, oval, pencil, 2D point.
+        for type in [5, 6, 9, 15, 19] {
+            #expect(!ROIEditingSession.carriesDrawnROI(drawn(type), from: grid(), to: grid(), sameSeries: true))
+        }
+    }
+
+    @Test func anAliasOrALengthThroughTheVolumeIsLeftToItsOwnRules() {
+        #expect(!ROIEditingSession.carriesDrawnROI(drawn(10, aliased: true), from: grid(), to: grid(), sameSeries: true))
+        #expect(!ROIEditingSession.carriesDrawnROI(drawn(10, betweenSlices: true), from: grid(), to: grid(), sameSeries: true))
+    }
+
+    @Test func anotherSeriesFinishesTheROI() {
+        #expect(!ROIEditingSession.carriesDrawnROI(drawn(10), from: grid(), to: grid(), sameSeries: false))
+    }
+
+    @Test func pixelsThatMeanAnotherPlaceFinishTheROI() {
+        let here = grid()
+        for there in [grid(width: 256), grid(height: 400), grid(spacing: 0.8), grid(originX: -179), grid(originY: -150),
+                      grid(orientation: coronal), grid(orientation: [1, 0, 0])] {
+            #expect(!ROIEditingSession.carriesDrawnROI(drawn(10), from: here, to: there, sameSeries: true))
+        }
+    }
+
+    @Test func theRoundingOfTheFilesIsTheSamePlace() {
+        #expect(ROIEditingSession.carriesDrawnROI(drawn(10), from: grid(), to: grid(spacing: 0.7 + 1e-8, originX: -180.0004),
+                                                  sameSeries: true))
+        // A plane turned less than about 8° is parallel, as the contour join takes it.
+        let tilted: [Double] = [1, 0, 0, 0, 0.995, -0.0998, 0, 0.0998, 0.995]
+        #expect(ROIEditingSession.carriesDrawnROI(drawn(10), from: grid(), to: grid(orientation: tilted), sameSeries: true))
+    }
+}

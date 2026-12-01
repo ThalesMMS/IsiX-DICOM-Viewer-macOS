@@ -72,7 +72,8 @@ else:
     swift_draw = read('Horos/Sources/DCMView+Drawing.swift')
     swift_draw = swift_draw[swift_draw.index('    open override func draw(_ r: NSRect) {'):]
     first = swift_draw[swift_draw.index('{')+1:].strip().split('\n', 1)[0].strip()
-    assert first == 'if !self.drawing { return }', first
+    # A view also draws nothing while the application quits (test-orderly-quit.py).
+    assert first == 'if !self.drawing || ImageDrawingPause.isOn { return }', first
     # The same guard, in the Objective-C of the double below.
     guard = 'if( drawing == NO) return;'
 if '- (void)windowWillClose:(NSNotification *)notification' not in viewer:

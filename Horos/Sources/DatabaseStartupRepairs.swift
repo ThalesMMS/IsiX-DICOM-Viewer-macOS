@@ -40,6 +40,7 @@
 import AppKit
 import CoreData
 import Foundation
+import IsiXDatabase
 import IsiXDICOMFile
 import IsiXImaging
 
@@ -296,6 +297,74 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
                 DicomDatabaseObjC.log(exception, stack: true, "+[DicomDatabase repairFabricatedPatientIdentifiersInContext:]")
             }
         }
+    }
+
+    // MARK: - Dates of birth
+
+    // A study stores its patient's date of birth as an instant: midnight of that
+    // day where the computer was when the file was read. Where the computer is
+    // now, further west, the same instant is the evening before, and the list,
+    // the age, a query sent to a server and a document written for the study
+    // carry the day before. The form stays, since a plugin of the former SDKs
+    // reads the stored instant. So the database's folder names the time zone
+    // its dates read right in, and a database opened in another one stores
+    // again, as midnight where the computer is now, each date that reads there
+    // as another day (StoredBirthDate, IsiXDatabase).
+
+    /// The file of the database's folder that names that time zone.
+    private static let birthDateTimeZoneFile = "BIRTH_DATE_TIME_ZONE"
+
+    /// The patients of the studies, on the queue of the database's context.
+    func repairPatients() {
+        Self.repairFabricatedPatientIdentifiers(in: database.managedObjectContext)
+        repairBirthDatesOfAnotherTimeZone()
+    }
+
+    /// Nothing is read of the studies while the folder names the time zone
+    /// the computer is in. A database that names none goes by the day each
+    /// patient identifier keeps.
+    func repairBirthDatesOfAnotherTimeZone() {
+        guard database.isLocal(), let directory = database.baseDirPath else { return }
+        let record = (directory as NSString).appendingPathComponent(Self.birthDateTimeZoneFile)
+        let current = NSTimeZone.default
+        let recorded = (try? String(contentsOfFile: record, encoding: .utf8))
+            .flatMap { TimeZone(identifier: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard recorded?.identifier != current.identifier,
+              Self.repairBirthDates(in: database.managedObjectContext, writtenIn: recorded, current: current) else { return }
+        // A folder that cannot be written is read again at the next opening.
+        try? current.identifier.write(toFile: record, atomically: true, encoding: .utf8)
+    }
+
+    /// Stores again the dates of birth that read as another day in `current`
+    /// than in `recorded`; false when they could not be read or saved, and
+    /// the time zone is then not recorded.
+    static func repairBirthDates(in context: NSManagedObjectContext!, writtenIn recorded: TimeZone?, current: TimeZone) -> Bool {
+        var done = false
+        N2ManagedObjectContextPerformAndWait(context) {
+            let request = NSFetchRequest<NSFetchRequestResult>()
+            request.entity = entityNamed("Study", context)
+            request.predicate = NSPredicate(format: "dateOfBirth != nil")
+            request.fetchBatchSize = 1000
+            do {
+                var repaired = 0
+                for case let study as DicomStudy in try context.fetch(request) {
+                    guard let stored = study.dateOfBirth,
+                          let instant = StoredBirthDate.instant(replacing: stored, identifierDay: PatientUIDRule.birthDate(inUID: study.patientUID),
+                                                                writtenIn: recorded, current: current) else { continue }
+                    study.dateOfBirth = instant
+                    repaired += 1
+                }
+                if repaired != 0 {
+                    try context.save()
+                    NSLog("---- dates of birth: %d stored again as their own day in %@ (the database read them in %@)",
+                          Int32(truncatingIfNeeded: repaired), current.identifier, recorded?.identifier ?? "no recorded time zone")
+                }
+                done = true
+            } catch {
+                NSLog("**** could not store the dates of birth again: %@", (error as NSError).localizedDescription)
+            }
+        }
+        return done
     }
 
     /// The identifier of every study made again from its patient. Reached when

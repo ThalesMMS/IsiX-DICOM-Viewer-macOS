@@ -350,6 +350,7 @@ import IsiXDICOMFile
         // description, and was filed as a study of its own: the study's own
         // values are used instead.
         var namedFromFile = false
+        var birthDateInFile: String?
         if let completePath = image?.value(forKey: "completePath") as? String,
            FileManager.default.fileExists(atPath: completePath),
            let file = try? IsiXDCMTKFile.file(atPath: completePath) {
@@ -363,6 +364,7 @@ import IsiXDICOMFile
             }
             let encoding = NSString.encoding(forDICOMCharacterSet: (encodingArray ?? ["ISO_IR 100"])[0])
             if let name = dataset.string(forTag: 0x0010_0010) { document.setValue(name, of: .patientName) }
+            birthDateInFile = dataset.string(forTag: 0x0010_0030).map { String(cString: $0) }
             if let referring = dataset.string(forTag: 0x0008_0090) {
                 document.setValue(referring, of: .referringPhysicianName)
             }
@@ -392,9 +394,14 @@ import IsiXDICOMFile
             }
         }
 
-        if let birthDate = study?.value(forKey: "dateOfBirth") {
-            document.setValue((DICOMCalendarDate.string(from: birthDate, calendarFormat: "%Y%m%d") as NSString?)?.utf8String, of: .patientBirthDate)
-        }
+        // The day of birth the study is filed under: the one the file
+        // states, else the one the study's patient identifier keeps. The
+        // study's own date is an instant, midnight where the computer was
+        // at the import; read further west it is the day before, and the
+        // report, with another patient than its study, was filed as a study
+        // of its own.
+        let birthDate = PatientUIDRule.documentBirthDate(inFile: birthDateInFile, studyUID: study?.value(forKey: "patientUID") as? String) { nil }
+        if let birthDate { document.setValue((birthDate as NSString).utf8String, of: .patientBirthDate) }
         if let sex = study?.value(forKey: "patientSex") as? NSString { document.setValue(sex.utf8String, of: .patientSex) }
         if let patientID = study?.value(forKey: "patientID") as? NSString {
             document.setValue(patientID.utf8String, of: .patientID)

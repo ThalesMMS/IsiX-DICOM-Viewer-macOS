@@ -41,6 +41,18 @@ Credits
   COPYING the GNU GPLv3 they supplement.
   Reused excerpts keep origin headers. Local changes stay attributed here.
 
+Acknowledgments from the Horos release notes
+--------------------------------------------
+
+The Horos Project thanked these contributors in the release notes that
+shipped with Horos. The acknowledgments are kept here:
+
+- Alessandro Volz (@aglv) — Horos 3.3.0: Weasis version update, build system
+  updates and support for Xcode 10; Horos 3.3.1 to 3.3.5: contributions to
+  the bug fixes, enhancements and Mojave compatibility improvements.
+- @dpatriarche — Horos 3.2.0: the 4D Player frame rate is persistently saved.
+- @air-h-128k-il — Horos 3.2.0: ROI colour rotation UI.
+
 Local notice that the donor fork's LICENSE does not carry
 ---------------------------------------------------------
 

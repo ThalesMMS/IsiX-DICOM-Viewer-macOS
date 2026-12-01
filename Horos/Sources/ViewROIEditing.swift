@@ -208,4 +208,70 @@ enum ViewROIEditing {
                                         patient: patient,
                                         onSlab: (dictionary["onSlab"] as? NSNumber)?.boolValue ?? false)
     }
+
+    // MARK: - Changing the image while drawing
+
+    /// The edition stopped before `view` shows the image at `index`, except
+    /// for the polygon or angle being drawn between two clicks when it goes
+    /// with the image (ROIEditingSession.carriesDrawnROI): that one is taken
+    /// off the list of the image it was drawn on and returned, for
+    /// `settleCurrentROI(_:kept:carried:)` to put on the image shown.
+    static func stopEditing(_ view: DCMView, beforeShowing index: Int) -> ROI? {
+        let carried = drawnROILeavingImage(view, for: index)
+        view.stopROIEditing()
+        return carried
+    }
+
+    /// Once the image's ROIs are listed: the current ROI is let go unless the
+    /// image lists it, and the ROI carried from the former image goes on this
+    /// one, still being drawn from the point the mouse is over.
+    static func settleCurrentROI(_ view: DCMView, kept: Bool, carried: ROI?) {
+        if !kept { view.horos_curROI = nil }
+        guard let roi = carried, let list = view.horos_curRoiList, let pix = view.curDCM else { return }
+        if list.indexOfObjectIdentical(to: roi) == NSNotFound {
+            list.add(roi)
+        }
+        // In front of the image's ROIs, as when it was started.
+        inputMessages(view.windowController())?.inputBringToFrontROI(roi)
+        roi.pix = pix
+        roi.curView = view
+        roi.recompute()
+        view.horos_curROI = roi
+        view.horos_drawingROI = true
+        ROIEventEmitter.changed(roi)
+    }
+
+    private static func drawnROILeavingImage(_ view: DCMView, for index: Int) -> ROI? {
+        // Most image changes have no ROI being drawn: that is asked first.
+        guard let roi = view.horos_curROI, roi.roImode == Int(ROI_drawing), view.is2DViewer(), let from = view.curDCM,
+              let pixList = view.horos_dcmPixList, pixList.count > 0, index > -1,
+              let roiLists = view.horos_dcmRoiList, let list = view.horos_curRoiList,
+              roiLists.indexOfObjectIdentical(to: list) != NSNotFound,
+              list.indexOfObjectIdentical(to: roi) != NSNotFound else { return nil }
+
+        let destination = SeriesDisplay.clampedIndex(index, count: pixList.count)
+        guard let listed = SeriesDisplay.listedIndex(destination, count: roiLists.count),
+              (roiLists.object(at: listed) as AnyObject) !== list,
+              let to = pixList.object(at: destination) as? DCMPix else { return nil }
+
+        let drawn = ROIEditingSession.DrawnROI(mode: roi.roImode, type: Int(roi.type.rawValue),
+                                               aliased: roi.isAliased, betweenSlices: roi is HorosVolumeLengthROI)
+        let sameSeries = from.seriesObj()?.objectID == to.seriesObj()?.objectID
+        guard ROIEditingSession.carriesDrawnROI(drawn, from: grid(of: from), to: grid(of: to), sameSeries: sameSeries) else {
+            return nil
+        }
+
+        list.removeObject(identicalTo: roi)
+        view.horos_curROI = nil
+        return roi
+    }
+
+    private static func grid(of pix: DCMPix) -> ROIEditingSession.ImageGrid {
+        var orientation = [Double](repeating: 0, count: 9)
+        pix.orientationDouble(&orientation)
+        let origin = DCMPix.originCorrected(accordingToOrientation: pix)
+        return ROIEditingSession.ImageGrid(width: Int(pix.pwidth), height: Int(pix.pheight),
+                                           spacingX: Double(pix.pixelSpacingX), spacingY: Double(pix.pixelSpacingY),
+                                           originX: Double(origin.x), originY: Double(origin.y), orientation: orientation)
+    }
 }

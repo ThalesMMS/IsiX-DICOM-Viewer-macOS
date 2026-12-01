@@ -69,6 +69,12 @@ for text, label in ((notice, 'NOTICE'), (licenses_html, 'licenses.html')):
         if credit not in text:
             fail(label + ' omitted split compatibility credit: ' + credit)
 
+# The contributors the Horos release notes thanked stay acknowledged.
+for text, label in ((notice, 'NOTICE'), (licenses_html, 'licenses.html')):
+    for credit in ('Alessandro Volz', '@aglv', '@dpatriarche', '@air-h-128k-il'):
+        if credit not in text:
+            fail(label + ' omitted a Horos release notes acknowledgment: ' + credit)
+
 # The shipped provenance records are verified offline, without internal docs.
 import json
 manifest = json.loads((root / 'Horos/Sources/ThirdParty/Libarchive/UPSTREAM.json').read_text())

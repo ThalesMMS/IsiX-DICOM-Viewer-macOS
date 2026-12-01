@@ -78,4 +78,37 @@ public enum PatientUIDRule {
         ImportedText.clean(joined)
         return joined.uppercased
     }
+
+    /// The date of birth an identifier ends with, as YYYYMMDD: its last part,
+    /// when the date is one of the parts and the record had one. An
+    /// identifier without a date ends with the hyphen before it.
+    public static func birthDate(inUID uid: String?) -> String? {
+        guard let uid, let hyphen = uid.lastIndex(of: "-") else { return nil }
+        let last = uid[uid.index(after: hyphen)...]
+        return isCalendarDay(last) ? String(last) : nil
+    }
+
+    /// The date of birth, as YYYYMMDD, of a document the application writes
+    /// for a study: a report, annotations or windows state archived as DICOM.
+    ///
+    /// A study keeps the date as the instant of midnight where the computer
+    /// was at the import, and that instant read where the computer is now can
+    /// be the day before. A document written with that day has another
+    /// patient identifier than its study, and the import, which files by
+    /// Study Instance UID and patient identifier, makes it a study of its own.
+    /// So the day is the one a file of the study states, then the one the
+    /// study's patient identifier keeps, and the stored instant last.
+    ///
+    /// - Parameters:
+    ///   - file: the Patient's Birth Date of a file of the study, as written.
+    ///   - studyUID: the study's patient identifier.
+    ///   - stored: the stored date read where the computer is now.
+    public static func documentBirthDate(inFile file: String?, studyUID: String?, stored: () -> String?) -> String? {
+        if let stated = file?.trimmingCharacters(in: .whitespaces), isCalendarDay(stated[...]) { return stated }
+        return birthDate(inUID: studyUID) ?? stored()
+    }
+
+    private static func isCalendarDay(_ text: Substring) -> Bool {
+        text.utf8.count == 8 && text.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+    }
 }

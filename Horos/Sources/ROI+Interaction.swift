@@ -429,7 +429,9 @@ extension ROI {
             // A closed polygon is completed on its first vertex, without a duplicate of it.
             if _type == .tCPolygon && mode == ROI_drawing && _points.count >= 3 && myPoint(0).isNear(to: pt, near, viewPixelRatio) {
                 mode = ROI_selected
-            } else if !ROI.isNear(_points.lastObject, pt, near, viewPixelRatio) {
+            } else if !ROI.isNear(_points.lastObject, pt, near, viewPixelRatio)
+                        || ROIPathAcrossSlices.addsVertexOverLast(type: Int(_type.rawValue), lastVertexSlice: (_zPositions.lastObject as? NSNumber)?.int32Value,
+                                                                  clickSlice: slice) {
                 _points.add(MyPoint(point: pt))
                 _zPositions.add(NSNumber(value: slice))
                 _clickPoint = pt

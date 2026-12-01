@@ -21,6 +21,10 @@ What must stay true:
 - a second request while the questions are on screen or the stops under way
   adds nothing and is answered "cancel"; a refusal leaves the application as
   it was, able to quit later;
+- the image views stop drawing from the moment quitting is asked for, on every
+  route, and draw again only when it is called off: the viewers are closed and
+  their pixels released while AppKit, waiting for the reply, still displays
+  the views that showed them;
 - the Quit command keeps its questions where they were and has no stops of its
   own: it goes on through the same question of AppKit.
 
@@ -92,6 +96,10 @@ for stop in ('databaseIngest.stop()', '.stopListeners(before:', 'cleanupFinished
     check(lifecycle.count(stop) == 1 and stop in work, '%s is not made in one place, the stops given to OrderlyQuit' % stop)
 check('agrees: { [unowned self] asking in BrowserQuitAgreement(browser: self.browser).given(asking: asking) }' in work,
       'the questions of quitting are not those of the database window')
+check('drawsImages: { draws in ImageDrawingPause.set(!draws) }' in work,
+      'quitting does not stop the image views from drawing')
+check('if !self.drawing || ImageDrawingPause.isOn { return }' in body(source_text('DCMView+Drawing'), 'open override func draw(_ r: NSRect)'),
+      '-[DCMView drawRect:] draws while the application quits')
 check('fromMainRunLoop: { body in onMainRunLoop(body) }' in work,
       'the questions and the reply do not come from the main run loop')
 # What belongs to the termination itself stays there.
@@ -194,6 +202,8 @@ final class Record: @unchecked Sendable {
     nonisolated(unsafe) var mainServedDuringWait = false
     nonisolated(unsafe) var listenerDeadline = Date.distantPast
     nonisolated(unsafe) var replies = 0
+    /// What the image views were told, in order: false to stop drawing.
+    var draws: [Bool] = []
 
     init() {
         let record = record
@@ -234,6 +244,7 @@ final class Record: @unchecked Sendable {
                 replies += 1
                 CFRunLoopStop(CFRunLoopGetMain())
             },
+            drawsImages: { [unowned self] drawn in draws.append(drawn) },
             fromMainRunLoop: { body in onMainRunLoop(body) },
             log: { message in record.add("log: " + message) }))
     }
@@ -258,6 +269,7 @@ do { // a quit Apple event of a person: the Dock, a script
     expect(scenario.quit.request(.person) == .later, "an Apple event quit is not answered later")
     expect(scenario.record.all.isEmpty, "something is done inside AppKit's question: \(scenario.record.all)")
     expect(scenario.quit.request(.person) == .cancel, "a second request before the questions is not cancelled")
+    expect(scenario.draws == [false], "the image views still draw while AppKit waits for the reply: \(scenario.draws)")
     scenario.serveUntilReply()
     expect(scenario.record.all == ["ask"] + stops, "Apple event route: \(scenario.record.all)")
     expect(!scenario.waitsOnMain, "a wait ran on the main thread")
@@ -265,6 +277,7 @@ do { // a quit Apple event of a person: the Dock, a script
     expect(scenario.answersWhileStopping == [.cancel, .cancel], "a request while stopping was not cancelled: \(scenario.answersWhileStopping)")
     expect(!scenario.agreedWhileStopping, "the Quit command asked again while stopping")
     expect(scenario.quit.phase == .stopped, "not stopped after the reply")
+    expect(scenario.draws == [false], "the image views were told to draw again by a quit that went on: \(scenario.draws)")
     expect(scenario.quit.request(.person) == .now, "once stopped, AppKit is not told to terminate now")
     expect(scenario.listenerDeadline.timeIntervalSince(start) > 9 && scenario.listenerDeadline.timeIntervalSince(start) < 11,
            "the listeners do not get ten seconds on a person's quit")
@@ -285,10 +298,12 @@ do { // the Quit command: asked from the menu, then the same stops, not asked ag
     let scenario = Scenario()
     expect(scenario.quit.agreeNow(), "the Quit command was refused")
     expect(scenario.record.all == ["ask"], "the Quit command did not ask at once")
+    expect(scenario.draws == [false], "the image views draw after the Quit command closed the viewers: \(scenario.draws)")
     expect(!scenario.quit.agreeNow(), "the Quit command asked twice")
     expect(scenario.quit.request(.person) == .later, "the Quit command is not answered later")
     scenario.serveUntilReply()
     expect(scenario.record.all == ["ask"] + stops, "Quit command route: \(scenario.record.all)")
+    expect(scenario.draws == [false], "Quit command route, image views: \(scenario.draws)")
 }
 
 do { // asked elsewhere (the installation of an update), and an agreement AppKit never used
@@ -296,11 +311,13 @@ do { // asked elsewhere (the installation of an update), and an agreement AppKit
     scenario.quit.agree()
     scenario.quit.withdrawAgreement()
     expect(scenario.quit.phase == .idle, "an agreement AppKit did not use stays")
+    expect(scenario.draws == [false, true], "the image views stay stopped after an agreement AppKit did not use: \(scenario.draws)")
     scenario.quit.agree()
     expect(scenario.quit.request(.person) == .later, "an agreed quit is not answered later")
     scenario.quit.withdrawAgreement()
     scenario.serveUntilReply()
     expect(scenario.record.all == stops, "agreed route: \(scenario.record.all)")
+    expect(scenario.draws == [false, true, false], "agreed route, image views: \(scenario.draws)")
 }
 
 do { // a refusal: no stop, and quitting stays possible
@@ -310,6 +327,7 @@ do { // a refusal: no stop, and quitting stays possible
     scenario.serveUntilReply()
     expect(scenario.record.all == ["ask", "reply no"], "refusal: \(scenario.record.all)")
     expect(scenario.quit.phase == .idle, "a refusal does not leave the application as it was")
+    expect(scenario.draws == [false, true], "the image views do not draw again after a refusal: \(scenario.draws)")
     expect(!scenario.quit.agreeNow(), "the Quit command went on after a refusal")
     scenario.agreement = true
     expect(scenario.quit.request(.person) == .later, "no quit after a refusal")

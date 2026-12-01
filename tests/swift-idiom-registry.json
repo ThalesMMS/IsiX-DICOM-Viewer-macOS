@@ -561,7 +561,7 @@
   "Horos/Sources/ROI+Drawing.swift": {"force_cast": 2, "ns_collection": 1, "objc_exception": 1},
   "Horos/Sources/ROI+Geometry.swift": {"force_cast": 12, "ns_collection": 26},
   "Horos/Sources/ROI+Interaction.swift": {"force_cast": 2, "ns_collection": 3, "objc_exception": 1},
-  "Horos/Sources/ROI+Label.swift": {"force_cast": 7, "ns_collection": 8},
+  "Horos/Sources/ROI+Label.swift": {"force_cast": 4, "ns_collection": 8},
   "Horos/Sources/ROI+View.swift": {"ns_collection": 3},
   "Horos/Sources/ROI.swift": {"nonisolated_unsafe": 6, "notification_post": 3, "ns_collection": 28},
   "Horos/Sources/ROIArchiveFormat.swift": {"ns_collection": 1},

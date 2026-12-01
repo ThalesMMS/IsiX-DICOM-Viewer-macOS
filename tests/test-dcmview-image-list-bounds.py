@@ -122,6 +122,11 @@ struct StackNavigation { var current = -1 }
 final class ViewerMessages { func viewerFactorPET2SUV() -> Float { 1 } }
 func viewerMessages(_ controller: Any?) -> ViewerMessages? { nil }
 enum ViewerThickSlab { @MainActor static func imageChanged(in view: DCMView) {} }
+// The ROI being drawn carried to the next image: test-drawn-roi-follows-image.py checks it.
+@MainActor enum ViewROIEditing {
+    static func stopEditing(_ view: DCMView, beforeShowing index: Int) -> ROI? { view.stopROIEditing(); return nil }
+    static func settleCurrentROI(_ view: DCMView, kept: Bool, carried: ROI?) { if !kept { view.horos_curROI = nil } }
+}
 extension Notification.Name { static let OsirixDCMViewIndexChanged = Notification.Name("OsirixDCMViewIndexChanged") }
 
 /// The members of the view the methods use.

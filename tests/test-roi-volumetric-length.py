@@ -49,7 +49,8 @@ view_editing=source_text('ViewROIEditing')
 # here from the arguments, where the driver turns it off and on again.
 choice='    static var twoClickLength: Bool { UserDefaults.standard.object(forKey: "TwoClickLengthMeasurement") as? Bool ?? true }\n'
 assert 'static var twoClickLength: Bool {' in view_editing and 'ViewROIEditing.twoClickLength && self.getTool(event) == .tMesure' in source_text('DCMView+LengthClick')
-placement='enum ViewROIEditing {\n'+choice+view_editing[view_editing.index('    // MARK: - Two-click Length'):view_editing.rindex('\n}\n')]+'\n}\n'
+# The two-click Length alone: what follows it in the file needs the rest of the view.
+placement='enum ViewROIEditing {\n'+choice+view_editing[view_editing.index('    // MARK: - Two-click Length'):view_editing.index('    // MARK: - Changing the image while drawing')]+'}\n'
 assert placement.count('typealias LengthPlacement = TwoClickLengthPlacement<ObjectValue>')==1
 extension='import Cocoa\nimport IsiXROI\n'+messages+host+placement+hit_test+'extension DCMView {\n'+drag+remove+gesture+'}\n'
 bridge=r'''

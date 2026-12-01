@@ -790,9 +790,8 @@ extension DCMView {
                                                          labelSize.width, labelSize.height))
             }
 
-            // An older study of the patient than another open viewer: centred at
-            // the bottom, above the lower orientation letter where the layout
-            // puts it (in by the frame reserve), and above the lines of the
+            // An older study of the patient than another open viewer: centred at the bottom, above the lower
+            // orientation letter where the layout puts it (in by the frame reserve), and above the lines of the
             // lower corners where a narrow view brings them under it.
             if self.horos_stringID == nil && self.is2DViewer() && PreviousStudyMark.isEnabled
                 && PreviousStudyMark.isPrevious(self.windowController() as AnyObject?) {

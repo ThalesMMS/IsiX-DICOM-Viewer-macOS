@@ -99,6 +99,38 @@ import IsiXPreferences
         #expect(PatientUIDRule.uid(name: "X", patientID: NSNumber(value: 12), birthDate: "1", settings: settings) == "-12-")
     }
 
+    @Test func aDocumentOfAStudyKeepsTheDayOfBirthTheStudyIsFiledUnder() {
+        // Midnight of the day of birth where the study was imported, read
+        // four hours west of Greenwich: the day before.
+        let imported = TimeZone(identifier: "America/Sao_Paulo")!, now = TimeZone(identifier: "America/Manaus")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = imported
+        let instant = calendar.date(from: DateComponents(year: 1970, month: 1, day: 1))!
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = now
+        formatter.dateFormat = "yyyyMMdd"
+        let stored = formatter.string(from: instant)
+        #expect(stored == "19691231")
+
+        let uid = PatientUIDRule.uid(name: "Doe^John", patientID: "id-1", birthDate: "19700101", settings: ImportSettings())
+        #expect(PatientUIDRule.birthDate(inUID: uid) == "19700101")
+        // The file's own date first, then the identifier's, the stored instant last.
+        #expect(PatientUIDRule.documentBirthDate(inFile: "19700101 ", studyUID: uid) { stored } == "19700101")
+        #expect(PatientUIDRule.documentBirthDate(inFile: nil, studyUID: uid) { stored } == "19700101")
+        #expect(PatientUIDRule.documentBirthDate(inFile: "1970.01.01", studyUID: uid) { stored } == "19700101")
+        #expect(PatientUIDRule.documentBirthDate(inFile: "", studyUID: "DOE JOHN-ID-1-") { stored } == stored)
+        #expect(PatientUIDRule.documentBirthDate(inFile: nil, studyUID: nil) { nil } == nil)
+
+        // An identifier without a date ends with its hyphen, whatever its other parts are.
+        #expect(PatientUIDRule.birthDate(inUID: "DOE JOHN-19700101-") == nil)
+        #expect(PatientUIDRule.birthDate(inUID: "NO NAME-(NULL)-") == nil)
+        #expect(PatientUIDRule.birthDate(inUID: "DOE-ID-1970010") == nil)
+        #expect(PatientUIDRule.birthDate(inUID: "DOE-ID-1970010A") == nil)
+        #expect(PatientUIDRule.birthDate(inUID: "19700101") == nil)
+        #expect(PatientUIDRule.birthDate(inUID: nil) == nil)
+    }
+
     @Test func settingsAreReadAsTheApplicationReadsThem() {
         // The user's values over the factory ones, in memory: what the
         // application and a tool that has not registered the defaults read.

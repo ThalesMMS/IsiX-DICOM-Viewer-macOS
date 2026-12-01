@@ -54,8 +54,8 @@ extension DCMPix {
 /// +[AppController canDisplay12Bit], which only that plugin sets: colour bytes
 /// with no table over them, fused or not, blended source-alpha with their
 /// fourth byte. What is refused is what the host cannot draw either: a stack
-/// mode computeThickSlab does not have, and pixels that are missing or do not
-/// match the image.
+/// mode computeThickSlab does not have, and pixels that are missing, do not
+/// match the image, or were those of a volume freed since.
 extension DCMView {
 
     @objc(horosPlanarSnapshot)
@@ -108,7 +108,7 @@ extension DCMView {
         let locationsInSync = !horos_syncOnLocationImpossible
         let fused = host !== view
         let refused: NSDictionary = ["error": NSLocalizedString("This image cannot be displayed.", comment: "")]
-        guard let pix = view.curDCM else { return refused }
+        guard let pix = view.curDCM, !pix.readsReleasedVolume else { return refused }
         let packed = pix.isLUT12Bit
         guard PlanarPresentation.drawsStackMode(Int(pix.stackMode)) else { return refused }
         let width = pix.pwidth, height = pix.pheight

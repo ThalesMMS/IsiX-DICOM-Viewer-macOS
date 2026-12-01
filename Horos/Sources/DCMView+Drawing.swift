@@ -663,7 +663,7 @@ extension DCMView {
     // MARK: - The view and its layers
 
     open override func draw(_ r: NSRect) {
-        if !self.drawing { return }
+        if !self.drawing || ImageDrawingPause.isOn { return }
 
         objc_sync_enter(self)
         defer { objc_sync_exit(self) }

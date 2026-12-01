@@ -1072,6 +1072,11 @@ extension ViewerSeriesLoad {
         for movieIndex in 0..<max(movieCount, 0) {
             viewer.horos_setCopyRoiList(nil, at: movieIndex)
             viewer.horos_setRoiList(nil, at: movieIndex)
+            // A view or a window that still holds a slice when the volume is
+            // freed must not read it: each slice is told which volume is let go.
+            if let volume = viewer.horos_volumeData(at: movieIndex) as? NSData {
+                for pix in viewer.horos_pixArray(movieIndex) { pix.noteReleased(volume: volume) }
+            }
             viewer.horos_setPixList(nil, at: movieIndex)
             viewer.horos_setFileList(nil, at: movieIndex)
 

@@ -1013,27 +1013,15 @@ extension ROI {
             }
             _textualBoxLine5 = String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(centimetres: Double(length))) as NSString
 
-            // The length in 3D, when the points lie on more than one slice.
-            if _curView != nil && _pixelSpacingX != 0 && _pixelSpacingY != 0 && !PreferencesSource.process.preferences[ViewerPreferences.splineForROI] {
-                let zPosArray = self.zPositions!
-                if zPosArray.count > 0 {
-                    let zPos = (zPosArray.object(at: 0) as! NSNumber).int32Value
-                    for i in 1..<Swift.max(zPosArray.count, 1) where zPos != (zPosArray.object(at: i) as! NSNumber).int32Value {
-                        if zPosArray.count != _points.count { NSLog("***** [zPosArray count] != [points count]") }
-                        // The distance between each point and the next, along the slices they lie on.
-                        let pts = ROI.points(of: _points)
-                        let count = Swift.min(pts.count, zPosArray.count)
-                        let slices = (0..<count).map { (zPosArray.object(at: $0) as! NSNumber).int32Value }
-                        let distance3d = pts.withUnsafeBufferPointer { p in
-                            slices.withUnsafeBufferPointer { s in
-                                ROIPlanarGeometry.pathLength(of: p.baseAddress, slices: s.baseAddress, count: count, spacingX: _pixelSpacingX, spacingY: _pixelSpacingY,
-                                                             sliceInterval: (self.pix as DCMPix?)?.sliceInterval ?? 0)
-                            }
-                        }
-                        // In millimetres: the unit is chosen by it, not by the length projected on the image.
-                        _textualBoxLine6 = String(format: NSLocalizedString("3D Length: %@", comment: ""), LengthPresentation.string(millimetres: distance3d)) as NSString
-                        break
-                    }
+            // The length in 3D, when the points lie on more than one slice: along
+            // the outline as it is drawn, smoothed or not.
+            if _curView != nil && _pixelSpacingX != 0 && _pixelSpacingY != 0 {
+                let slices = (self.zPositions as? [NSNumber] ?? []).map(\.int32Value)
+                if let distance3d = ROIPathAcrossSlices.length(of: ROI.points(of: _points), slices: slices, smoothed: self.isSpline,
+                                                               scale: Double(ROI.measurementSplineScale), spacingX: _pixelSpacingX,
+                                                               spacingY: _pixelSpacingY, sliceInterval: (_pix ?? view?.curDCM)?.sliceInterval ?? 0) {
+                    // In millimetres: the unit is chosen by it, not by the length projected on the image.
+                    _textualBoxLine6 = String(format: NSLocalizedString("3D Length: %@", comment: ""), LengthPresentation.string(millimetres: distance3d)) as NSString
                 }
             }
         }

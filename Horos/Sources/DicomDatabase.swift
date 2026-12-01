@@ -674,7 +674,7 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
                 }
                 self.modifyDefaultAlbums()
                 DatabaseStartupRepairs.repairEmptySeriesIdentifiers(in: self.managedObjectContext)
-                DatabaseStartupRepairs.repairFabricatedPatientIdentifiers(in: self.managedObjectContext)
+                DatabaseStartupRepairs(database: self).repairPatients()
             }
 
             // In the background: it reads files, and only once per database.

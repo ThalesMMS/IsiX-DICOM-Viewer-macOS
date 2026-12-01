@@ -155,6 +155,12 @@ struct QuitTimeLimits: Sendable, Equatable {
         var end: @MainActor () -> Void
         /// Tells AppKit whether to terminate, after `Answer.later`.
         var reply: @MainActor (_ terminate: Bool) -> Void
+        /// Whether the image views draw. They stop as soon as quitting is
+        /// asked for and draw again only if it is called off: the questions
+        /// close the viewers, whose pixels are released while the views that
+        /// showed them are still alive, and AppKit goes on displaying views
+        /// while it waits for the reply.
+        var drawsImages: @MainActor (_ draws: Bool) -> Void
         /// Runs a block from the main run loop (`onMainRunLoop`).
         var fromMainRunLoop: @Sendable (@escaping @MainActor @Sendable () -> Void) -> Void
         var log: @Sendable (String) -> Void
@@ -164,7 +170,11 @@ struct QuitTimeLimits: Sendable, Equatable {
     /// The waits of the stops: a queue of its own, whose thread may block for
     /// as long as the limits give without taking one from anything else.
     private let waits = DispatchQueue(label: "OrderlyQuit.waits")
-    private(set) var phase = Phase.idle
+    private(set) var phase = Phase.idle {
+        didSet {
+            if (oldValue == .idle) != (phase == .idle) { work.drawsImages(phase == .idle) }
+        }
+    }
 
     init(work: Work) {
         self.work = work

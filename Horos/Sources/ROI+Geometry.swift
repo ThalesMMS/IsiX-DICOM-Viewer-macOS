@@ -177,9 +177,12 @@ extension ROI {
 
     // MARK: Smoothed outline
 
+    /// The sampling of the smoothed outline the measurements use, whatever the zoom.
+    static let measurementSplineScale: Float = 5.0
+
     @discardableResult
     @objc public func splinePoints() -> NSMutableArray! {
-        return splinePoints(5.0)
+        return splinePoints(ROI.measurementSplineScale)
     }
 
     @objc(splinePoints:)

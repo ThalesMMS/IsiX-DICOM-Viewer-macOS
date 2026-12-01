@@ -407,11 +407,16 @@ public extension DicomStudy {
             }
         }
 
-        let fallback = PagesPDFConversion.associationAttributes(studyInstanceUID: self.studyInstanceUID,
+        var fallback = PagesPDFConversion.associationAttributes(studyInstanceUID: self.studyInstanceUID,
                                                                 patientName: self.name,
                                                                 patientID: self.patientID,
                                                                 accessionNumber: self.accessionNumber,
                                                                 studyDescription: self.studyName)
+        // With no file to copy from, the day of birth the study is filed
+        // under: a document without it has another patient than its study.
+        fallback["PatientsBirthDate"] = PatientUIDRule.documentBirthDate(inFile: nil, studyUID: self.patientUID) {
+            self.dateOfBirth.flatMap { DICOMCalendarDate.string(from: $0, calendarFormat: "%Y%m%d") }
+        }
         type(of: self).transformPdf(atPath: pdfPath, toDicomAtPath: outDicomPath, usingSourceDicomAtPath: sourcePath,
                                     fallbackAttributes: fallback as NSDictionary)
     }

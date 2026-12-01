@@ -194,7 +194,7 @@ extension DCMView {
     @objc(setIndex:)
     public dynamic func setIndex(_ index: Int) {
         inputLogException(HorosObjCException.caught {
-            self.stopROIEditing()
+            let carried = ViewROIEditing.stopEditing(self, beforeShowing: index)
 
             self.window?.acceptsMouseMovedEvents = true
 
@@ -222,7 +222,7 @@ extension DCMView {
                     if self.horos_curROI === r { keepIt = true }
                 }
 
-                if keepIt == false { self.horos_curROI = nil }
+                ViewROIEditing.settleCurrentROI(self, kept: keepIt, carried: carried)
 
                 var done = false
 
