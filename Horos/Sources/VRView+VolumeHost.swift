@@ -138,7 +138,7 @@ extension VRView {
             do {
                 pixels = try controller.horosVolumeMetalRender(snapshot ?? [:], fused: fused, width: width, height: height,
                                                                imageRegion: region, geometryDepth: depth, scalarOut: opacity, forVTK: true,
-                                                               picture: direct)
+                                                               picture: direct, masks: fused ? nil : horosVolumeMaskLayers())
             } catch {
                 reason = error.localizedDescription
             }
@@ -195,6 +195,20 @@ extension VRView {
         }
         MetalPerformanceTrace.recordHost(fused ? "vr.fusion.host_convert" : "vr.host_convert", startedAt: convertedFrom)
         return written
+    }
+
+    /// The mask layers this view draws in its volume: those of the 2D viewer
+    /// its window was opened from, of the phase shown, for the volume
+    /// rendering itself; a projection draws none. Nil for a view that says
+    /// nothing of masks and leaves the renderer's as they are: a preset's
+    /// preview, which shares the window's renderer, and the hidden renderer
+    /// of a reformatting window, whose planes draw the layers themselves.
+    private func horosVolumeMaskLayers() -> [VolumeMaskLayer]? {
+        guard let controller: VRController = self.controller(), controller.volumeView === self,
+              controller.styleName != "noNib" else { return nil }
+        guard renderingMode == 0, let viewer = controller.viewer() else { return [] }
+        return ViewerMaskLayers.existing(for: viewer)?.volumeLayers(phase: Int(controller.curMovieIndex()),
+                                                                    frameOfReferenceUID: horosFirstPix?.frameofReferenceUID) ?? []
     }
 
     /// Why the mapper refused the ray-cast geometry, one text per cause so that

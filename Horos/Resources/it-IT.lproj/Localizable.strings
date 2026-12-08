@@ -1654,8 +1654,6 @@
 "Not loaded" = "Non caricato";
 "Not opened in the last %ld days (falls back to date added)." = "Non aperto negli ultimi %ld giorni (in alternativa, data di aggiunta).";
 "Not possible to compute a volume!" = "Non è possibile calcolare un volume!";
-"Not validated OsiriX plugins may cause IsiX DICOM Viewer run-time errors. In case of problems, you can disable/uninstall them in [Plugins => Plugin Manager]. A brand new IsiX DICOM Viewer plugin database is being built for you." = "I plugin OsiriX non convalidati possono causare errori di IsiX DICOM Viewer. In caso di problemi, disattivali o disinstallali in [Plugin => Gestore plugin]. È in costruzione un nuovo database di plugin IsiX DICOM Viewer.";
-"Not validated OsiriX plugins were detected!" = "Rilevati plugin OsiriX non convalidati.";
 "Note that this will require an administrator password." = "Si noti che questo richiederà una password di amministratore.";
 "nothing came back" = "nessuna risposta";
 "Nothing could be downloaded from that URL." = "Impossibile scaricare nulla da quell'URL.";

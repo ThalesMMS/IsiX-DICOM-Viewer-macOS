@@ -84,8 +84,9 @@ final class Metal4ComputeSubmitter: @unchecked Sendable {
     }
 
     static let keptSlots = 8
-    /// What a slot binds: enough for the VR render (six buffers, two textures, its 320-byte parameters).
-    static let bufferCapacity = 8, textureCapacity = 4, uniformCapacity = 1024
+    /// What a slot binds: enough for the VR render (eight buffers, its parameters, and twelve textures: the
+    /// volume, its colour table and picture, and four mask layers' labels and bricks with their palette).
+    static let bufferCapacity = 8, textureCapacity = 12, uniformCapacity = 1024
     /// Longer than any frame or upload of these engines; a job not done by then is reported as failed, and its
     /// slot comes back only with its feedback.
     static let timeout: TimeInterval = 30

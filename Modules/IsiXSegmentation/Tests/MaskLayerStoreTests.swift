@@ -220,4 +220,24 @@ import Testing
         }
         #expect(MaskPlacement(orientation: [1, 0, 0], origins: []) == nil)
     }
+
+    @Test func aPictureOfTheVolumeDrawsItsVisibleLayers() throws {
+        var store = MaskLayerStore()
+        let shown = try MaskLayer(name: "shown", key: Self.series, volume: try Self.volume(), labels: Self.labels(3))
+        let hidden = try MaskLayer(name: "hidden", key: Self.series, volume: try Self.volume(), labels: Self.labels(3), isVisible: false)
+        let later = try MaskLayer(name: "later", key: Self.series.at(phase: 1), volume: try Self.volume(), labels: Self.labels(3))
+        for layer in [shown, hidden, later] { try store.add(layer) }
+        #expect(store.visibleLayers(on: Self.series).map(\.id) == [shown.id])
+        #expect(store.visibleLayers(on: Self.series.at(phase: 1)).map(\.id) == [later.id])
+        store.setHidden(true)
+        #expect(store.visibleLayers(on: Self.series).isEmpty)
+        store.setHidden(false)
+
+        // The keys name the voxels and the palette apart.
+        let before = try #require(store.layer(shown.id))
+        let recoloured = try store.modify(shown.id) { try $0.update(opacity: 0.25) }
+        #expect(recoloured.voxelKey == before.voxelKey && recoloured.paletteKey != before.paletteKey)
+        let replaced = try store.modify(shown.id) { try $0.replace(slices: 0..<1, with: .uint8(Data(repeating: 2, count: 12))) }
+        #expect(replaced.voxelKey != recoloured.voxelKey && replaced.paletteKey == recoloured.paletteKey)
+    }
 }

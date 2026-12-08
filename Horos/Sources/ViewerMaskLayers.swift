@@ -14,10 +14,12 @@ import IsiXImaging
 @_spi(IsiXHost) import IsiXPluginKit
 import IsiXSegmentation
 import os
+import simd
 
 /// The mask layers of a 2D viewer: label volumes plugins laid over its
 /// series, kept by the viewer, drawn over each of its images by the planar
-/// renderer, and let go, unsaved and without a question, when the viewer
+/// renderer and in the volume of a volume rendering window opened from it,
+/// and let go, unsaved and without a question, when the viewer
 /// shows another series or closes. A change of plane of the series, its
 /// Revert, and the same series chosen again keep them: the viewer still
 /// shows the series they lie on.
@@ -97,9 +99,9 @@ final class ViewerMaskLayers: NSObject {
 
     private static func origin(of pix: DCMPix) -> SIMD3<Double> { SIMD3(pix.originX, pix.originY, pix.originZ) }
 
-    /// Draws the viewer's images again, and the planes of the reformatting
-    /// windows opened from it: their masks changed, not they. The Masks
-    /// panel hears of it.
+    /// Draws the viewer's images again, and the planes and the volumes of
+    /// the 3D windows opened from it: their masks changed, not they. The
+    /// Masks panel hears of it.
     private func redraw() {
         guard let viewer else { return }
         for case let view as DCMView in viewer.imageViews() ?? [] { view.needsDisplay = true }
@@ -107,6 +109,7 @@ final class ViewerMaskLayers: NSObject {
             guard let controller = window.windowController as? Window3DController, controller.viewer() === viewer,
                   let content = window.contentView else { continue }
             Self.redrawImageViews(in: content)
+            (controller as? VRController)?.volumeView?.needsDisplay = true
         }
         changeHandler?(false)
     }
@@ -361,6 +364,32 @@ final class ViewerMaskLayers: NSObject {
         }
         guard let list = view.dcmPixList else { return nil }
         return (pix, view.curImage, list.count)
+    }
+
+    // MARK: the 3D picture
+
+    /// What a volume rendering of the viewer's series draws at `phase`: each
+    /// visible layer of that phase, its labels as they are, placed in the
+    /// patient's millimetres, with its palette. None while every layer is
+    /// hidden, none over a volume of another frame of reference, and not a
+    /// layer whose slices are not evenly stacked, which one affine cannot place.
+    func volumeLayers(phase: Int, frameOfReferenceUID: String?) -> [VolumeMaskLayer] {
+        guard let series else { return [] }
+        if let frame = frameOfReferenceUID, !frame.isEmpty, !series.frameOfReferenceUID.isEmpty, frame != series.frameOfReferenceUID {
+            return []
+        }
+        func column(_ vector: SIMD3<Double>, _ last: Float) -> SIMD4<Float> {
+            SIMD4(Float(vector.x), Float(vector.y), Float(vector.z), last)
+        }
+        return store.visibleLayers(on: series.at(phase: phase)).compactMap { layer in
+            guard let affine = layer.grid?.affine else { return nil }
+            let placed = simd_float4x4(columns: (column(affine.columnStep, 0), column(affine.rowStep, 0), column(affine.sliceStep, 0),
+                                                 column(affine.origin, 1)))
+            return try? VolumeMaskLayer(labels: layer.volume.storage.data, bytesPerLabel: layer.volume.bytesPerLabel,
+                                        width: layer.volume.columns, height: layer.volume.rows, depth: layer.volume.slices,
+                                        voxelToWorld: placed, palette: layer.palette.bytes, voxelKey: layer.voxelKey,
+                                        paletteKey: layer.paletteKey)
+        }
     }
 
     // MARK: conversions

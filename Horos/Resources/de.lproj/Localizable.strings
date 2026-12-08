@@ -2520,8 +2520,6 @@
 "Not possible to compute a volume!" = "Volumenberechnung nicht möglich!";
 "Not sent: it could not be converted to %@." = "Nicht gesendet: Konvertierung in %@ fehlgeschlagen.";
 "Not sent: the send was cancelled." = "Nicht gesendet: Versand abgebrochen.";
-"Not validated OsiriX plugins may cause IsiX DICOM Viewer run-time errors. In case of problems, you can disable/uninstall them in [Plugins => Plugin Manager]. A brand new IsiX DICOM Viewer plugin database is being built for you." = "Nicht validierte OsiriX-Plugins können IsiX DICOM Viewer-Laufzeitfehler verursachen. Bei Problemen deaktivieren/deinstallieren Sie sie unter Plugins => Pluginverwaltung. Eine neue IsiX DICOM Viewer-Plugindatenbank wird für Sie aufgebaut.";
-"Not validated OsiriX plugins were detected!" = "Nicht validierte OsiriX-Plugins erkannt!";
 "Note" = "Notiz";
 "Note that this will require an administrator password." = "Hierfür ist ein Administratorpasswort erforderlich.";
 "Note: %@" = "Notiz: %@";

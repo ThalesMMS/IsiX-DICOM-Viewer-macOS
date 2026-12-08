@@ -330,4 +330,39 @@ import Testing
         // Generous: a draw that takes this long would be seen dragging.
         #expect(timings[timings.count / 2] < 100)
     }
+
+    @Test func aRegularGridIsOneAffine() throws {
+        // A tilted gantry: each slice 2.5 mm on and 0.2 mm sideways.
+        let origins = (0..<4).map { SIMD3(-10 - 0.2 * Double($0), 20, 5 + 2.5 * Double($0)) }
+        let grid = try #require(MaskVolumeGrid(columns: 6, rows: 5, orientation: Self.axial, origins: origins,
+                                               columnSpacing: 0.8, rowSpacing: 0.6))
+        let affine = try #require(grid.affine)
+        #expect(affine.origin == origins[0])
+        #expect(affine.columnStep == SIMD3(0.8, 0, 0))
+        #expect(affine.rowStep == SIMD3(0, 0.6, 0))
+        let off = affine.sliceStep - SIMD3(-0.2, 0, 2.5)
+        #expect((off * off).sum().squareRoot() < 1e-12)
+        // The voxel the affine names is the one a plane through it samples.
+        let volume = try Self.volume(slices: 4)
+        let centre = affine.origin + affine.columnStep * 4 + affine.rowStep * 3 + affine.sliceStep * 2
+        let plane = try #require(MaskSamplingPlane(origin: centre, orientation: Self.axial, columnSpacing: 0.8, rowSpacing: 0.6,
+                                                   width: 1, height: 1))
+        #expect(Self.values(try #require(grid.sample(volume, on: plane)), wide: false) == [Self.label(4, 3, 2, wide: false)])
+    }
+
+    @Test func aGridOfOneSliceStepsByItsThickness() throws {
+        let grid = try #require(MaskVolumeGrid(columns: 6, rows: 5, orientation: Self.axial, origins: [SIMD3(1, 2, 3)],
+                                               columnSpacing: 0.8, rowSpacing: 0.6, sliceThickness: 4))
+        #expect(grid.affine?.sliceStep == SIMD3(0, 0, 4))
+    }
+
+    @Test func slicesOutOfTheirRegularPlaceMakeNoAffine() throws {
+        // Out of the order of their depth, and unevenly spaced by more than half a step.
+        for origins in [[SIMD3<Double>(0, 0, 0), SIMD3(0, 0, 5), SIMD3(0, 0, 2.5), SIMD3(0, 0, 7.5)],
+                        [SIMD3<Double>(0, 0, 0), SIMD3(0, 0, 1), SIMD3(0, 0, 2), SIMD3(0, 0, 12)]] {
+            let grid = try #require(MaskVolumeGrid(columns: 6, rows: 5, orientation: Self.axial, origins: origins,
+                                                   columnSpacing: 0.8, rowSpacing: 0.6))
+            #expect(grid.affine == nil)
+        }
+    }
 }

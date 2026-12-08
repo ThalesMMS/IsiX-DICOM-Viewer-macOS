@@ -2514,8 +2514,6 @@
 "Not possible to compute a volume!" = "볼륨을 계산할 수 없습니다!";
 "Not sent: it could not be converted to %@." = "보내지 않음: %@(으)로 변환할 수 없습니다.";
 "Not sent: the send was cancelled." = "전송되지 않음 : 전송이 취소되었습니다.";
-"Not validated OsiriX plugins may cause IsiX DICOM Viewer run-time errors. In case of problems, you can disable/uninstall them in [Plugins => Plugin Manager]. A brand new IsiX DICOM Viewer plugin database is being built for you." = "검증되지 않은 OsiriX 플러그인은 IsiX DICOM Viewer 실행 오류를 일으킬 수 있습니다. 문제가 있으면 [플러그인 => 플러그인 관리자]에서 비활성화/제거할 수 있습니다. 새 IsiX DICOM Viewer 플러그인 데이터베이스를 생성하는 중입니다.";
-"Not validated OsiriX plugins were detected!" = "검증되지 않은 OsiriX 플러그인이 감지되었습니다!";
 "Note" = "메모";
 "Note that this will require an administrator password." = "관리자 암호가 필요합니다.";
 "Note: %@" = "참고: %@";

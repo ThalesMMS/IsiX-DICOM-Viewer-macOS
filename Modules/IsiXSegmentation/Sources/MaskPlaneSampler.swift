@@ -311,6 +311,39 @@ public struct MaskVolumeGrid: Sendable {
     }
 }
 
+/// Where a regular grid puts its voxels in the patient's millimetres: voxel
+/// (column, row, slice) has its centre at
+/// `origin + column * columnStep + row * rowStep + slice * sliceStep`.
+public struct MaskVolumeAffine: Sendable, Equatable {
+    public let origin: SIMD3<Double>
+    public let columnStep: SIMD3<Double>
+    public let rowStep: SIMD3<Double>
+    public let sliceStep: SIMD3<Double>
+}
+
+extension MaskVolumeGrid {
+    /// The grid as one affine, for a picture that takes a volume so: a ray
+    /// caster samples the labels where its rays go, not plane by plane. The
+    /// step between two slices is the mean one, from the first slice to the
+    /// last, so a tilted gantry keeps its shear. Nil when the slices are not
+    /// evenly stacked in the volume's order: one lies half a step or more
+    /// from its regular place, where the affine would name another slice.
+    public var affine: MaskVolumeAffine? {
+        let first = origins[0]
+        var step = normal * (farthest - nearest)
+        if origins.count > 1 {
+            step = (origins[origins.count - 1] - first) / Double(origins.count - 1)
+            let half = (step * step).sum().squareRoot() / 2
+            for (index, origin) in origins.enumerated() {
+                let off = origin - (first + step * Double(index))
+                guard (off * off).sum().squareRoot() < half else { return nil }
+            }
+        }
+        return MaskVolumeAffine(origin: first, columnStep: rowDirection * columnSpacing, rowStep: columnDirection * rowSpacing,
+                                sliceStep: step)
+    }
+}
+
 /// The planes of layers sampled lately, so that a picture drawn again on the
 /// same plane, and over the same voxels, does not sample them again: a
 /// reformatted view samples once each time its plane moves, and once each

@@ -50,13 +50,6 @@ import IsiXDatabase
 // with the class itself. The selectors are those of the former Objective-C
 // methods.
 
-/// [value boolValue]: NO for nil and for what is neither a number nor a string.
-private func boolValue(_ value: Any?) -> Bool {
-    if let number = value as? NSNumber { return number.boolValue }
-    if let string = value as? NSString { return string.boolValue }
-    return false
-}
-
 extension BrowserController {
 
     // MARK: - The nib
@@ -73,31 +66,15 @@ extension BrowserController {
 
         let defaults = UserDefaults.standard
         let firstTimeExecution = defaults.object(forKey: "FIRST_TIME_EXECUTION_2_0") == nil
-        var foundNotValidatedOsiriXPlugins = false
 
+        // The plugins a launch cannot load are said by PluginsNotLoadedNotice, each with its reason.
         if firstTimeExecution {
             defaults.set(NSNumber(value: true), forKey: "FIRST_TIME_EXECUTION_2_0")
-
-            for case let pluginDesc as NSDictionary in (pluginManagerController?.plugins() as NSArray?) ?? NSArray()
-            where !boolValue(pluginDesc.object(forKey: "HorosCompatiblePlugin")) {
-                foundNotValidatedOsiriXPlugins = true
-                break
-            }
-
             defaults.set(CPRInterpolationModeCubic.rawValue, forKey: "selectedCPRInterpolationMode")
 
             DispatchQueue.main.async {
                 self.restoreWindowState(self)
             }
-        }
-
-        if firstTimeExecution && foundNotValidatedOsiriXPlugins {
-            let alert = NSAlert()
-            alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
-            alert.messageText = NSLocalizedString("Not validated OsiriX plugins were detected!", comment: "")
-            alert.informativeText = NSLocalizedString("Not validated OsiriX plugins may cause IsiX DICOM Viewer run-time errors. In case of problems, you can disable/uninstall them in [Plugins => Plugin Manager]. A brand new IsiX DICOM Viewer plugin database is being built for you.", comment: "")
-            alert.alertStyle = .warning
-            alert.runModal()
         }
 
         if !defaults.dictionaryRepresentation().keys.contains("ROIColorRotation") {

@@ -217,8 +217,12 @@ public struct MaskLayer: Sendable {
                   paletteKey: paletteKey)
     }
 
-    /// Names the palette's bytes, for a slice of the layer or a plane sampled from it.
-    var paletteKey: String { "\(id.uuidString)/\(paletteRevision)" }
+    /// Names the palette's bytes, for a slice of the layer, a plane sampled
+    /// from it or its whole volume.
+    public var paletteKey: String { "\(id.uuidString)/\(paletteRevision)" }
+
+    /// Names the voxels: a picture of the whole volume uploads them once for a key.
+    public var voxelKey: String { "\(id.uuidString)/\(voxelRevision)" }
 }
 
 /// What the 2D picture of one image draws of one layer: the labels of its
@@ -344,6 +348,13 @@ public struct MaskLayerStore: Sendable {
     public func planes(on key: MaskVolumeKey, at place: MaskImagePlace) -> [MaskPlane] {
         guard !isHidden else { return [] }
         return layers(on: key).filter { $0.isVisible && $0.lies(on: place) }.map { $0.plane(place.slice) }
+    }
+
+    /// What a picture of the whole volume `key` draws, a volume rendering:
+    /// its visible layers, in the order they were laid; none while every
+    /// layer is hidden.
+    public func visibleLayers(on key: MaskVolumeKey) -> [MaskLayer] {
+        isHidden ? [] : layers(on: key).filter(\.isVisible)
     }
 
     /// What the picture of a plane of the volume `key` draws, in the order

@@ -41,7 +41,10 @@ if not references:
 checked = 0
 for encoding_id, _quote, path in references:
     matches = sorted(root.glob('**/' + path))
-    matches = [m for m in matches if not {'build', 'local-validation'} & set(m.relative_to(root).parts)]
+    # The built-in plugins are packages of their own: the project does not copy their catalogues,
+    # and a path of theirs that ends like a reference of the project is not that reference.
+    matches = [m for m in matches if not {'build', 'local-validation'} & set(m.relative_to(root).parts)
+               and m.relative_to(root).parts[:2] != ('Plugins', 'BuiltIn')]
     if not matches:
         failures.append('%s is declared in the project but missing from the checkout' % path)
         continue

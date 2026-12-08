@@ -44,7 +44,17 @@ import simd
 ///   spans only the voxel centres, `[0, dim − 1]`, and places its samples
 ///   every step from the near plane, the first one past the entry: VTK starts
 ///   each ray on the near plane, clips it to its cropping bounds and takes
-///   `1 + ⌊distance / step⌋` steps to the first sample.
+///   `1 + ⌊distance / step⌋` steps to the first sample;
+/// - a composite render draws mask layers too (`VolumeMaskLayer`): label
+///   volumes, each placed by its own affine, whose labels are surfaces in
+///   the colours of a palette. A ray is inside a label where the label is
+///   that of the nearest voxel and the eight voxels around the sample hold
+///   it by half or more, weighted as a trilinear sample weighs them; where
+///   it enters one, the label's colour, lit along its surface, is composed
+///   in front of the image's sample at the label's own opacity, which is
+///   not per millimetre. The background, a value without a colour and a
+///   transparent label are no label. The rays are those of the image's
+///   volume: its box, crop, clipping range and geometry bound the labels.
 public enum VolumeRenderingMode: Int {
     case composite = 0, maximum = 1, minimum = 2, mean = 3
 }
@@ -158,6 +168,47 @@ public struct VolumeShading {
     var terms: SIMD4<Float> { SIMD4(ambient * lightAmbient, diffuse * lightIntensity, specular * lightIntensity, specularPower) }
 }
 
+/// A label volume a composite render draws over the image's volume: one
+/// integer a voxel, 0 for none, 8 or 16 bits in the machine's byte order,
+/// column after column, row after row, slice after slice, placed in the
+/// world by its own affine, and the colour of each label.
+public struct VolumeMaskLayer {
+    public let labels: Data
+    public let bytesPerLabel: Int
+    public let width: Int, height: Int, depth: Int
+    public let voxelToWorld: simd_float4x4
+    /// RGBA bytes, not premultiplied, 256 labels a row: label `v` is at
+    /// column `v % 256` of row `v / 256`. Alpha 0 draws nothing.
+    public let palette: Data
+    /// Name the voxels and the palette: equal keys, equal bytes. What the
+    /// renderer keeps on the GPU for a key is not made again.
+    public let voxelKey: String, paletteKey: String
+
+    /// The most layers a render draws.
+    public static let maximumLayers = 4
+    static let paletteWidth = 256
+    /// A 3D texture's largest side.
+    static let maximumSide = 2048
+
+    public init(labels: Data, bytesPerLabel: Int, width: Int, height: Int, depth: Int, voxelToWorld: simd_float4x4,
+                palette: Data, voxelKey: String, paletteKey: String) throws {
+        guard bytesPerLabel == 1 || bytesPerLabel == 2, width > 0, height > 0, depth > 0,
+              max(width, height, depth) <= Self.maximumSide, labels.count == width * height * depth * bytesPerLabel
+        else { throw ResliceFailure.geometry("The mask labels do not match their size.") }
+        let row = Self.paletteWidth * 4
+        guard !palette.isEmpty, palette.count % row == 0, palette.count / row <= 256
+        else { throw ResliceFailure.geometry("The mask palette is not rows of 256 colours.") }
+        let determinant = voxelToWorld.determinant
+        guard determinant.isFinite, abs(determinant) > 1e-12 else { throw ResliceFailure.geometry("The mask has no place in the volume.") }
+        self.labels = labels; self.bytesPerLabel = bytesPerLabel
+        self.width = width; self.height = height; self.depth = depth
+        self.voxelToWorld = voxelToWorld; self.palette = palette
+        self.voxelKey = voxelKey; self.paletteKey = paletteKey
+    }
+
+    var paletteRows: Int { palette.count / (Self.paletteWidth * 4) }
+}
+
 public struct VolumeRenderRequest {
     public let camera: VolumeCamera
     public let transfer: VolumeTransferFunction
@@ -184,13 +235,20 @@ public struct VolumeRenderRequest {
     /// width × height floats, top row first: opaque geometry's distance from
     /// the eye along camera.forward, in millimetres. Infinity leaves a ray whole.
     public let geometryDepth: Data?
+    /// The mask layers a composite render draws, in this order. Nil draws
+    /// none and leaves on the GPU what an earlier render put there: another
+    /// view of the same volume, which shows no masks. An empty list lets it go.
+    public let masks: [VolumeMaskLayer]?
 
     public init(camera: VolumeCamera, transfer: VolumeTransferFunction, mode: VolumeRenderingMode, shading: VolumeShading,
                 crop: (minimum: SIMD3<Float>, maximum: SIMD3<Float>)?, width: Int, height: Int, sampleStep: Float,
                 background: SIMD3<Float> = SIMD3(0, 0, 0), scalarBackground: Float? = nil,
                 viewportSize: SIMD2<Int>? = nil, viewportOrigin: SIMD2<Int> = .zero,
-                anchoredProjection: Bool = false, clippingPlanes: [SIMD4<Float>] = [], geometryDepth: Data? = nil) throws {
+                anchoredProjection: Bool = false, clippingPlanes: [SIMD4<Float>] = [], geometryDepth: Data? = nil,
+                masks: [VolumeMaskLayer]? = nil) throws {
         guard width > 0, height > 0, width <= 8192, height <= 8192 else { throw ResliceFailure.geometry("The image has no extent.") }
+        guard (masks?.count ?? 0) <= VolumeMaskLayer.maximumLayers
+        else { throw ResliceFailure.geometry("A render draws at most \(VolumeMaskLayer.maximumLayers) mask layers.") }
         guard geometryDepth == nil || geometryDepth?.count == width * height * MemoryLayout<Float>.stride
         else { throw ResliceFailure.geometry("The geometry depth does not match the image.") }
         guard sampleStep.isFinite, sampleStep > 0 else { throw ResliceFailure.geometry("The sample step must be positive.") }
@@ -210,6 +268,7 @@ public struct VolumeRenderRequest {
         self.anchoredProjection = anchoredProjection
         self.clippingPlanes = clippingPlanes
         self.geometryDepth = geometryDepth
+        self.masks = masks
     }
 }
 
@@ -239,13 +298,19 @@ public final class VolumeMetalRenderer {
         float4 window;       // level, width, mode, shadingEnabled
         float4 shading;      // ambient, diffuse, specular (each with the lights folded in), specularPower
         float4 cropMin;      // xyz, w: crop enabled
-        float4 cropMax;      // xyz
+        float4 cropMax;      // xyz, w: how many mask layers
         float4 windowCenter; // xy: VTK's window centre in half widths and heights; z: write the picture
         float4 background;   // rgb, w: scalar written where a projection finds no sample
         uint4 size;          // width, height, maxSteps, anchored projection
         uint4 viewport;      // full size and top-left origin of the output region
         float4 planes[32];   // crop planes in voxel index space, a·v + d ≥ 0 kept
         uint4 clipping;      // x: how many planes, y: geometry depth is present, z: the transfer function's last entry, w: RGB volume
+    };
+    // The mask layers: where the world lies in each one's voxel indices, and
+    // its rows of the palette texture (x: the first, y: how many).
+    struct MaskParams {
+        float4x4 worldToLabel[4];
+        uint4 rows[4];
     };
     static bool intersectBox(float3 origin, float3 direction, float3 lo, float3 hi, thread float &tNear, thread float &tFar) {
         // A direction component of zero would make (face - origin) * inf a NaN
@@ -343,6 +408,67 @@ public final class VolumeMetalRenderer {
         float spec = lambert > 0.0 && halfway > 0.001 ? pow(halfway, k.w) : 0.0;
         return colour * (k.x + k.y * lambert) + k.z * spec;
     }
+    #if VOLUME_MASKS
+    static float maskHolds(texture3d<ushort, access::read> labels, int3 index, int3 dims, uint label) {
+        if (any(index < 0) || any(index >= dims)) return 0.0;
+        return uint(labels.read(uint3(index)).r) == label ? 1.0 : 0.0;
+    }
+    // How much of `label` the eight voxels around `v` hold, weighted as a
+    // trilinear sample weighs them: 1 well inside its region, 0.5 on its
+    // surface, which so runs smoothly between the voxels.
+    static float maskOccupancy(texture3d<ushort, access::read> labels, float3 v, int3 dims, uint label) {
+        float3 base = floor(v); float3 w = v - base;
+        int3 i0 = int3(base), i1 = i0 + 1;
+        float x00 = mix(maskHolds(labels, int3(i0.x, i0.y, i0.z), dims, label), maskHolds(labels, int3(i1.x, i0.y, i0.z), dims, label), w.x);
+        float x10 = mix(maskHolds(labels, int3(i0.x, i1.y, i0.z), dims, label), maskHolds(labels, int3(i1.x, i1.y, i0.z), dims, label), w.x);
+        float x01 = mix(maskHolds(labels, int3(i0.x, i0.y, i1.z), dims, label), maskHolds(labels, int3(i1.x, i0.y, i1.z), dims, label), w.x);
+        float x11 = mix(maskHolds(labels, int3(i0.x, i1.y, i1.z), dims, label), maskHolds(labels, int3(i1.x, i1.y, i1.z), dims, label), w.x);
+        return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+    }
+    // The occupancy's central differences a voxel apart, in voxel index
+    // units: across the label's surface, and none well inside it.
+    static float3 maskGradient(texture3d<ushort, access::read> labels, float3 v, int3 dims, uint label) {
+        return float3(maskOccupancy(labels, v + float3(1, 0, 0), dims, label) - maskOccupancy(labels, v - float3(1, 0, 0), dims, label),
+                      maskOccupancy(labels, v + float3(0, 1, 0), dims, label) - maskOccupancy(labels, v - float3(0, 1, 0), dims, label),
+                      maskOccupancy(labels, v + float3(0, 0, 1), dims, label) - maskOccupancy(labels, v - float3(0, 0, 1), dims, label));
+    }
+    // How far along a ray from `v`, in the ray's own units, a layer has no
+    // label: to where the ray leaves the brick of eight voxels a side it is
+    // in, when that brick holds none (volumeMaskBricks); to where it enters
+    // the labels, from outside them; no distance from a brick that holds one.
+    static float maskLeap(texture3d<ushort, access::read> bricks, float3 v, float3 direction, float3 dims) {
+        if (any(v < -0.5) || any(v > dims - 0.5)) {
+            float entry, exit;
+            if (!intersectBox(v, direction, float3(-0.5), dims - 0.5, entry, exit) || exit < 0.0) return INFINITY;
+            return max(entry, 0.0);
+        }
+        int3 grid = int3(bricks.get_width(), bricks.get_height(), bricks.get_depth());
+        int3 brick = clamp(int3(floor(v / 8.0)), int3(0), grid - 1);
+        if (bricks.read(uint3(brick)).r != 0) return 0.0;
+        float leap = INFINITY;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (fabs(direction[axis]) < 1e-12) continue;
+            float face = float((brick[axis] + (direction[axis] > 0 ? 1 : 0)) * 8);
+            leap = min(leap, max(0.0, (face - v[axis]) / direction[axis]));
+        }
+        return leap;
+    }
+    // Whether each brick of eight voxels a side holds a label, with the
+    // voxel around it: the nearest voxel of a point of the brick is one of them.
+    kernel void volumeMaskBricks(texture3d<ushort, access::read> labels [[texture(0)]],
+                                 texture3d<ushort, access::write> bricks [[texture(1)]],
+                                 uint3 brick [[thread_position_in_grid]]) {
+        if (brick.x >= bricks.get_width() || brick.y >= bricks.get_height() || brick.z >= bricks.get_depth()) return;
+        int3 dims = int3(labels.get_width(), labels.get_height(), labels.get_depth());
+        int3 lo = max(int3(brick) * 8 - 1, int3(0)), hi = min(int3(brick) * 8 + 8, dims - 1);
+        ushort found = 0;
+        for (int z = lo.z; z <= hi.z && found == 0; ++z)
+            for (int y = lo.y; y <= hi.y && found == 0; ++y)
+                for (int x = lo.x; x <= hi.x; ++x)
+                    if (labels.read(uint3(x, y, z)).r != 0) { found = 1; break; }
+        bricks.write(ushort4(found), brick);
+    }
+    #endif
     kernel void volumeBrickRanges(texture3d<float, access::read> volume [[texture(0)]],
                                   device float2 *ranges [[buffer(0)]], uint3 brick [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_threadgroup]]) {
@@ -375,6 +501,12 @@ public final class VolumeMetalRenderer {
                              device const float2 *brickRanges [[buffer(4)]],
                              constant uint *opacityPrefix [[buffer(5)]],
                              device const float *geometryDepth [[buffer(6)]],
+                             #if VOLUME_MASKS
+                             array<texture3d<ushort, access::read>, 4> maskLabels [[texture(3)]],
+                             array<texture3d<ushort, access::read>, 4> maskBricks [[texture(7)]],
+                             texture2d<float, access::read> maskPalette [[texture(11)]],
+                             constant MaskParams &masks [[buffer(7)]],
+                             #endif
                              uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= p.size.x || gid.y >= p.size.y) return;
         float2 pixel = float2(gid) + float2(p.viewport.zw) + 0.5;
@@ -447,6 +579,11 @@ public final class VolumeMetalRenderer {
         // An RGB volume: three components, each with its colour table.
         bool colour = p.clipping.w != 0;
         float3 reduced3 = float3(0.0);
+        #if VOLUME_MASKS
+        // The mask layers, and the label of each the ray is inside.
+        uint maskCount = mode == 0 ? uint(p.cropMax.w) : 0u;
+        uint within[4] = {0u, 0u, 0u, 0u};
+        #endif
         if (hit && tEnd >= tStart) {
             // The last sample is included when it lies on the exit within a
             // ten-thousandth of a step, so float rounding of the exit distance
@@ -462,6 +599,35 @@ public final class VolumeMetalRenderer {
                 // VTK stores a position as round(v * 32767) and reads it back
                 // with a 15-bit shift: its samples sit at v * 32767 / 32768.
                 if (anchored) v *= 32767.0 / 32768.0;
+                #if VOLUME_MASKS
+                if (maskCount != 0) {
+                    for (uint m = 0; m < maskCount; ++m) {
+                        float3 lv = (masks.worldToLabel[m] * float4(world, 1.0)).xyz;
+                        int3 ldims = int3(maskLabels[m].get_width(), maskLabels[m].get_height(), maskLabels[m].get_depth());
+                        int3 nearest = int3(floor(lv + 0.5));
+                        uint label = all(nearest >= 0) && all(nearest < ldims) ? uint(maskLabels[m].read(uint3(nearest)).r) : 0u;
+                        if (label == within[m]) continue;
+                        float4 tint = float4(0.0);
+                        if (label != 0 && (label >> 8) < masks.rows[m].y)
+                            tint = maskPalette.read(uint2(label & 255u, masks.rows[m].x + (label >> 8)));
+                        // The background, a value without a colour and a
+                        // transparent label end the region the ray was in.
+                        if (tint.a <= 0.0) { within[m] = 0; continue; }
+                        // Not inside the label yet: its surface is further on.
+                        if (maskOccupancy(maskLabels[m], lv, ldims, label) < 0.5) continue;
+                        within[m] = label;
+                        // The surface's normal in the world, as the image's
+                        // gradient is taken there. A ray that starts inside
+                        // a label, at a crop's face, finds none: the face
+                        // takes the label's colour as it is.
+                        float3 across = (float4(maskGradient(maskLabels[m], lv, ldims, label), 0.0) * masks.worldToLabel[m]).xyz;
+                        float3 lit = length(across) > 1.0e-4 ? shade(tint.rgb, across, p.forward.xyz, float4(0.25, 0.75, 0.2, 20.0)) : tint.rgb;
+                        acc.rgb += (1.0 - acc.a) * tint.a * lit;
+                        acc.a += (1.0 - acc.a) * tint.a;
+                    }
+                    if (acc.a >= 0.99) break;
+                }
+                #endif
                 #if VOLUME_EMPTY_SPACE_SKIP
                 if (!colour && (mode == 0 || ((mode == 1 || mode == 2) && counted > 0))) {
                     uint3 grid = (uint3(dims) + 7) / 8;
@@ -486,6 +652,15 @@ public final class VolumeMetalRenderer {
                             float face = float((brick[axis] + (vd[axis] > 0 ? 1 : 0)) * 8);
                             exitDistance = min(exitDistance, max(0.0, (face - v[axis]) / vd[axis]));
                         }
+                        #if VOLUME_MASKS
+                        // Labels lie where the image shows nothing too: the
+                        // ray leaps only as far as no layer has one.
+                        for (uint m = 0; m < maskCount; ++m) {
+                            float3 ldims = float3(maskLabels[m].get_width(), maskLabels[m].get_height(), maskLabels[m].get_depth());
+                            exitDistance = min(exitDistance, maskLeap(maskBricks[m], (masks.worldToLabel[m] * float4(world, 1.0)).xyz,
+                                                                      (masks.worldToLabel[m] * float4(direction, 0.0)).xyz, ldims));
+                        }
+                        #endif
                         uint advance = uint(min(float(steps - s), max(1.0, floor(exitDistance / step))));
                         s += advance - 1;
                         continue;
@@ -616,6 +791,10 @@ public final class VolumeMetalRenderer {
     let queue: MTLCommandQueue
     let pipeline: MTLComputePipelineState
     private let brickPipeline: MTLComputePipelineState
+    /// The kernels of a render that draws mask layers, compiled when the first one does: a render without
+    /// layers runs the kernel that knows none, and binds nothing for them.
+    private var maskPipelines: (render: MTLComputePipelineState, bricks: MTLComputePipelineState)?
+    private let macros: [String: Bool]
     /// How uploads and renders reach the GPU; the kernels and their results are the same on either.
     public let backend: MetalComputeBackend
     /// The Metal 4 submitter, held as an object because its class exists only from macOS 26; nil on Metal 3.
@@ -680,13 +859,12 @@ public final class VolumeMetalRenderer {
         submitterObject = backend == .metal4 ? try MetalComputeBackend.submitter(for: device) : nil
         // Compiled once per device and option combination, shared with every other VR engine. Hardware
         // filtering enters the key as the device resolves it.
+        macros = ["VOLUME_HARDWARE_FILTERING": hardwareFiltering && device.supports32BitFloatFiltering,
+                  "VOLUME_EMPTY_SPACE_SKIP": emptySpaceSkipping]
         let (pipelines, compiled) = try MetalComputePipelineCache.pipelines(
             device: device,
             configuration: MetalComputePipelineCache.Configuration(
-                source: Self.shader,
-                macros: ["VOLUME_HARDWARE_FILTERING": hardwareFiltering && device.supports32BitFloatFiltering,
-                         "VOLUME_EMPTY_SPACE_SKIP": emptySpaceSkipping],
-                functions: ["volumeRender", "volumeBrickRanges"]))
+                source: Self.shader, macros: macros, functions: ["volumeRender", "volumeBrickRanges"]))
         pipeline = pipelines["volumeRender"]!
         brickPipeline = pipelines["volumeBrickRanges"]!
         MetalPerformanceTrace.record("vr.pipeline", startedAt: traceStart, extra: ["cold": compiled])
@@ -759,6 +937,164 @@ public final class VolumeMetalRenderer {
         outputBuffer = nil; scalarBuffer = nil; geometryDepthBuffer = nil
         brickRanges = nil
         colourTable = nil; opacityTable = nil
+        maskVolumes = []; maskPalette = nil; maskParameters = nil
+    }
+
+    // MARK: Mask layers
+
+    /// A layer's labels on the GPU and which of its bricks hold one.
+    private struct MaskVolume {
+        let key: String
+        let labels: MTLTexture, bricks: MTLTexture
+        let bytes: Int
+    }
+    /// The shader's `MaskParams`.
+    struct MaskParams {
+        var worldToLabel: (simd_float4x4, simd_float4x4, simd_float4x4, simd_float4x4)
+        var rows: (SIMD4<UInt32>, SIMD4<UInt32>, SIMD4<UInt32>, SIMD4<UInt32>)
+    }
+    // The layers of the last render that drew some, kept while their keys
+    // stay: a frame that moves the camera uploads nothing, a change of a
+    // colour or an opacity makes the palette again, not the labels. As with
+    // the transfer function, a change makes new objects.
+    private var maskVolumes: [MaskVolume] = []
+    private var maskPalette: (keys: [String], texture: MTLTexture)?
+    private var maskParameters: (bytes: Data, buffer: MTLBuffer)?
+    /// Label volumes and palettes made so far.
+    public private(set) var maskVolumeUploads = 0, maskPaletteUploads = 0
+    /// Bytes of the label volumes on the GPU.
+    public var maskBytes: Int { maskVolumes.reduce(0) { $0 + $1.bytes } }
+
+    // Bound in the places of the layers a render does not draw; never read.
+    private lazy var noMaskVolume: MTLTexture? = {
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D; descriptor.pixelFormat = .r8Uint
+        descriptor.width = 1; descriptor.height = 1; descriptor.depth = 1
+        descriptor.storageMode = .private; descriptor.usage = .shaderRead
+        return device.makeTexture(descriptor: descriptor)
+    }()
+
+    /// The kernels that draw mask layers, shared with every other VR engine of the device and options.
+    private func maskKernels() throws -> (render: MTLComputePipelineState, bricks: MTLComputePipelineState) {
+        if let maskPipelines { return maskPipelines }
+        let traceStart = MetalPerformanceTrace.now()
+        let (pipelines, compiled) = try MetalComputePipelineCache.pipelines(
+            device: device,
+            configuration: MetalComputePipelineCache.Configuration(
+                source: Self.shader, macros: macros.merging(["VOLUME_MASKS": true]) { $1 },
+                functions: ["volumeRender", "volumeMaskBricks"]))
+        let made = (pipelines["volumeRender"]!, pipelines["volumeMaskBricks"]!)
+        maskPipelines = made
+        MetalPerformanceTrace.record("vr.mask_pipeline", startedAt: traceStart, extra: ["cold": compiled])
+        return made
+    }
+
+    /// What a render binds for `layers`: the kernel that draws them, four
+    /// label volumes, four brick volumes, the palette and the parameters.
+    /// Nil keeps the layers of an earlier render; nil and none bind nothing,
+    /// and the render runs the kernel that knows no layer.
+    private func maskBindings(_ layers: [VolumeMaskLayer]?) throws
+        -> (pipeline: MTLComputePipelineState?, textures: [MTLTexture], parameters: MTLBuffer?, count: Int) {
+        guard let layers else { return (nil, [], nil, 0) }
+        guard !layers.isEmpty else {
+            maskVolumes = []; maskPalette = nil; maskParameters = nil
+            return (nil, [], nil, 0)
+        }
+        guard let noMaskVolume else { throw ResliceFailure.memory("Metal refused the mask bindings.") }
+        // Layers that left go before the new ones come, so that replacing a
+        // layer does not hold both on the GPU.
+        maskVolumes.removeAll { kept in !layers.contains { $0.voxelKey == kept.key } }
+        var volumes: [MaskVolume] = []
+        for layer in layers {
+            if let kept = maskVolumes.first(where: { $0.key == layer.voxelKey }) { volumes.append(kept); continue }
+            let made = try maskVolume(for: layer)
+            maskVolumes.append(made)
+            volumes.append(made)
+        }
+        maskVolumes = volumes
+        let keys = layers.map(\.paletteKey)
+        let palette: MTLTexture
+        if let kept = maskPalette, kept.keys == keys {
+            palette = kept.texture
+        } else {
+            var bytes = Data()
+            for layer in layers { bytes.append(layer.palette) }
+            let width = VolumeMaskLayer.paletteWidth, rows = bytes.count / (width * 4)
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: rows, mipmapped: false)
+            descriptor.storageMode = .shared; descriptor.usage = .shaderRead
+            guard let texture = device.makeTexture(descriptor: descriptor) else { throw ResliceFailure.device("Metal refused the mask palette.") }
+            bytes.withUnsafeBytes { raw in
+                texture.replace(region: MTLRegionMake2D(0, 0, width, rows), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: width * 4)
+            }
+            maskPalette = (keys, texture)
+            maskPaletteUploads += 1
+            palette = texture
+        }
+        var parameters = MaskParams(worldToLabel: (matrix_identity_float4x4, matrix_identity_float4x4, matrix_identity_float4x4, matrix_identity_float4x4),
+                                    rows: (.zero, .zero, .zero, .zero))
+        var firstRow = 0
+        withUnsafeMutableBytes(of: &parameters) { raw in
+            for (index, layer) in layers.enumerated() {
+                raw.storeBytes(of: layer.voxelToWorld.inverse, toByteOffset: index * MemoryLayout<simd_float4x4>.stride, as: simd_float4x4.self)
+                raw.storeBytes(of: SIMD4(UInt32(firstRow), UInt32(layer.paletteRows), 0, 0),
+                               toByteOffset: 4 * MemoryLayout<simd_float4x4>.stride + index * MemoryLayout<SIMD4<UInt32>>.stride, as: SIMD4<UInt32>.self)
+                firstRow += layer.paletteRows
+            }
+        }
+        let bytes = withUnsafeBytes(of: &parameters) { Data($0) }
+        let buffer: MTLBuffer
+        if let kept = maskParameters, kept.bytes == bytes {
+            buffer = kept.buffer
+        } else {
+            guard let made = bytes.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) })
+            else { throw ResliceFailure.memory("Metal refused the mask parameters.") }
+            maskParameters = (bytes, made)
+            buffer = made
+        }
+        let none = max(0, VolumeMaskLayer.maximumLayers - volumes.count)
+        return (try maskKernels().render, volumes.map(\.labels) + Array(repeating: noMaskVolume, count: none)
+                    + volumes.map(\.bricks) + Array(repeating: noMaskVolume, count: none) + [palette], buffer, volumes.count)
+    }
+
+    /// Uploads a layer's labels and marks the bricks that hold one, before any render reads them.
+    private func maskVolume(for layer: VolumeMaskLayer) throws -> MaskVolume {
+        let traceStart = MetalPerformanceTrace.now()
+        let size = VolumeAllocation.describeMatrix(width: layer.width, height: layer.height, slices: layer.depth)
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D; descriptor.pixelFormat = layer.bytesPerLabel == 1 ? .r8Uint : .r16Uint
+        descriptor.width = layer.width; descriptor.height = layer.height; descriptor.depth = layer.depth
+        descriptor.storageMode = .shared; descriptor.usage = .shaderRead
+        guard let labels = device.makeTexture(descriptor: descriptor) else {
+            throw ResliceFailure.memory("Metal refused a \(size) mask of \(VolumeAllocation.describe(byteCount: layer.labels.count)).")
+        }
+        let rowBytes = layer.width * layer.bytesPerLabel
+        layer.labels.withUnsafeBytes { raw in
+            labels.replace(region: MTLRegionMake3D(0, 0, 0, layer.width, layer.height, layer.depth), mipmapLevel: 0, slice: 0,
+                           withBytes: raw.baseAddress!, bytesPerRow: rowBytes, bytesPerImage: rowBytes * layer.height)
+        }
+        let grid = MTLSize(width: (layer.width + 7) / 8, height: (layer.height + 7) / 8, depth: (layer.depth + 7) / 8)
+        descriptor.pixelFormat = .r8Uint
+        descriptor.width = grid.width; descriptor.height = grid.height; descriptor.depth = grid.depth
+        descriptor.storageMode = .private; descriptor.usage = [.shaderRead, .shaderWrite]
+        guard let bricks = device.makeTexture(descriptor: descriptor) else { throw ResliceFailure.memory("Metal refused the bricks of a \(size) mask.") }
+        let group = MTLSize(width: 4, height: 4, depth: 4)
+        let maskBrickPipeline = try maskKernels().bricks
+        if #available(macOS 26.0, *), let submitter {
+            _ = try submitter.dispatch(pipeline: maskBrickPipeline, textures: [labels, bricks], buffers: [], uniformsIndex: nil,
+                                       parameters: UnsafeRawBufferPointer(start: nil, count: 0), size: grid, threadsPerThreadgroup: group)
+        } else {
+            guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
+            else { throw ResliceFailure.memory("Metal refused the bricks of a \(size) mask.") }
+            encoder.setComputePipelineState(maskBrickPipeline)
+            encoder.setTexture(labels, index: 0); encoder.setTexture(bricks, index: 1)
+            encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
+            encoder.endEncoding()
+            command.commit(); command.waitUntilCompleted()
+            guard command.status == .completed else { throw command.error ?? ResliceFailure.device("The bricks of a mask failed.") }
+        }
+        maskVolumeUploads += 1
+        MetalPerformanceTrace.record("vr.mask_upload", startedAt: traceStart, extra: ["bytes": layer.labels.count])
+        return MaskVolume(key: layer.voxelKey, labels: labels, bricks: bricks, bytes: layer.labels.count)
     }
 
     /// The CLUT texture of `colour`, made only when the colours differ from the kept one.
@@ -873,6 +1209,8 @@ public final class VolumeMetalRenderer {
         guard let output = outputBuffer, let scalar = scalarBuffer else { throw ResliceFailure.memory("Metal refused the image.") }
         let clut = try colourTexture(for: request.transfer.colour)
         let opacity = try opacityBuffers(for: request.transfer.opacity)
+        // A projection draws no masks, and keeps those a composite render of the same view put there.
+        let masks = try maskBindings(request.mode == .composite ? request.masks : nil)
         // A harmless bound buffer when there is no geometry; the shader only
         // reads it when clipping.y is set. Reuse the allocation between frames.
         var depthBuffer = opacity.values
@@ -897,7 +1235,7 @@ public final class VolumeMetalRenderer {
             window: SIMD4(request.transfer.level, request.transfer.width, Float(request.mode.rawValue), request.shading.enabled ? 1 : 0),
             shading: request.shading.terms,
             cropMin: SIMD4(request.crop?.minimum ?? SIMD3(0, 0, 0), request.crop == nil ? 0 : 1),
-            cropMax: SIMD4(request.crop?.maximum ?? SIMD3(0, 0, 0), 0),
+            cropMax: SIMD4(request.crop?.maximum ?? SIMD3(0, 0, 0), Float(masks.count)),
             windowCenter: SIMD4(camera.windowCenter.x, camera.windowCenter.y, picture == nil ? 0 : 1, 0),
             background: SIMD4(request.background, request.scalarBackground),
             size: SIMD4(UInt32(request.width), UInt32(request.height), maxSteps, request.anchoredProjection ? 1 : 0),
@@ -915,8 +1253,9 @@ public final class VolumeMetalRenderer {
             let times: Metal4ComputeSubmitter.Times
             do {
                 times = try withUnsafeBytes(of: &params) { parameters in
-                    try submitter.dispatch(pipeline: pipeline, textures: [texture, clut, pictureTexture],
-                                           buffers: [opacity.values, output, scalar, nil, brickRanges, opacity.prefix, depthBuffer],
+                    try submitter.dispatch(pipeline: masks.pipeline ?? pipeline, textures: [texture, clut, pictureTexture] + masks.textures,
+                                           buffers: [opacity.values, output, scalar, nil, brickRanges, opacity.prefix, depthBuffer]
+                                               + (masks.parameters.map { [$0] } ?? []),
                                            uniformsIndex: 3, parameters: parameters,
                                            size: MTLSize(width: request.width, height: request.height, depth: 1),
                                            threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1),
@@ -944,7 +1283,7 @@ public final class VolumeMetalRenderer {
             throw ResliceFailure.device("Metal cannot encode the volume render.")
         }
         let started = DispatchTime.now().uptimeNanoseconds
-        encoder.setComputePipelineState(pipeline)
+        encoder.setComputePipelineState(masks.pipeline ?? pipeline)
         encoder.setTexture(texture, index: 0); encoder.setTexture(clut, index: 1); encoder.setTexture(pictureTexture, index: 2)
         encoder.setBuffer(opacity.values, offset: 0, index: 0); encoder.setBuffer(output, offset: 0, index: 1)
         encoder.setBuffer(scalar, offset: 0, index: 2)
@@ -952,6 +1291,8 @@ public final class VolumeMetalRenderer {
         encoder.setBuffer(brickRanges, offset: 0, index: 4)
         encoder.setBuffer(opacity.prefix, offset: 0, index: 5)
         encoder.setBuffer(depthBuffer, offset: 0, index: 6)
+        for (index, bound) in masks.textures.enumerated() { encoder.setTexture(bound, index: 3 + index) }
+        if let parameters = masks.parameters { encoder.setBuffer(parameters, offset: 0, index: 7) }
         let w = 8, h = 8
         encoder.dispatchThreads(MTLSize(width: request.width, height: request.height, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
@@ -1004,6 +1345,12 @@ public final class VolumeRendererBridge: NSObject {
     /// Set for the next renders of the host's: a composite render writes this
     /// texture and hands back no bytes.
     public var pictureTarget: MTLTexture?
+    /// Set for the next renders of the host's: the mask layers a composite
+    /// render draws. Nil draws none and keeps those on the GPU; an empty
+    /// list lets them go.
+    public var maskLayers: [VolumeMaskLayer]?
+    public var maskVolumeUploads: Int { engine.maskVolumeUploads }
+    public var maskBytes: Int { engine.maskBytes }
     public var renderCount: Int { engine.renderCount }
 
     /// What a render into `pictureTarget` did not hand back.
@@ -1211,7 +1558,7 @@ public final class VolumeRendererBridge: NSObject {
                                                   anchoredProjection: anchoredProjection,
                                                   clippingPlanes: stride(from: 0, to: clippingPlanes.count, by: 4).map { index in
                                                       SIMD4((0..<4).map { clippingPlanes[index + $0].floatValue }) },
-                                                  geometryDepth: geometryDepth)
+                                                  geometryDepth: geometryDepth, masks: maskLayers)
             if let scalarOut {
                 let result = try engine.render(request, scalarInto: scalarOut, picture: pictureTarget)
                 lastMilliseconds = result.milliseconds

@@ -52,7 +52,7 @@ ALLOWED = {
     'Horos Plugins': 'plugin origin', 'OsiriX Plugins': 'plugin origin',
     'Plugin validated in Horos': 'plugin origin', 'Plugin not validated in Horos': 'plugin origin',
     'No Horos plugin server available.': 'plugin origin',
-    'Your Horos Plugin here!': 'plugin origin', 'Not validated OsiriX plugin': 'plugin origin',
+    'Your Horos Plugin here!': 'plugin origin',
     'This plugin was made for Horos or OsiriX': 'plugin origin',
     # Importing from another application that is installed.
     'Your OsiriX files will not be modified': 'the other application',
