@@ -213,9 +213,9 @@ extension BrowserController {
 
         let database = horos_databaseIvar
         if let raised = HorosObjCException.caught({
-            if !(database?.isLocal() ?? false) {
-                (database as? RemoteDicomDatabase)?.object(item as? NSManagedObject, setValue: object, forKey: key)
-            }
+            // To the server of the database shown only what is its own: a
+            // row of another local database is written in that database.
+            FederatedStudySearch.server(of: item, shown: database)?.object(item as? NSManagedObject, setValue: object, forKey: key)
 
             guard let key else {
                 NSException(name: .invalidArgumentException, reason: "no key").raise()
@@ -234,7 +234,7 @@ extension BrowserController {
             BrowserObjC.log(raised, stack: true, "-[BrowserController setDatabaseValue:item:forKey:]")
         }
 
-        _ = database?.save(nil)
+        FederatedStudySearch.save(database, andOriginsOf: databaseSelection() ?? [])
 
         if let query = QueryController.current() {
             query.refresh(self)
@@ -248,7 +248,7 @@ extension BrowserController {
     @objc(outlineView:setObjectValue:forTableColumn:byItem:)
     func outlineView(_ outlineView: NSOutlineView!, setObjectValue object: Any!, for tableColumn: NSTableColumn!, byItem item: Any!) {
         if isDistantRow(item) { return }
-        if self.database?.isReadOnly ?? false { return }
+        if FederatedStudySearch.database(of: item, shown: database)?.isReadOnly ?? false { return }
         if StudyStates.openEditorIfChosen(object, column: tableColumn) { return }
 
         setDatabaseValue(object, item: item, forKey: tableColumn?.identifier.rawValue)

@@ -1818,15 +1818,6 @@
                                                 </binding>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Cobb 각 표시" id="14760">
-                                            <connections>
-                                                <binding destination="12279" name="value" keyPath="values.displayCobbAngle" id="14763">
-                                                    <dictionary key="options">
-                                                        <bool key="NSConditionallySetsEnabled" value="NO"/>
-                                                    </dictionary>
-                                                </binding>
-                                            </connections>
-                                        </menuItem>
                                         <menuItem isSeparatorItem="YES" id="1444">
                                             <modifierMask key="keyEquivalentModifierMask" command="YES"/>
                                         </menuItem>
@@ -2119,7 +2110,7 @@ CA
                             <menuItem isSeparatorItem="YES" id="12990">
                                 <modifierMask key="keyEquivalentModifierMask" command="YES"/>
                             </menuItem>
-                            <menuItem title="플러그인 관리자 ..." id="12989">
+                            <menuItem title="플러그인 관리자..." id="12989">
                                 <connections>
                                     <action selector="showWindow:" target="12930" id="12991"/>
                                 </connections>

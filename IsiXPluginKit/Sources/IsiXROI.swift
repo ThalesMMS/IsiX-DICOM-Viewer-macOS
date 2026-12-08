@@ -10,7 +10,18 @@
 
 import Foundation
 
-/// Identifies one ROI for as long as it exists in its viewer.
+/// Identifies one ROI of a viewer: the same identifier each time the ROI is
+/// read, for as long as it exists.
+///
+/// In an application that knows the `roi.identity` capability the identifier
+/// is also the same after the series is saved and opened again, in the same
+/// viewer or another: the application keeps it with the ROI, in the ROIs it
+/// saves for the series. A plugin keeps `description` (or `rawValue`) in its
+/// own data and makes the identifier again with `init(uuidString:)`. A ROI
+/// saved by an application without the capability gets its identifier the
+/// first time a plugin is told of it, and keeps it once the series is saved.
+/// A copy of a ROI is another ROI, with another identifier. See the README
+/// for what does not keep an identifier.
 public struct IsiXROIID: Hashable, Sendable, CustomStringConvertible {
     public let rawValue: UUID
 
@@ -19,7 +30,53 @@ public struct IsiXROIID: Hashable, Sendable, CustomStringConvertible {
         self.rawValue = rawValue
     }
 
+    /// The identifier whose `description` is `uuidString`, as a plugin kept
+    /// it; nil when the text is not one. Needs no capability; a plugin that
+    /// relies on identifiers kept across sessions declares `roi.identity`.
+    public init?(uuidString: String) {
+        guard let value = UUID(uuidString: uuidString) else { return nil }
+        self.rawValue = value
+    }
+
     public var description: String { rawValue.uuidString }
+}
+
+/// A group of ROIs, as the application's own Group command makes one: the
+/// ROIs of a group that lie on one image are selected and moved together by
+/// the user. A plugin also uses a group to name the ROIs it made, on any
+/// number of images, and to change or remove them together
+/// (`IsiXROIQuery.group`). The group is saved with each ROI.
+public struct IsiXROIGroup: Hashable, Sendable {
+    /// The group's number in the application; 0 is no group.
+    public let rawValue: Double
+
+    public init(rawValue: Double) {
+        self.rawValue = rawValue
+    }
+
+    /// A new group, which no ROI belongs to yet.
+    public init() {
+        self.rawValue = GroupNumbers.shared.next()
+    }
+
+    /// No group. In an update it takes the ROI out of its group; in a query
+    /// it names the ROIs that belong to none.
+    public static let none = IsiXROIGroup(rawValue: 0)
+}
+
+/// The numbers of new groups: the moment each was made, as the application
+/// numbers its own, and never the same twice in a process.
+private final class GroupNumbers: @unchecked Sendable {
+    static let shared = GroupNumbers()
+    private let lock = NSLock()
+    private var last = 0.0
+
+    func next() -> Double {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date().timeIntervalSinceReferenceDate
+        last = now > last ? now : last.nextUp
+        return last
+    }
 }
 
 public enum IsiXROIKind: Hashable, Sendable {
@@ -69,7 +126,8 @@ public struct IsiXROI: Hashable, Sendable {
     public var slice: Int
     public var phase: Int
     /// The ROI's points in pixel units of its image. A rectangle and an oval
-    /// have two: opposite corners of their bounding box.
+    /// have two: opposite corners of their bounding box. A text has one, its
+    /// middle, in applications that know `roi.attributes` (none before).
     public var points: [IsiXPixelPoint]
     /// The same points in the patient coordinate system, in millimetres.
     public var patientPoints: [IsiXVector3]
@@ -84,6 +142,26 @@ public struct IsiXROI: Hashable, Sendable {
     /// The opacity the viewer draws the ROI with, from 0 (transparent) to 1.
     /// Nil when the application did not report it.
     public var opacity: Double?
+    /// The group the ROI belongs to; nil when it belongs to none, or the
+    /// application did not report it.
+    public var group: IsiXROIGroup?
+    /// Whether the user can neither move, reshape nor delete the ROI. A
+    /// hidden ROI is locked.
+    public var isLocked = false
+    /// Whether the viewer leaves the ROI out of what it draws; the ROI stays
+    /// on its image and is saved with it.
+    public var isHidden = false
+
+    @_spi(IsiXHost)
+    public init(id: IsiXROIID, kind: IsiXROIKind, name: String, comment: String, slice: Int, phase: Int,
+                points: [IsiXPixelPoint], patientPoints: [IsiXVector3], isSelected: Bool = false, showsTextBox: Bool = true,
+                color: IsiXROIColor?, opacity: Double?, group: IsiXROIGroup?, isLocked: Bool, isHidden: Bool) {
+        self.init(id: id, kind: kind, name: name, comment: comment, slice: slice, phase: phase, points: points,
+                  patientPoints: patientPoints, isSelected: isSelected, showsTextBox: showsTextBox, color: color, opacity: opacity)
+        self.group = group
+        self.isLocked = isLocked
+        self.isHidden = isHidden
+    }
 
     @_spi(IsiXHost)
     public init(id: IsiXROIID, kind: IsiXROIKind, name: String, comment: String, slice: Int, phase: Int,
@@ -130,9 +208,18 @@ public struct IsiXROIUpdate: Hashable, Sendable {
     /// The new opacity, from 0 (transparent) to 1. Needs the `roi.color`
     /// capability.
     public var opacity: Double?
+    /// The group the ROI joins; `IsiXROIGroup.none` takes it out of its
+    /// group. Needs the `roi.attributes` capability.
+    public var group: IsiXROIGroup?
+    /// Locks or unlocks the ROI for the user. A plugin changes a locked ROI
+    /// as any other, except its points. Needs the `roi.attributes` capability.
+    public var isLocked: Bool?
+    /// Hides or shows the ROI. Needs the `roi.attributes` capability.
+    public var isHidden: Bool?
 
-    // Kept for plugins built against a kit without colour and opacity; the
-    // initializer below takes the same arguments and these two.
+    // Kept for plugins built against a kit without colour and opacity, and
+    // against one without group, lock and hidden state; the last initializer
+    // takes the arguments of both and those three.
     @_disfavoredOverload
     public init(points: [IsiXPixelPoint]? = nil, kind: IsiXROIKind? = nil, name: String? = nil, comment: String? = nil,
                 isSelected: Bool? = nil, showsTextBox: Bool? = nil) {
@@ -140,8 +227,16 @@ public struct IsiXROIUpdate: Hashable, Sendable {
                   showsTextBox: showsTextBox, color: nil, opacity: nil)
     }
 
+    @_disfavoredOverload
     public init(points: [IsiXPixelPoint]? = nil, kind: IsiXROIKind? = nil, name: String? = nil, comment: String? = nil,
                 isSelected: Bool? = nil, showsTextBox: Bool? = nil, color: IsiXROIColor? = nil, opacity: Double? = nil) {
+        self.init(points: points, kind: kind, name: name, comment: comment, isSelected: isSelected, showsTextBox: showsTextBox,
+                  color: color, opacity: opacity, group: nil, isLocked: nil, isHidden: nil)
+    }
+
+    public init(points: [IsiXPixelPoint]? = nil, kind: IsiXROIKind? = nil, name: String? = nil, comment: String? = nil,
+                isSelected: Bool? = nil, showsTextBox: Bool? = nil, color: IsiXROIColor? = nil, opacity: Double? = nil,
+                group: IsiXROIGroup? = nil, isLocked: Bool? = nil, isHidden: Bool? = nil) {
         self.points = points
         self.kind = kind
         self.name = name
@@ -150,6 +245,63 @@ public struct IsiXROIUpdate: Hashable, Sendable {
         self.showsTextBox = showsTextBox
         self.color = color
         self.opacity = opacity
+        self.group = group
+        self.isLocked = isLocked
+        self.isHidden = isHidden
+    }
+}
+
+/// Which ROIs of a viewer a call applies to, on every image and phase of
+/// its series: `IsiXViewer.rois(matching:)`, `updateROIs(matching:_:)` and
+/// `removeROIs(matching:)`. Every criterion given must hold; one left nil
+/// holds for every ROI, so a query without any names all the ROIs of the
+/// viewer.
+public struct IsiXROIQuery: Hashable, Sendable {
+    /// These ROIs, by identifier.
+    public var ids: Set<IsiXROIID>?
+    /// The ROIs of this group; `IsiXROIGroup.none` names those of no group.
+    public var group: IsiXROIGroup?
+    /// The ROIs with exactly this name.
+    public var name: String?
+    /// The ROIs whose name begins with this text.
+    public var namePrefix: String?
+    public var kinds: Set<IsiXROIKind>?
+    /// The ROIs on these slices.
+    public var slices: ClosedRange<Int>?
+    /// The ROIs of this phase.
+    public var phase: Int?
+    public var isLocked: Bool?
+    public var isHidden: Bool?
+
+    public init(ids: Set<IsiXROIID>? = nil, group: IsiXROIGroup? = nil, name: String? = nil, namePrefix: String? = nil,
+                kinds: Set<IsiXROIKind>? = nil, slices: ClosedRange<Int>? = nil, phase: Int? = nil,
+                isLocked: Bool? = nil, isHidden: Bool? = nil) {
+        self.ids = ids
+        self.group = group
+        self.name = name
+        self.namePrefix = namePrefix
+        self.kinds = kinds
+        self.slices = slices
+        self.phase = phase
+        self.isLocked = isLocked
+        self.isHidden = isHidden
+    }
+
+    /// Every ROI of the viewer.
+    public static let all = IsiXROIQuery()
+
+    /// Whether `roi`, as it was read, is one of the ROIs the query names.
+    public func matches(_ roi: IsiXROI) -> Bool {
+        if let ids, !ids.contains(roi.id) { return false }
+        if let group, (roi.group ?? .none) != group { return false }
+        if let name, roi.name != name { return false }
+        if let namePrefix, !roi.name.hasPrefix(namePrefix) { return false }
+        if let kinds, !kinds.contains(roi.kind) { return false }
+        if let slices, !slices.contains(roi.slice) { return false }
+        if let phase, roi.phase != phase { return false }
+        if let isLocked, roi.isLocked != isLocked { return false }
+        if let isHidden, roi.isHidden != isHidden { return false }
+        return true
     }
 }
 
@@ -179,8 +331,14 @@ public struct IsiXROIMask: Hashable, Sendable {
 }
 
 /// A ROI to create. Points are in pixel units; a rectangle and an oval take
-/// two opposite corners of their bounding box, a point one, a line two, and a
-/// polygon or polyline at least two. A brush ROI takes a mask and no points.
+/// two opposite corners of their bounding box, a point one, a line two, a
+/// polygon at least three and a polyline at least two. A brush ROI takes a
+/// mask and no points.
+///
+/// A text takes one point, where its middle goes, and its `name` is the text
+/// shown (a `comment` is shown under it). An angle takes three points, its
+/// vertex the second. An application from before `roi.attributes` creates
+/// neither and throws `unsupportedROIKind` for them.
 public struct IsiXROIDraft: Hashable, Sendable {
     public var kind: IsiXROIKind
     public var points: [IsiXPixelPoint]
@@ -197,9 +355,21 @@ public struct IsiXROIDraft: Hashable, Sendable {
     /// The opacity of the ROI, from 0 (transparent) to 1; the application's
     /// default for its kind when nil. Needs the `roi.color` capability.
     public var opacity: Double?
+    /// The ROI's comment. Needs the `roi.attributes` capability.
+    public var comment: String?
+    /// The group the ROI belongs to; none when nil. Needs the
+    /// `roi.attributes` capability.
+    public var group: IsiXROIGroup?
+    /// Whether the ROI is created locked for the user; not when nil. Needs
+    /// the `roi.attributes` capability.
+    public var isLocked: Bool?
+    /// Whether the ROI is created hidden; not when nil. Needs the
+    /// `roi.attributes` capability.
+    public var isHidden: Bool?
 
-    // Kept for plugins built against a kit without colour and opacity; the
-    // initializers below take the same arguments and these two.
+    // Kept for plugins built against a kit without colour and opacity, and
+    // against one without comment, group, lock and hidden state; the last
+    // two initializers take the arguments of the others and those four.
     @_disfavoredOverload
     public init(kind: IsiXROIKind, points: [IsiXPixelPoint], name: String? = nil, slice: Int? = nil, phase: Int? = nil) {
         self.init(kind: kind, points: points, name: name, slice: slice, phase: phase, color: nil, opacity: nil)
@@ -210,8 +380,23 @@ public struct IsiXROIDraft: Hashable, Sendable {
         self.init(mask: mask, name: name, slice: slice, phase: phase, color: nil, opacity: nil)
     }
 
+    @_disfavoredOverload
     public init(kind: IsiXROIKind, points: [IsiXPixelPoint], name: String? = nil, slice: Int? = nil, phase: Int? = nil,
                 color: IsiXROIColor? = nil, opacity: Double? = nil) {
+        self.init(kind: kind, points: points, name: name, slice: slice, phase: phase, color: color, opacity: opacity,
+                  comment: nil, group: nil, isLocked: nil, isHidden: nil)
+    }
+
+    @_disfavoredOverload
+    public init(mask: IsiXROIMask, name: String? = nil, slice: Int? = nil, phase: Int? = nil,
+                color: IsiXROIColor? = nil, opacity: Double? = nil) {
+        self.init(mask: mask, name: name, slice: slice, phase: phase, color: color, opacity: opacity,
+                  comment: nil, group: nil, isLocked: nil, isHidden: nil)
+    }
+
+    public init(kind: IsiXROIKind, points: [IsiXPixelPoint], name: String? = nil, slice: Int? = nil, phase: Int? = nil,
+                color: IsiXROIColor? = nil, opacity: Double? = nil, comment: String? = nil, group: IsiXROIGroup? = nil,
+                isLocked: Bool? = nil, isHidden: Bool? = nil) {
         self.kind = kind
         self.points = points
         self.name = name
@@ -219,12 +404,18 @@ public struct IsiXROIDraft: Hashable, Sendable {
         self.phase = phase
         self.color = color
         self.opacity = opacity
+        self.comment = comment
+        self.group = group
+        self.isLocked = isLocked
+        self.isHidden = isHidden
     }
 
     /// A brush ROI of the pixels of `mask` that are inside the image.
     public init(mask: IsiXROIMask, name: String? = nil, slice: Int? = nil, phase: Int? = nil,
-                color: IsiXROIColor? = nil, opacity: Double? = nil) {
-        self.init(kind: .brush, points: [], name: name, slice: slice, phase: phase, color: color, opacity: opacity)
+                color: IsiXROIColor? = nil, opacity: Double? = nil, comment: String? = nil, group: IsiXROIGroup? = nil,
+                isLocked: Bool? = nil, isHidden: Bool? = nil) {
+        self.init(kind: .brush, points: [], name: name, slice: slice, phase: phase, color: color, opacity: opacity,
+                  comment: comment, group: group, isLocked: isLocked, isHidden: isHidden)
         self.mask = mask
     }
 }
@@ -251,5 +442,42 @@ public struct IsiXROIStatistics: Hashable, Sendable {
         self.sum = sum
         self.area = area
         self.length = length
+    }
+}
+
+/// Measurements of a region over the images of a phase, computed by the
+/// host: a set of ROIs (`IsiXViewer.volumeStatistics(of:progress:)`) or one
+/// label of a mask layer (`volumeStatistics(ofLabel:inMaskLayer:progress:)`).
+///
+/// The region's voxels on each image are those the 2D measurement of that
+/// image takes; a voxel inside two ROIs of an image counts once. The values
+/// are the image's, as `IsiXROIStatistics` measures them, and the deviation is
+/// the sample deviation (n - 1). With no voxel every value is zero.
+public struct IsiXVolumeStatistics: Hashable, Sendable {
+    /// The voxels inside the region.
+    public var voxelCount: Int
+    public var mean: Double
+    public var standardDeviation: Double
+    public var minimum: Double
+    public var maximum: Double
+    public var sum: Double
+    /// The volume of the region in mm³: on each image, its voxels times the
+    /// pixel spacing, times the slice spacing of the phase
+    /// (`IsiXVolume.sliceSpacing`).
+    public var volume: Double
+
+    /// The volume in millilitres (cm³).
+    public var volumeInMilliliters: Double { volume / 1000 }
+
+    @_spi(IsiXHost)
+    public init(voxelCount: Int, mean: Double, standardDeviation: Double, minimum: Double, maximum: Double, sum: Double,
+                volume: Double) {
+        self.voxelCount = voxelCount
+        self.mean = mean
+        self.standardDeviation = standardDeviation
+        self.minimum = minimum
+        self.maximum = maximum
+        self.sum = sum
+        self.volume = volume
     }
 }

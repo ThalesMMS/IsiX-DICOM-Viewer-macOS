@@ -1,0 +1,2 @@
+/* The line the application's plugin manager shows under the plugin's name. */
+"CFBundleGetInfoString" = "Sends the studies of the local database to a DICOM node, skipping the ones the node already has.";

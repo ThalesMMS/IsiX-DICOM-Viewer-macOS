@@ -22,7 +22,7 @@ format and entry point; it must never be instantiated:
   bezier path (the statement CPRController's Load Path runs is taken from
   CPRController.swift, or CPRController.m before its move to Swift, and compiled).
 What the formats hold still reads back: real ROIs (polygon, brush, volume
-length) made and archived by the ROI the application is built from, with
+length, volume path) made and archived by the ROI the application is built from, with
 zero padding after them as a DICOM value has, and in a big-endian
 ("typedstream") archive; a CLUT curve and colours; a CPR path saved as
 -saveBezierPathToFile: saves it. When ../DICOM_Example is present, every ROI
@@ -210,7 +210,7 @@ ROI_BRIDGE = r'''
 #import "HorosObjCException.h"
 
 // ROI as ROI.h declares what the harness uses; the ROI linked is the application's.
-typedef NS_ENUM(short, ToolMode) { tMesure = 5, tCPolygon = 11, tPlain = 20 };
+typedef NS_ENUM(short, ToolMode) { tMesure = 5, tOPolygon = 10, tCPolygon = 11, tPlain = 20 };
 @interface ROI : NSObject <NSCoding>
 - (id) initWithType: (ToolMode) itype :(float) ipixelSpacingx :(float) ipixelSpacingy :(NSPoint) iimageOrigin;
 - (id) initWithTexture: (unsigned char*)tBuff  textWidth:(int)tWidth textHeight:(int)tHeight textName:(NSString*)tName
@@ -227,6 +227,9 @@ typedef NS_ENUM(short, ToolMode) { tMesure = 5, tCPolygon = 11, tPlain = 20 };
 @end
 @interface HorosVolumeLengthROI : ROI
 @property(copy) NSDictionary *volumeLength;
+@property(readonly) double distanceMM;
+@end
+@interface IsiXVolumePathROI : HorosVolumeLengthROI
 @end
 '''
 
@@ -276,6 +279,14 @@ func volumePayload() -> NSMutableDictionary {
     return NSMutableDictionary(dictionary: ["version": 1, "id": "V1", "series": "1.2.3", "frameOfReference": "1.2.3.4",
                                             "a": [0, 0, 0], "b": [3, 4, 12.5], "temporalIndex": 0])
 }
+/// An open polygon through three slices: 5 mm along the first, then 12.5 mm through the others.
+func volumePath() -> ROI {
+    let roi = IsiXVolumePathROI(type: .tOPolygon, 1, 1, .zero)!
+    roi.volumeLength = ["version": 1, "id": "P1", "series": "1.2.3", "frameOfReference": "1.2.3.4", "temporalIndex": 0,
+                        "points": [[0, 0, 0], [3, 4, 0], [3, 4, 12.5]], "smoothed": false]
+    roi.points = NSMutableArray(array: [MyPoint(point: NSPoint(x: 3, y: 4))])
+    return roi
+}
 func volumeLength(_ payload: NSDictionary) -> ROI {
     let roi = HorosVolumeLengthROI(type: .tMesure, 1, 1, .zero)!
     roi.volumeLength = payload as? [AnyHashable: Any]
@@ -309,6 +320,7 @@ func same(_ decoded: NSArray?, _ original: [ROI], _ label: String) {
         if let o = o as? HorosVolumeLengthROI {
             check((d as? HorosVolumeLengthROI)?.volumeLength as NSDictionary? == o.volumeLength as NSDictionary?,
                   "\(label): the volume length payload changed")
+            check((d as? HorosVolumeLengthROI)?.distanceMM == o.distanceMM, "\(label): the volume measure of \(o.name ?? "") changed")
         }
     }
 }
@@ -320,7 +332,8 @@ func refused(_ decoded: Any?, _ label: String) {
     markerRuns = 0
 }
 
-let rois = [polygon(), brush(), volumeLength(volumePayload())]
+let rois = [polygon(), brush(), volumeLength(volumePayload()), volumePath()]
+check((rois[3] as? HorosVolumeLengthROI)?.distanceMM == 17.5, "a path of 5 and 12.5 mm measures \((rois[3] as? HorosVolumeLengthROI)?.distanceMM ?? -1)")
 for (index, roi) in rois.enumerated() {
     roi.rgbcolor = RGBColor(red: UInt16(12345 + index), green: 45678, blue: 23456)
     roi.opacity = 0.5

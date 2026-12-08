@@ -377,7 +377,7 @@
                                         <action selector="setROITool:" target="-2" id="2004"/>
                                     </connections>
                                 </menuItem>
-                                <menuItem title="Динамический угол" tag="27" id="2003">
+                                <menuItem title="Угол Кобба" tag="27" id="2003">
                                     <modifierMask key="keyEquivalentModifierMask"/>
                                     <connections>
                                         <action selector="setROITool:" target="-2" id="2005"/>
@@ -1415,11 +1415,11 @@
                         <font key="font" metaFont="miniSystem"/>
                         <menu key="menu" title="Другие виды" id="1054">
                             <items>
-                                <menuItem title="пустой" id="1057"/>
-                                <menuItem title="непрочитанный" tag="1" id="1056"/>
+                                <menuItem title="пусто" id="1057"/>
+                                <menuItem title="не прочитано" tag="1" id="1056"/>
                                 <menuItem title="просмотрено" tag="2" id="1055"/>
-                                <menuItem title="продиктован" tag="3" id="1058"/>
-                                <menuItem title="валидированный" tag="4" id="2535"/>
+                                <menuItem title="продиктовано" tag="3" id="1058"/>
+                                <menuItem title="проверено" tag="4" id="2535"/>
                             </items>
                         </menu>
                     </popUpButtonCell>

@@ -130,6 +130,7 @@ public final class PlanarHostRenderer: NSObject {
     private var identity: VolumeIdentity?
     private var sessionID: Int?
     private var passes: PlanarFinishingPasses?
+    private var maskPass: PlanarMaskPass?
     private weak var presentedLayer: CAMetalLayer?
     private var presentation: (frame: PlanarFrame, size: CGSize, inverted: Bool)?
     @objc public private(set) var failureReason: String?
@@ -138,6 +139,10 @@ public final class PlanarHostRenderer: NSObject {
     @objc public private(set) var gpuMilliseconds: Double = 0
     @objc public private(set) var renderedFrameCount: Int = 0
     @objc public private(set) var encodedGPUCommand = false
+    /// For integration probes: the label planes and the palettes of masks
+    /// uploaded since the renderer was made.
+    @objc public var maskPlaneUploads: Int { maskPass?.planeUploads ?? 0 }
+    @objc public var maskPaletteUploads: Int { maskPass?.paletteUploads ?? 0 }
 
     /// Which submission path drew the last frame, for the record and the trace.
     @objc public var backendName: String { renderer?.name ?? "" }
@@ -160,6 +165,7 @@ public final class PlanarHostRenderer: NSObject {
     @objc public func invalidate() {
         renderer?.clear(); frame = nil; identity = nil; sessionID = nil
         presentedLayer = nil; presentation = nil
+        maskPass?.clear()
     }
 
     private func backend() throws -> PlanarBackend {
@@ -178,6 +184,18 @@ public final class PlanarHostRenderer: NSObject {
         let made = try PlanarFinishingPasses(device: device)
         passes = made
         return made
+    }
+
+    /// Lays the frame's masks over the finished picture in `target`; a frame
+    /// without one costs nothing, not even the pass.
+    private func drawMasks(of frame: PlanarFrame, into target: MTLTexture, device: MTLDevice) throws {
+        guard !frame.masks.isEmpty else { return }
+        let pass: PlanarMaskPass
+        if let maskPass { pass = maskPass } else {
+            pass = try PlanarMaskPass(device: device)
+            maskPass = pass
+        }
+        try pass.draw(frame, into: target)
     }
 
     /// Makes `snapshot` the frame the backend draws. A session, when the view
@@ -232,6 +250,8 @@ public final class PlanarHostRenderer: NSObject {
             guard let drawable = layer.nextDrawable() else { throw PlanarMetalRenderer.failure() }
             let gpu = try renderer.render(into: drawable.texture)
             if inverted { try finishing(renderer.device).invert(drawable.texture) }
+            // After the inversion: a label keeps its colour in an inverted view.
+            try drawMasks(of: frame, into: drawable.texture, device: renderer.device)
             drawable.present()
             gpuMilliseconds = gpu
             encodedGPUCommand = true
@@ -274,6 +294,7 @@ public final class PlanarHostRenderer: NSObject {
             _ = try renderer.render(into: target)
             let passes = try finishing(renderer.device)
             if inverted { try passes.invert(target) }
+            if let frame { try drawMasks(of: frame, into: target, device: renderer.device) }
             try passes.bringToCPU(target)
             var bytes = Data(count: width * height * 4)
             bytes.withUnsafeMutableBytes { buffer in
@@ -349,5 +370,85 @@ final class PlanarFinishingPasses {
 
     func clear(_ target: MTLTexture, to colour: MTLClearColor) throws {
         try run(target, load: .clear, clear: colour, draw: false)
+    }
+}
+
+/// The label masks of a frame, laid over its finished picture - the image,
+/// the fused series and the inversion - by `planarMaskFragment` of the shared
+/// shader, one draw a mask in the order laid, whichever backend drew the
+/// picture. A mask's labels go up once for each slice shown and its palette
+/// once for each change of colour, visibility or opacity: the textures of
+/// the frame drawn last are kept, by key, and the others let go. A texture
+/// is never written after it is made.
+final class PlanarMaskPass {
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    private var planes: [String: MTLTexture] = [:]
+    private var palettes: [String: MTLTexture] = [:]
+    private(set) var planeUploads = 0
+    private(set) var paletteUploads = 0
+
+    init(device: MTLDevice) throws {
+        self.device = device
+        guard let queue = device.makeCommandQueue() else { throw PlanarMetalRenderer.failure() }
+        self.queue = queue
+        pipeline = try PlanarMetalRenderer.PipelineCache.pipeline(device: device, source: PlanarMetalRenderer.shader,
+            key: PlanarMetalRenderer.PipelineCache.Key(vertex: "planarVertex", fragment: "planarMaskFragment",
+                                                       colorFormat: .bgra8Unorm, sampleCount: 1, blending: true,
+                                                       keepsTargetAlpha: true))
+    }
+
+    func clear() {
+        planes = [:]
+        palettes = [:]
+    }
+
+    private func texture(_ format: MTLPixelFormat, width: Int, height: Int, bytes: Data, bytesPerRow: Int) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .shared; descriptor.usage = .shaderRead
+        guard let made = device.makeTexture(descriptor: descriptor) else { throw PlanarMetalRenderer.failure() }
+        bytes.withUnsafeBytes { raw in
+            made.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: bytesPerRow)
+        }
+        return made
+    }
+
+    func draw(_ frame: PlanarFrame, into target: MTLTexture) throws {
+        guard !frame.masks.isEmpty else { return }
+        var keptPlanes: [String: MTLTexture] = [:], keptPalettes: [String: MTLTexture] = [:]
+        var bound: [(labels: MTLTexture, palette: MTLTexture)] = []
+        for mask in frame.masks {
+            let labels: MTLTexture
+            if let kept = keptPlanes[mask.planeKey] ?? planes[mask.planeKey] { labels = kept } else {
+                labels = try texture(mask.bytesPerLabel == 1 ? .r8Uint : .r16Uint, width: mask.width, height: mask.height,
+                                     bytes: mask.labels, bytesPerRow: mask.width * mask.bytesPerLabel)
+                planeUploads += 1
+            }
+            let palette: MTLTexture
+            if let kept = keptPalettes[mask.paletteKey] ?? palettes[mask.paletteKey] { palette = kept } else {
+                palette = try texture(.rgba8Unorm, width: 256, height: mask.paletteRows, bytes: mask.palette, bytesPerRow: 1024)
+                paletteUploads += 1
+            }
+            keptPlanes[mask.planeKey] = labels
+            keptPalettes[mask.paletteKey] = palette
+            bound.append((labels, palette))
+        }
+        (planes, palettes) = (keptPlanes, keptPalettes)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .load; pass.colorAttachments[0].storeAction = .store
+        guard let command = queue.makeCommandBuffer(),
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { throw PlanarMetalRenderer.failure() }
+        var parameters = PlanarMetalRenderer.parameters(for: frame, width: target.width, height: target.height)
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentBytes(&parameters, length: 4 * MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        for (labels, palette) in bound {
+            encoder.setFragmentTexture(labels, index: 0); encoder.setFragmentTexture(palette, index: 1)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        encoder.endEncoding()
+        command.commit(); command.waitUntilCompleted()
+        guard command.status == .completed else { throw command.error ?? PlanarMetalRenderer.failure() }
     }
 }

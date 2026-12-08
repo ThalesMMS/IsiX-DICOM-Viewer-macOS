@@ -644,12 +644,14 @@ OFBool IsiXDCMTKMoveContext::mapMoveDestination(
   const char *dstAE, OFString& dstPeer, int *dstPort)
 {
     // The application finds the node of Locations with that title (or, failing
-    // that, that name), and the transfer syntaxes to offer it.
+    // that, that name), and the transfer syntaxes to offer it. The numeric
+    // address of the peer that asked chooses among nodes that share the title.
     if (!destinationLookup) return OFFalse;
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     NSString *moveDestination = [NSString stringWithCString:dstAE encoding:NSISOLatin1StringEncoding];
+    NSString *peer = origPeer && origPeer[0] ? [NSString stringWithCString:origPeer encoding:NSISOLatin1StringEncoding] : nil;
     IsiXDCMTKMoveDestination *destination =
-        moveDestination ? ((IsiXDCMTKMoveDestinationLookup)destinationLookup)(moveDestination) : nil;
+        moveDestination ? ((IsiXDCMTKMoveDestinationLookup)destinationLookup)(moveDestination, peer) : nil;
     const char *host = [destination.host cStringUsingEncoding:NSISOLatin1StringEncoding];
     OFBool found = destination != nil && host != NULL;
     if (found)

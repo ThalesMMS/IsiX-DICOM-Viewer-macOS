@@ -41,10 +41,10 @@ import Dispatch
 import Foundation
 
 // The pixel work of a 2D viewer's reslice: gathering every new slice from the
-// stack, along its rows or its columns, and scaling it to square pixels. The
-// viewer allocates the new volume and makes the new slices; the gathering
-// runs on the process's SeriesResliceWorker, one reslice at a time, each on
-// every processor.
+// stack, along its rows or its columns, and resampling its rows to square
+// pixels where the plan places them. The viewer allocates the new volume and
+// makes the new slices; the gathering runs on the process's
+// SeriesResliceWorker, one reslice at a time, each on every processor.
 
 /// The new slices of a reslice of one time point, and where their pixels
 /// come from. It holds the addresses of the stack's slices and of the new
@@ -53,13 +53,13 @@ import Foundation
 public struct SeriesResliceJob: @unchecked Sendable {
 
     enum Source {
-        /// X reslice: the rows of these slices (an even number of them), of
-        /// `width` floats each.
+        /// X reslice: the rows of these slices (the plan's
+        /// `gatheredSliceCount`), of `width` floats each.
         case rows([UnsafePointer<Float>], width: Int)
-        /// Y reslice: the columns of `count` slices (an even number of them)
-        /// stored one after the other from `base` (the last one for a
-        /// positive sign, read backwards), `sliceFloatCount` floats each, in
-        /// rows of `rowFloats`.
+        /// Y reslice: the columns of `count` slices (the plan's
+        /// `gatheredSliceCount`) stored one after the other from `base` (the
+        /// last one for a positive sign, read backwards), `sliceFloatCount`
+        /// floats each, in rows of `rowFloats`.
         case columns(base: UnsafePointer<Float>, count: Int, sliceFloatCount: Int, rowFloats: Int)
     }
 
@@ -83,25 +83,36 @@ public struct SeriesResliceJob: @unchecked Sendable {
                          plan: plan, sign: sign, destinations: destinations)
     }
 
-    /// Gathers new slice `index`, and scales it to square pixels when the
-    /// plan says so. Only the rows gathered are scaled, one per slice taken
-    /// from the stack: the last slice of an odd stack is left out, so its row
-    /// is never written, and scaling it would spread whatever the new volume
-    /// held there (a NaN reaches the whole slice).
+    /// Gathers new slice `index`. Squared, its rows are first gathered aside,
+    /// one per slice, then resampled into every row of the new slice where
+    /// the plan places them (`rowSampling`); otherwise each slice gives its
+    /// row of the new slice directly.
     func gather(_ index: Int) {
         let destination = destinations[index]
+        let count: Int
+        switch source {
+        case let .rows(slices, _): count = slices.count
+        case let .columns(_, columnCount, _, _): count = columnCount
+        }
+        guard let sampling = plan.rowSampling(gathered: count) else {
+            gather(index, into: destination)
+            return
+        }
+        let rows = UnsafeMutablePointer<Float>.allocate(capacity: count * plan.width)
+        defer { rows.deallocate() }
+        gather(index, into: rows)
+        SeriesReslice.resampleRows(rows, rows: count, into: destination, newRows: plan.height, width: plan.width,
+                                   first: sampling.first, step: sampling.step)
+    }
+
+    /// The rows of new slice `index`, one per slice gathered, into `rows`.
+    private func gather(_ index: Int, into rows: UnsafeMutablePointer<Float>) {
         switch source {
         case let .rows(slices, width):
-            SeriesReslice.gatherRows(slices, row: index, sourceWidth: width, width: plan.width, into: destination, sign: sign)
-            if plan.square {
-                SeriesReslice.scaleRows(destination, rows: slices.count, newRows: plan.height, width: plan.width)
-            }
+            SeriesReslice.gatherRows(slices, row: index, sourceWidth: width, width: plan.width, into: rows, sign: sign)
         case let .columns(base, count, sliceFloatCount, rowFloats):
             SeriesReslice.gatherColumns(base, column: index, count: count, sliceFloatCount: sliceFloatCount,
-                                        rowFloats: rowFloats, width: plan.width, into: destination, sign: sign)
-            if plan.square {
-                SeriesReslice.scaleRows(destination, rows: count, newRows: plan.height, width: plan.width)
-            }
+                                        rowFloats: rowFloats, width: plan.width, into: rows, sign: sign)
         }
     }
 }

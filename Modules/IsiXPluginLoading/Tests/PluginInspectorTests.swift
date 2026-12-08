@@ -238,6 +238,26 @@ final class SyntheticBundle {
         let roiColor = try inspect(info { $0["IsiXPluginCapabilities"] = ["viewer.read", "roi", "roi.color"] })
         #expect(roiColor.isLoadable)
         #expect(roiColor.manifest?.capabilities == ["viewer.read", "roi", "roi.color"])
+        // ROIs added and removed together, their group, lock, visibility and
+        // comment, and an identifier that survives saving: each a capability,
+        // refused before loading by an application without it.
+        let roiBatch = try inspect(info { $0["IsiXPluginCapabilities"] = ["viewer.read", "roi", "roi.batch", "roi.attributes", "roi.identity"] })
+        #expect(roiBatch.isLoadable)
+        #expect(roiBatch.manifest?.capabilities == ["viewer.read", "roi", "roi.batch", "roi.attributes", "roi.identity"])
+        // A suggested shortcut for a command, and a task that says it is
+        // under way without a fraction: an application without them refuses
+        // the plugin before loading it.
+        let shortcutAndTask = try inspect(info { $0["IsiXPluginCapabilities"] = ["command.shortcut", "task.indeterminate"] })
+        #expect(shortcutAndTask.isLoadable)
+        #expect(shortcutAndTask.manifest?.capabilities == ["command.shortcut", "task.indeterminate"])
+        // Masks written and read as DICOM segmentation series.
+        let segmentation = try inspect(info { $0["IsiXPluginCapabilities"] = ["viewer.mask", "database.read", "dicom.seg"] })
+        #expect(segmentation.isLoadable)
+        #expect(segmentation.manifest?.capabilities == ["viewer.mask", "database.read", "dicom.seg"])
+        // A phase read as one volume, and statistics over it.
+        let volume = try inspect(info { $0["IsiXPluginCapabilities"] = ["viewer.read", "roi", "viewer.volume"] })
+        #expect(volume.isLoadable)
+        #expect(volume.manifest?.capabilities == ["viewer.read", "roi", "viewer.volume"])
     }
 
     @Test func architecture() throws {
@@ -255,6 +275,25 @@ final class SyntheticBundle {
         var application = SyntheticMachO()
         application.fileType = 2
         #expect(try inspect(executable: application.data()).diagnostics == [.notLoadableExecutable])
+    }
+
+    @Test func codeForAppleSiliconAloneOnAnX86Host() throws {
+        // Under Rosetta, the application opened natively would load the plugin; on an Intel Mac, the plugin may
+        // have no x86_64 build at all.
+        let system = OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
+        let bundle = try SyntheticBundle(executable: SyntheticMachO().data())
+        let rosetta = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: true, runningSystem: system)
+            .inspect(bundleAt: bundle.url)
+        #expect(rosetta.diagnostics == [.nativeCodeUnderRosetta(found: ["arm64"])])
+        #expect(rosetta.summary == "The plugin is built for arm64; this application runs as x86_64 under Rosetta. Quit it, turn off \u{201C}Open using Rosetta\u{201D} in its Get Info window in the Finder, and open it again.")
+        let intel = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: false, runningSystem: system)
+            .inspect(bundleAt: bundle.url)
+        #expect(intel.diagnostics == [.architectureMismatch(found: ["arm64"], required: "x86_64")])
+        #expect(intel.summary == "The plugin is built for arm64, for Macs with Apple silicon; this application runs as x86_64. Obtain a plugin built for x86_64, if its author makes one.")
+        // Code of neither kind under Rosetta keeps the plain refusal.
+        let former = try SyntheticBundle(executable: SyntheticMachO.fat([.i386()]))
+        let translated = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: true, runningSystem: system)
+        #expect(translated.inspect(bundleAt: former.url).diagnostics == [.architectureMismatch(found: ["i386"], required: "x86_64")])
     }
 
     @Test func formerPluginWithoutAppleSiliconCodeNamesItsArchitectures() throws {

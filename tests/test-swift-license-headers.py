@@ -5,6 +5,9 @@ Discovered by tools/run-tests.py, with no build, fixture or Git history needed.
 Git supplies tracked AND non-ignored new files; generated/ignored build outputs
 are outside the checkout contract. Exceptions name individual vendored files,
 so adding our own Swift source under a vendor directory does not bypass this.
+The plugins the store package carries (Plugins/BuiltIn) are copies of their
+own repositories: a Swift file there is exempt only while its SHA-256 is the
+one its folder's ORIGIN.md lists, so an edit or a new file needs the header.
 
 swift-converted-headers.json records which files were converted (including
 helpers) and pins their original comment blocks. This prevents replacing a
@@ -15,6 +18,7 @@ Years stay with the files: a future calendar year must not invalidate old work.
 """
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 import re
 import subprocess
@@ -46,6 +50,46 @@ MODIFICATIONS = re.compile(
 # Keep paths exact; no directory globs or automatic 'ThirdParty' exemptions.
 EXCEPTIONS = {}
 
+
+
+def built_in_snapshots(root):
+    """{path: (reason, references)} for the Swift files of the plugins listed in
+    Plugins/BuiltIn/BuiltInPlugins.json that are, byte for byte, the files their
+    folder's ORIGIN.md lists with their SHA-256: copies of the plugin's own
+    repository, under the licence of the folder."""
+    manifest = root / "Plugins/BuiltIn/BuiltInPlugins.json"
+    if not manifest.is_file():
+        return {}
+    exceptions = {}
+    for entry in json.loads(manifest.read_text(encoding="utf-8"))["plugins"]:
+        folder = Path("Plugins/BuiltIn") / entry["folder"]
+        origin = root / folder / "ORIGIN.md"
+        listed = re.findall(r"^([0-9a-f]{64})  (\S[^\n]*)$", origin.read_text(encoding="utf-8"), re.M) if origin.is_file() else []
+        for digest, relative in listed:
+            path = (folder / relative).as_posix()
+            if (path.endswith(".swift") and (root / path).is_file()
+                    and hashlib.sha256((root / path).read_bytes()).hexdigest() == digest):
+                exceptions[path] = ("copied unchanged from the plugin's own repository, as ORIGIN.md records",
+                                    (folder / "ORIGIN.md").as_posix(), (folder / "LICENSE").as_posix())
+    return exceptions
+
+
+def check_snapshot_rejections():
+    """A listed copy is exempt; the same path edited, or a file ORIGIN.md does not list, is not."""
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        folder = root / "Plugins/BuiltIn/Copy"
+        (folder / "Sources").mkdir(parents=True)
+        (root / "Plugins/BuiltIn/BuiltInPlugins.json").write_text('{"plugins": [{"folder": "Copy", "swiftVersion": "6"}]}')
+        listed, unlisted = folder / "Sources/Listed.swift", folder / "Sources/Unlisted.swift"
+        listed.write_text("struct Listed {}\n")
+        unlisted.write_text("struct Unlisted {}\n")
+        digest = hashlib.sha256(listed.read_bytes()).hexdigest()
+        (folder / "ORIGIN.md").write_text(f"```\n{digest}  Sources/Listed.swift\n```\n")
+        assert set(built_in_snapshots(root)) == {"Plugins/BuiltIn/Copy/Sources/Listed.swift"}
+        listed.write_text("struct Listed { var edited = true }\n")
+        assert built_in_snapshots(root) == {}, "an edited copy kept its exemption"
+    return 2
 
 
 def swift_files(root):
@@ -158,13 +202,14 @@ def main():
     files = swift_files(ROOT)
     if not files:
         raise ValueError("no Swift files found; refusing a vacuous pass")
-    rejected = check_rejections()
+    rejected = check_rejections() + check_snapshot_rejections()
+    exceptions = {**built_in_snapshots(ROOT), **EXCEPTIONS}
     failures = []
-    for path in sorted((original.keys() | EXCEPTIONS.keys()) - set(files)):
+    for path in sorted((original.keys() | exceptions.keys()) - set(files)):
         failures.append(f"{path}: stale inventory/exception; update it after removing or moving this file")
     for path in files:
-        if path in EXCEPTIONS:
-            reason, *references = EXCEPTIONS[path]
+        if path in exceptions:
+            reason, *references = exceptions[path]
             if not reason or any(not (ROOT / ref).is_file() for ref in references):
                 failures.append(f"{path}: exception lacks origin/license evidence")
             continue
@@ -179,8 +224,8 @@ def main():
     if failures:
         return 1
     print(f"PASS: Swift license headers: {len(original)} converted, "
-          f"{len(files) - len(original) - len(EXCEPTIONS)} new, "
-          f"{len(EXCEPTIONS)} explicit vendor exceptions; {rejected} invalid mutations rejected")
+          f"{len(files) - len(original) - len(exceptions)} new, "
+          f"{len(exceptions)} explicit vendor exceptions; {rejected} invalid mutations rejected")
     return 0
 
 

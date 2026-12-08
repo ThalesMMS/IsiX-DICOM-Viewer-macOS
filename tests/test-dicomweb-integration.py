@@ -503,7 +503,8 @@ check('static let dicomwebNodes = PreferenceKey<[PropertyListValue]?>("DICOMWEB_
       and 'removeObserver(self, forKeyPath: ' + dicomweb_key_path in query
       and dicomweb_key_path in observed[:observed.find('controller.refreshSources()')],
       'the Query window follows DICOMWEB_SERVERS')
-check('if DICOMwebSources.isDICOMwebServer(serverParameters) {' in query, 'Verify in the Query window reaches the node')
+check('if DICOMwebSources.isDICOMwebServer(server) {' in query
+      and 'DCMTKQueryNode.verifyDICOMServer(server)' in query, 'Verify in the Query window reaches the node')
 # The query node is Swift, split by responsibility into DCMTKQueryNode+*.swift.
 node = '\n'.join(text('Horos/Sources/DCMTKQueryNode%s.swift' % part) or ''
                  for part in ('', '+Query', '+Network', '+Retrieve', '+RetrieveInventory', '+WADO', '+DICOMweb'))

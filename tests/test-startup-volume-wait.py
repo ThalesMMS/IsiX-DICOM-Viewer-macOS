@@ -25,6 +25,9 @@ for statement in ['DatabaseVolume.documentsVolume(resolved: dataBasePath','chose
     assert statement in guard, f'missing in the volume guard: {statement}'
 wait=app[app.index('@MainActor struct DatabaseVolumeWait {'):]
 assert 'NSPanel.alert(withTitle:' in wait[:wait.index('DatabaseVolume.step(')], 'the volume wait no longer shows the alert panel'
+# A modal session returns at once when there is no event: the wait pauses between two looks.
+waiting=wait[wait.index('case .wait:'):wait.index('NSApp.endModalSession(session)')]
+assert 'Thread.sleep(forTimeInterval:' in waiting and 'continue' not in waiting, 'the volume wait turns without a pause, a whole core for up to ten minutes'
 volume=(root/'Modules/IsiXStorage/Sources/DatabaseVolume.swift').read_text()
 documents=volume[volume.index('public static func documentsVolume('):volume.index('public static func dataVolume(')]
 for statement in ['if let resolved, !resolved.hasPrefix("/Volumes/") { return nil }','locationMode == 1 ? chosenFolder : nil',

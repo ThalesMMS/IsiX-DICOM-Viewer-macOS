@@ -362,31 +362,49 @@ import IsiXPreferences
         try? FileManager.default.removeItem(atPath: tmpFolder)
         try? FileManager.default.createDirectory(atPath: tmpFolder, withIntermediateDirectories: true, attributes: nil)
 
-        var image: NSImage?
-        if let view = view() as AnyObject?, view.responds(to: NSSelectorFromString("nsimageQuicktime")) {
-            image = view.perform(NSSelectorFromString("nsimageQuicktime"))?.takeUnretainedValue() as? NSImage
+        let page = (tmpFolder as NSString).appendingFormat("/%d", Int32(1)) as String
+        guard let image = Self.printedImage(of: view() as AnyObject?),
+              let bitmapData = image.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) })?
+                  .representation(using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))]),
+              (bitmapData as NSData).write(toFile: page, atomically: true) else {
+            // Without the page's image the print would be an empty page.
+            try? FileManager.default.removeItem(atPath: tmpFolder)
+            NSSound.beep()
+            return
         }
-
-        let bitmapData = image?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }?
-            .representation(using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-        files.add((tmpFolder as NSString).appendingFormat("/%d", Int32(1)))
-
-        (bitmapData as NSData?)?.write(toFile: files.lastObject as! String, atomically: true)
+        files.add(page)
 
         let pV = printView(viewer: self, settings: settings, files: files, printInfo: NSPrintInfo.shared)
 
         let printOperation = NSPrintOperation(view: pV)
 
-        printOperation.canSpawnSeparateThread = true
+        // printView is a main-actor NSView: AppKit asks it for its pages and
+        // draws it on the operation's thread, and a thread of its own would
+        // stop the application at the actor's check.
+        printOperation.canSpawnSeparateThread = false
+        // Never the window title: it carries the patient's name into the
+        // printer queue and into the proposed name of a saved PDF.
+        printOperation.jobTitle = "IsiX DICOM Viewer"
 
         guard let window else { return }
         printOperation.runModal(for: window, delegate: self,
                                 didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: nil)
     }
 
-    /// Removes the pages written for printing. Nonisolated: the operation may
-    /// run on a thread of its own.
+    /// The image the print of the window puts on its page: the rendering of a
+    /// 3D view (nsimageQuicktime), or, for the 2D view of a reformatting
+    /// window, what it shows, as that view's own print takes it. nil for a
+    /// view that gives neither.
+    static func printedImage(of view: AnyObject?) -> NSImage? {
+        guard let view else { return nil }
+        if view.responds(to: NSSelectorFromString("nsimageQuicktime")) {
+            return view.perform(NSSelectorFromString("nsimageQuicktime"))?.takeUnretainedValue() as? NSImage
+        }
+        return (view as? DCMView)?.nsimage(false)
+    }
+
+    /// Removes the pages written for printing. Nonisolated: it touches only
+    /// the temporary folder, whatever thread AppKit ends the operation on.
     @objc(printOperationDidRun:success:contextInfo:)
     private nonisolated func printOperationDidRun(_ printOperation: NSPrintOperation, success: Bool, contextInfo info: UnsafeMutableRawPointer?) {
         let tmpFolder = (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("print")
@@ -486,5 +504,38 @@ extension Window3DController {
         calendar.timeZone = NSTimeZone.default
         let now = Date()
         return calendar.component(.minute, from: now) + calendar.component(.second, from: now)
+    }
+}
+
+/// The 3D windows that keep a 2D viewer without retaining it, told by the
+/// viewer as it is released.
+///
+/// A 3D window closes when its viewer announces that it closes, and so never
+/// outlives it while both are on screen. But the window's controller can
+/// live on after its window closed, or miss the announcement, and its closed
+/// window can still be asked for a frame: what the frame reads of the viewer,
+/// such as the mark of a series corrected for gantry tilt, then read a freed
+/// viewer. The fields stay unretained and where they are; what was missing is
+/// somebody to clear them.
+@MainActor enum UnretainedViewers {
+    private static var keepers = UnretainedKeepers<AnyObject, @MainActor (AnyObject) -> Void>()
+
+    /// `window` keeps `viewer` in a field it does not retain, from now on;
+    /// `forget` clears that field, and runs if the viewer is released while
+    /// the window lives. Neither the window nor the viewer is retained.
+    static func note<Window: AnyObject>(_ window: Window, keeps viewer: ViewerController?,
+                                        forget: @escaping @MainActor (Window) -> Void) {
+        guard let viewer else { return }
+        keepers.note(window, keeps: ObjectIdentifier(viewer)) { window in
+            if let window = window as? Window { forget(window) }
+        }
+    }
+
+    /// From the viewer's teardown, as it is released: the windows that keep
+    /// it forget it. `viewer` is its identity, never read as an object.
+    static func viewerIsReleased(_ viewer: ObjectIdentifier) {
+        for (window, forget) in keepers.keepers(ofReleased: viewer) {
+            forget(window)
+        }
     }
 }

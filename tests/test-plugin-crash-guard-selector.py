@@ -19,6 +19,14 @@ the sequence with it. The launch is ApplicationLifecycle's: the handler is a
 `HorosObjCException.caught` closure, HorosObjCException.perform returning the raised
 exception, followed by the block that logs it, as the Swift spelling of
 @try/@catch.
+
+The diagnostic is for a filter of a plugin whose bundle is not found. The
+application's own filters (T1 Fit Map, T2 Fit Map, ROI Enhancement) stand in
+the registry beside the plugins' and come from no plugin bundle: each launch
+and each build of the plugin menus logged three "unknown plugin" lines for
+them. The compiled method is called with a filter of the executable's own,
+which must log nothing and write no note, and with one of another bundle,
+which is still reported.
 """
 from pathlib import Path
 import re
@@ -89,20 +97,23 @@ HELPERS
 // IsiXPluginLoading's, as far as the method names it.
 enum PluginCrashMarker { enum Phase { case loading, running } }
 
+nonisolated(unsafe) var notesWritten = 0
+
 @objc(PluginManager) final class PluginManager: NSObject {
-    class func writeCrashMarker(forPluginAt path: String!, phase: PluginCrashMarker.Phase) {}
+    class func writeCrashMarker(forPluginAt path: String!, phase: PluginCrashMarker.Phase) { notesWritten += 1 }
 
 METHOD
 }
 
 // A filter is a plugin's filter instance, not its bundle: it answers -class and
-// nothing else the diagnostic might reach for.
+// nothing else the diagnostic might reach for. This one is the executable's
+// own, as the application's filters are the application's.
 @objc(ROIEnhancementFilter) final class ROIEnhancementFilter: NSObject {}
 
-func attempt(_ what: String) -> Bool {
+func attempt(_ what: String, filter: Any = ROIEnhancementFilter()) -> Bool {
     do {
         try HorosObjCException.perform {
-            PluginManager.startProtectForCrash(withFilter: ROIEnhancementFilter())
+            PluginManager.startProtectForCrash(withFilter: filter)
         }
         return true
     } catch {
@@ -118,6 +129,12 @@ if !attempt("") { exit(1) }
 // A real bundle in the dictionary must still be matched by principal class.
 Registry.pluginsBundleDictionnary = NSMutableDictionary(object: Bundle.main, forKey: "main" as NSString)
 if !attempt("with a bundle present ") { exit(1) }
+// A filter of another bundle that no loaded plugin owns is the unknown one.
+if !attempt("for a filter of another bundle ", filter: NSDate()) { exit(1) }
+if notesWritten != 0 {
+    FileHandle.standardError.write("FAIL: a note was written for a filter that belongs to no plugin\n".data(using: .utf8)!)
+    exit(1)
+}
 print("PASS: the unknown-plugin diagnostic returns instead of raising")
 '''.replace('REGISTRY', registry).replace('HELPERS', helpers).replace('METHOD', method)
 
@@ -130,7 +147,16 @@ with tempfile.TemporaryDirectory(prefix='horos-plugin-crash-guard-') as name:
     subprocess.run(['xcrun', 'swiftc', '-module-name', 'CrashGuard', '-import-objc-header', str(directory / 'bridge.h'),
                     '-Xcc', '-I' + str(root / 'Horos/Sources'), str(directory / 'main.swift'), str(directory / 'exception.o'),
                     '-o', str(directory / 'test')], check=True)
-    subprocess.run([str(directory / 'test')], check=True)
+    ran = subprocess.run([str(directory / 'test')], check=True, stderr=subprocess.PIPE, text=True)
+    sys.stderr.write(ran.stderr)
+    unknown = [line for line in ran.stderr.splitlines() if 'unknown plugin' in line]
+    if any('ROIEnhancementFilter' in line for line in unknown):
+        print('FAIL: a filter of the application itself is reported as an unknown plugin', file=sys.stderr)
+        raise SystemExit(1)
+    if len(unknown) != 1 or 'startProtectForCrashWithFilter' not in unknown[0]:
+        print('FAIL: a filter of another bundle that no plugin owns is no longer reported, once: %r' % unknown, file=sys.stderr)
+        raise SystemExit(1)
+    print('PASS: the application\'s own filters are not reported as unknown plugins, and a stray filter still is')
 
 # The launch sequence must survive a plugin that raises anyway. AppController is
 # Swift, and its -applicationWillFinishLaunching: is ApplicationLifecycle's

@@ -104,8 +104,15 @@ plugins.submenu = submenu
 menu.addItem(plugins)
 let viewer = NSMenuItem(title: "Viewer", action: nil, keyEquivalent: "")
 menu.addItem(viewer)
+// A check for updates below the top level leaves the App Store build's menus too.
+let nested = NSMenuItem(title: "Update Plugins", action: NSSelectorFromString("checkForUpdates:"), keyEquivalent: "")
+submenu.addItem(nested)
 DistributionChannel.configureMenu(menu)
-precondition(menu.items.count == (store ? 1 : 3))
+// The Plugins menu stays in both channels: the App Store build has the
+// plugins inside its package, and the item that opens their list.
+precondition(menu.items.count == (store ? 2 : 3))
+precondition(menu.items.contains { $0 === plugins } && submenu.items.contains { $0 === manager })
+precondition(menu.items.contains { $0 === update } == !store && submenu.items.contains { $0 === nested } == !store)
 precondition(menu.items.last === viewer)
 print("channel behavior passed: \\(store ? "appstore" : "github")")
 ''')

@@ -110,6 +110,11 @@ final class DICOMListenerController {
     private(set) var bonjourService: NetService?
     /// The DNS-SD advertisement of the listener (`_dicom._tcp`).
     private(set) var bonjourAdvertisement: BonjourAdvertisement?
+    /// The advertisement a restart schedules five seconds on. Withdrawing the
+    /// advertisement cancels it, so a later restart (with publishing turned
+    /// off, say) or quitting is not followed by a publication made with the
+    /// settings of an earlier restart.
+    private var pendingBonjour: Timer?
 
     /// The two listeners as they are now.
     nonisolated func listeners() -> (plain: DCMTKQueryRetrieveSCP?, tls: DCMTKQueryRetrieveSCP?) {
@@ -122,6 +127,14 @@ final class DICOMListenerController {
         let listeners = listeners()
         return listeners.plain?.running() == true || listeners.tls?.running() == true
             || preferences[NetworkPreferences.externalStoreSCP]
+    }
+
+    /// Whether something answers on the port the DICOM Bonjour advertisement
+    /// gives, the plain listener's: that listener, running, or a listener
+    /// outside this process that the preferences say serves it (NinjaSTORESCP).
+    /// The TLS listener answers on a port of its own, which is not advertised.
+    nonisolated var answersOnAdvertisedPort: Bool {
+        listeners().plain?.running() == true || preferences[NetworkPreferences.externalStoreSCP]
     }
 
     // MARK: - Titles
@@ -194,8 +207,19 @@ final class DICOMListenerController {
 
         withdrawBonjour()
         if settings.publishesBonjour {
-            Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.publishBonjour() }
+            pendingBonjour = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingBonjour = nil
+                    // The advertisement gives the plain listener's title and
+                    // port: a node told of it would connect to a port nothing
+                    // answers on while that listener is off or failed to start.
+                    guard self.answersOnAdvertisedPort else {
+                        NSLog("DICOM Bonjour not published: no DICOM listener answers on port %ld", Int(settings.port))
+                        return
+                    }
+                    self.publishBonjour()
+                }
             }
         }
     }
@@ -513,6 +537,8 @@ final class DICOMListenerController {
 
     /// Withdraws the advertisement, when the listeners restart and when quitting.
     func withdrawBonjour() {
+        pendingBonjour?.invalidate()
+        pendingBonjour = nil
         bonjourService = nil
         bonjourAdvertisement?.stop()
         bonjourAdvertisement = nil

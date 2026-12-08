@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The series of the open studies are told apart in one way: by study, number and active window.
 
-A colour names the study: blue for the newest open study of a patient, orange
-for one older than another open study of the same patient. A number names the
+A colour names the study: blue for the study a patient's exams are compared
+with (the newest in the database, or the newest open, as the Viewers pane has
+it), orange for a previous exam, older than that one. A number names the
 series: its place in its own study, in the order of the series list, on every
 series thumbnail, on the colour of its study while a window shows the series
 and on a neutral grey otherwise, and the same number in a badge on the windows
@@ -40,6 +41,9 @@ final class ImageView { var needsDisplay = false }
 @MainActor final class SeriesListPresenter {
     var rebuilt: [String] = []
     func build(showSelected: Bool, selectionOnly: Bool) { rebuilt.append("\(showSelected) \(selectionOnly)") }
+    // The study a window stands for, as the list's rule has it: here, what each window was told.
+    static var windowStudies: [ObjectIdentifier: SeriesIdentity.Study] = [:]
+    static func windowStudy(of viewer: ViewerController) -> SeriesIdentity.Study { windowStudies[ObjectIdentifier(viewer)] ?? .current }
 }
 @MainActor public final class ViewerController: NSObject {
     let horos_imageView: ImageView? = ImageView()
@@ -82,6 +86,14 @@ func contrast(_ a: NSColor, _ b: NSColor) -> Double {
         check(SeriesListIdentification.study(of: recent) == .current && SeriesListIdentification.study(of: older) == .previous, "the study of a window")
         check(SeriesListIdentification.color(for: recent) == current && SeriesListIdentification.color(for: older) == previous, "the colour of a window")
         check(SeriesListIdentification.color(for: nil) == current, "no window: the current study's colour")
+        // A 2D viewer has the colour of the study its frame and its list go by, whatever its mark alone says:
+        // one window that shows an older study than the one it was opened with is marked current, and its
+        // series' number is on the previous study's colour, as the cell and the frame around it.
+        let alone = ViewerController()
+        check(SeriesListIdentification.study(of: alone) == .current && SeriesListIdentification.color(for: alone) == current, "a window by its mark")
+        SeriesListPresenter.windowStudies[ObjectIdentifier(alone)] = .previous
+        check(SeriesListIdentification.study(of: alone) == .current && SeriesListIdentification.color(for: alone) == previous,
+              "the colour of a window is its frame's and its list's")
 
         // The active window changed: every window draws its frame again and
         // recolours its list, without building it anew.
@@ -196,7 +208,8 @@ if 'numberOf2DViewer() > 1 && is2DViewer' in drawing:
 border = source('ViewerWindowBorder.swift')
 need(border, [
     ('switch WindowFrameRule.frame(severalOnScreen: graph.registry.severalViewersAreOnScreen, isActive: active,', 'the rule is the module\'s, over the windows on screen'),
-    ('study: SeriesListIdentification.study(of: viewer), studies: graph.windowStudies) {', 'and over the study the window was opened with'),
+    ('study: SeriesListIdentification.study(of: viewer), studies: graph.windowStudies,', 'and over the study the window was opened with'),
+    ('coloursLoneWindow: PreviousStudyMark.coloursLoneWindow) {', 'and over the choice of the colours of a previous exam in a window alone on screen'),
     ('case .none: return nil', 'no frame'),
     ('case .neutral: return SeriesListIdentification.neutralColor', 'the neutral frame of the views that are not the active one'),
     ('case .study(let study): return SeriesListIdentification.color(of: study)', 'the colour of the study on the active view'),
@@ -243,7 +256,10 @@ need(graphics[graphics.index('public static func drawWindowBorder('):graphics.in
 textual = source('DCMView+WindowLevel+Coordinates.swift')
 need(textual, [
     ('let seriesNumber = viewer2D?.seriesMenuPresenter.numberOfShownSeries() ?? 0', 'a window shows the number of its series'),
-    ('let badge = SeriesListIdentification.badge(number: seriesNumber, study: SeriesListIdentification.study(of: viewer2D))', 'the badge has the colour of the window\'s study'),
+    ('let windowStudy = viewer2D.map { SeriesListPresenter.windowStudy(of: $0) } ?? .current', 'the image asks the study of its window where the list asks it'),
+    ('let badge = SeriesListIdentification.badge(number: seriesNumber, study: windowStudy)', 'the badge has the colour of the window\'s study'),
+    ('if let viewer2D, PreviousStudyMark.isEnabled, SeriesListPresenter.showsPreviousStudy(in: viewer2D) {',
+     '"Previous" is drawn where the rule of the badge\'s study says the window shows a previous exam'),
     ('let top = lowerCorners.labelTop(preferred:', '"Previous" keeps clear of the lower corners\' lines'),
     ('colourBoxSize: colourBoxSize, edgeReserve: viewer2D == nil ? 0 : WindowFrameRule.annotationReserve)',
      'the lines and the badge leave the room of the frame, with or without one'),

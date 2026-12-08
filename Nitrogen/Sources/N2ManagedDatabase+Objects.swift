@@ -167,6 +167,9 @@ import Foundation
                 N2ManagedDatabaseObjC.log(exception, stack: false, "-[N2ManagedDatabase objectsForEntity:predicate:error:fetchLimit:sortDescriptors:]")
             }
         }
+        if error == nil, let queueError {
+            N2ManagedDatabase.logUnreportedError(queueError, entity: e, "-[N2ManagedDatabase objectsForEntity:predicate:error:fetchLimit:sortDescriptors:]")
+        }
         error?.pointee = queueError
         return result
     }
@@ -202,8 +205,20 @@ import Foundation
                 N2ManagedDatabaseObjC.log(exception, stack: false, "-[N2ManagedDatabase countObjectsForEntity:predicate:error:]")
             }
         }
+        if error == nil, let queueError {
+            N2ManagedDatabase.logUnreportedError(queueError, entity: e, "-[N2ManagedDatabase countObjectsForEntity:predicate:error:]")
+        }
         error?.pointee = queueError
         return UInt(bitPattern: count)
+    }
+
+    /// The error of a fetch or of a count whose caller asked for none: the
+    /// caller sees no objects, or a count of NSNotFound, and nothing else
+    /// says why. The predicate is left out of the log, as it may name a
+    /// patient.
+    private static func logUnreportedError(_ error: NSError, entity e: Any?, _ function: String) {
+        let entity = (e as? String) ?? (e as? NSEntityDescription)?.name
+        NSLog("%@: %@failed: %@", function, entity.map { "entity \($0) " } ?? "", error)
     }
 
     /// The request of -objectsForEntity: and -countObjectsForEntity:, made on

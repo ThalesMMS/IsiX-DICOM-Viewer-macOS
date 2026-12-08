@@ -163,7 +163,8 @@ check('lifecycle.restartAlreadyAgreed(self, droppingArgumentsFor: stale)'
       in body(source_text('ICloudDriveDetector'), 'private func relaunch(databaseMoved: Bool)')
       and 'restart(sender, agree: { true }, droppingArgumentsFor: stale)'
       in body(lifecycle, 'func restartAlreadyAgreed(_ sender: Any?, droppingArgumentsFor stale: Set<String>)')
-      and 'quit: { self.finishTermination(sender) }' in body(lifecycle, 'private func restart(_ sender: Any?, agree:'),
+      and 'quit: { self.finishTerminationToReopen(sender) }' in body(lifecycle, 'private func restart(_ sender: Any?, agree:')
+      and 'finishTermination(sender)' in body(lifecycle, 'func finishTerminationToReopen(_ sender: Any?)'),
       'the relaunch after the database window agreed does not go on to the rest of quitting')
 
 project = (root / 'Horos.xcodeproj/project.pbxproj').read_text(encoding='latin1')

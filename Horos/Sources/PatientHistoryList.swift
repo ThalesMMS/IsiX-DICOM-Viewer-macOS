@@ -53,22 +53,43 @@ private struct LocalHistory: Sendable {
 
     private var table: NSTableView? { browser.horos_comparativeTable }
 
+    /// The database of the history shown, when it is not the browser's: the
+    /// one of a row a search brought from another local database, whose
+    /// history is the patient's studies of that database. It is kept open
+    /// while its studies are the history: the study list lets it go with the
+    /// last of its rows.
+    private var historyOrigin: DicomDatabase?
+
+    /// The database a history is searched in: the browser's, or the one of
+    /// the history shown when `subject` is a study of its store.
+    private func historyDatabase(of subject: Any?) -> DicomDatabase? {
+        guard let origin = historyOrigin, let identifier = subject as? NSManagedObjectID,
+              let coordinator = identifier.persistentStore?.persistentStoreCoordinator,
+              coordinator === origin.managedObjectContext?.persistentStoreCoordinator else { return browser.database }
+        return origin
+    }
+
     // MARK: The selection
 
     /// No row is selected: no history.
     func clear() {
         browser.comparativePatientUID = nil
         browser.comparativeStudies = nil
+        historyOrigin = nil
         table?.reloadData()
         setHeader(NSLocalizedString("History", comment: ""))
     }
 
-    /// Another row is selected: the history of another patient is searched,
-    /// or the study selected is selected in the history.
+    /// Another row is selected: the history of another patient, or of the
+    /// same patient in the database of a row of another one, is searched, or
+    /// the study selected is selected in the history.
     func selectionChanged(to studySelected: Any?) {
-        if ComparativeHistory.patientChanged(selected: rowValue(studySelected, "patientUID"), shown: browser.comparativePatientUID) {
+        let origin = FederatedStudySearch.origin(of: studySelected, besides: browser.horos_databaseIvar)
+        if ComparativeHistory.historyChanged(selected: rowValue(studySelected, "patientUID"), shown: browser.comparativePatientUID,
+                                             sameDatabase: origin === historyOrigin) {
             browser.comparativePatientUID = rowValue(studySelected, "patientUID") as? String
             browser.comparativeStudies = nil
+            historyOrigin = origin
             table?.reloadData()
             setHeader(NSLocalizedString("History", comment: ""))
 
@@ -85,9 +106,12 @@ private struct LocalHistory: Sendable {
     /// local study, or a study of a node), while it is still the patient
     /// shown: the local studies, the latest first and within the related
     /// studies limit, shown at once; then, when the nodes are asked, the
-    /// distant studies merged with them, shown again.
+    /// distant studies merged with them, shown again. A study of a row of
+    /// another local database is searched in that database, where its
+    /// identifier names it, and its history is that database's studies of
+    /// the patient: the nodes are asked for a row of the browser's only.
     func search(_ subject: Any?) {
-        guard let database = browser.database else { return }
+        guard let database = historyDatabase(of: subject) else { return }
         let study: AnyObject? = (subject as? NSManagedObjectID).map { database.object(withID: $0) as AnyObject? } ?? subject as AnyObject?
         guard let patientUID = Self.patientUID(of: study), !patientUID.isEmpty, isShown(patientUID) else { return }
         browser.horos_lastRefreshComparativeStudies = Date.timeIntervalSinceReferenceDate
@@ -109,21 +133,21 @@ private struct LocalHistory: Sendable {
             let local = await ActivityThread.runUnlisted(name: "Search For Comparative Studies") {
                 Self.localHistory(of: patientUID, studyID: studyID, in: handed.value, limit: limit)
             }
-            guard isShown(patientUID) else { return }
+            guard isShown(patientUID, in: database) else { return }
             // Already display the local studies; the merged ones come later.
             let localStudies = local.objectIDs.compactMap { database.object(withID: $0) as Any? }
             display(localStudies)
 
-            guard let patient, asksNodes() else { return }
+            guard let patient, historyOrigin == nil, asksNodes() else { return }
             let browser = self.browser
             guard let history = await pacsOnDemand.history(
                 of: patient, local: local.studies, activity: activity,
                 inRetrieveQueue: { Self.isBeingRetrieved($0, by: browser) },
                 rawFiles: { positions in await Self.rawFiles(of: positions, in: local.objectIDs, database: handed) },
-                stillShown: { await self.isShown(patientUID) }) else { return }
+                stillShown: { await self.isShown(patientUID, in: handed.value) }) else { return }
 
             let merged = members(of: history, local: local.objectIDs, in: database)
-            if isShown(patientUID) {
+            if isShown(patientUID, in: database) {
                 display(merged)
                 browser.checkIfLocalStudyHasMoreOrSameNumberOfImages(ofADistantStudy: nil)
             }
@@ -140,6 +164,13 @@ private struct LocalHistory: Sendable {
     /// Whether the history shown is still the patient's.
     private func isShown(_ patientUID: String) -> Bool {
         DistantSearch.samePatient(browser.horos_comparativePatientUID, patientUID)
+    }
+
+    /// Whether the history shown is still the patient's in `database`: the
+    /// patient may be selected in another database meanwhile, under the
+    /// same UID.
+    private func isShown(_ patientUID: String, in database: DicomDatabase) -> Bool {
+        isShown(patientUID) && database === (historyOrigin ?? browser.database)
     }
 
     /// The studies of a merged history, the local ones in the main context,
@@ -321,12 +352,13 @@ private struct LocalHistory: Sendable {
     // MARK: The table
 
     /// Shows `newStudies` (local studies of any context, taken in the main
-    /// one by object ID, and studies of a node) as the history of the
-    /// selected row; none without a selected row.
+    /// one of the history's database by object ID, and studies of a node) as
+    /// the history of the selected row; none without a selected row.
     func show(_ newStudies: [Any]?) {
+        let database = historyOrigin ?? browser.database
         let mainContextStudies: [Any] = (newStudies ?? []).compactMap { (study: Any) -> Any? in
             guard let study = study as? DicomStudy else { return study }
-            return browser.database?.object(withID: study.objectID) as Any?
+            return database?.object(withID: study.objectID) as Any?
         }
         display(mainContextStudies)
     }
@@ -377,6 +409,9 @@ private struct LocalHistory: Sendable {
 
         for newStudy in newStudies {
             guard ComparativeHistory.isShownPatient(shown: browser.comparativePatientUID, patientUID: rowValue(newStudy, "patientUID")) else { continue }
+            // The history of another database takes the new studies of that
+            // database only.
+            if let historyOrigin, FederatedStudySearch.origin(of: newStudy, besides: browser.horos_databaseIvar) !== historyOrigin { continue }
 
             let current: [Any] = browser.comparativeStudies ?? []
             var updated = current

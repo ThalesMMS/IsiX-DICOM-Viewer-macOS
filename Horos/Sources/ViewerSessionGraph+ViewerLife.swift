@@ -443,6 +443,10 @@ extension ViewerSessionGraph {
     /// the binding of the comparatives, the other viewers' series lists and the
     /// pending performs. The viewer is being freed, so it comes as an argument.
     func tearDown(_ viewer: ViewerController) {
+        // First, the 3D windows that keep this viewer without retaining it
+        // forget it: the controller of one can outlive its window, and the
+        // viewer, and still be asked for a frame that reads the viewer.
+        UnretainedViewers.viewerIsReleased(ObjectIdentifier(viewer))
         ViewerController.clearFrontMost2DViewerCache()
         viewer.horos_openingContentBoundsByPixels = nil
 

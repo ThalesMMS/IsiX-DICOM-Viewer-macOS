@@ -18,13 +18,22 @@ import IsiXPreferences
 /// association's thread, when the C-MOVE starts.
 @objc(HorosMoveDestinations)
 final class MoveDestinations: NSObject {
-    @objc(destinationForAETitle:)
-    static func destination(forAETitle title: String) -> IsiXDCMTKMoveDestination? {
+    /// `peerAddress`, the numeric address of the peer that asked for the
+    /// C-MOVE, chooses among nodes that share the title (MoveDestinationRule);
+    /// the log says when the title is shared and which node was used.
+    @objc(destinationForAETitle:peerAddress:)
+    static func destination(forAETitle title: String, peerAddress: String?) -> IsiXDCMTKMoveDestination? {
         let nodes = DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false)
-        guard let index = MoveDestinationRule.index(of: title, aeTitles: nodes.map(\.aeTitle),
-                                                     names: nodes.map { $0["name"]?.stringValue }),
-              let host = nodes[index].address else { return nil }
+        guard let choice = MoveDestinationRule.choice(of: title, aeTitles: nodes.map(\.aeTitle),
+                                                      names: nodes.map { $0["name"]?.stringValue },
+                                                      addresses: nodes.map(\.address), peerAddress: peerAddress),
+              let host = nodes[choice.index].address else { return nil }
+        let node = nodes[choice.index]
+        if let line = MoveDestinationRule.ambiguityLogLine(title: title, choice: choice, peerAddress: peerAddress,
+                                                           nodeName: node.nodeDescription, host: host, port: node.port) {
+            NSLog("%@", line)
+        }
         let syntaxes = MoveSubOperationSyntaxes.proposed(withoutJPEG: PreferencesSource.process.preferences[NetworkPreferences.moveWithoutJPEG])
-        return IsiXDCMTKMoveDestination(host: host, port: Int32(truncatingIfNeeded: nodes[index].port), transferSyntaxes: syntaxes)
+        return IsiXDCMTKMoveDestination(host: host, port: Int32(truncatingIfNeeded: node.port), transferSyntaxes: syntaxes)
     }
 }

@@ -57,6 +57,7 @@ enum DICOMwebSources {
 
 MAIN = r'''
 import Foundation
+import IsiXDICOMNetwork
 
 func expect(_ condition: Bool, _ message: String) {
     if !condition { print("FAIL: " + message); exit(1) }
@@ -122,6 +123,16 @@ let chosen = RISRequestServers.pacsOnDemandServers(saved: [savedPACS, savedWeb],
 expect(chosen.map { $0["Description"] as? String } == ["Main PACS", "Cloud PACS (new name)"],
        "the chosen PACS On-Demand nodes, DICOMweb included")
 expect(RISRequestServers.pacsOnDemandServers(saved: [savedWeb], in: [pacs]).isEmpty, "a removed node is gone")
+
+// The table of the PACS On-Demand preferences, with the match the pane gives
+// it: a chosen node that Locations does not list now keeps its row as it was
+// saved, a renamed DICOMweb node is still the chosen one, and what an earlier
+// version left of a node it did not find, the tick alone, is no row.
+let table = PACSOnDemandNodeTable.rows(saved: [savedPACS, savedWeb, ["activated": true]], servers: [cget, renamed]) { entry, server in
+    RISRequestServers.matches(saved: entry, server: server)
+}
+expect(table == [.unlisted(saved: 0), .listed(saved: 1, server: 1), .offered(server: 0)],
+       "the pane's table keeps a chosen node that is not listed now: \(table)")
 
 // Messages name what was asked for and why it failed.
 let missing = RISRequestAlert.serverNotFound("Cloud")
@@ -238,6 +249,69 @@ check('launch.eventID == AEEventID(kAEGetURL)' in app, 'the launch event is read
 pane = (root / 'Preference Panes/OSIPACSOnDemandPreferencePane/OSIPACSOnDemandPreferencePane.swift').read_text()
 check('RISRequestServers.candidates()' in pane, 'PACS On-Demand preferences offer DICOMweb nodes')
 check('RISRequestServers.matches(saved:' in pane, 'PACS On-Demand preferences match as requests do')
+# Showing the pane lays the saved choice over the nodes listed now and writes
+# nothing; a chosen node that is not listed keeps its row as it was saved, so
+# leaving the pane, which saves the ticked rows, does not forget it.
+refresh = block(pane, 'func refreshSources() {', 'private func sourceRow(')
+check('PACSOnDemandNodeTable.rows(saved: saved, servers: servers)' in refresh,
+      'PACS On-Demand preferences build their table from the saved choice and the listed nodes')
+check('UserDefaults' not in refresh, 'showing the PACS On-Demand preferences writes nothing')
+check(re.search(r'case \.unlisted\(let entry\):.*?sourcesArray\?\.add\(NSMutableDictionary\(dictionary: saved\[entry\]\)\)',
+                refresh, re.S), 'a chosen node that is not listed now keeps its row as it was saved')
+# The smart album filters are one list for every local database, and an entry
+# names its album alone. Showing the pane lays them over the albums of the
+# open database, removes none and writes nothing; leaving it saves the rows
+# with the filters of the albums that database does not have.
+select = block(pane, 'private func showSmartAlbums() {', '    /// The filter a smart album is first shown with')
+check('showSmartAlbums()' in block(pane, 'private func willSelectOnMainActor() {', '        // History\n'),
+      'showing the PACS On-Demand preferences reads the smart album filters')
+check('PACSOnDemandAlbumTable.layout(saved: savedSmartAlbums.map { $0.object(forKey: "name") as? String }' in select,
+      'PACS On-Demand preferences build their album table from the saved filters and the albums of the open database')
+check('keptSmartAlbums = layout.kept.map { (position: $0, entry: savedSmartAlbums[$0]) }' in select,
+      'PACS On-Demand preferences keep the filters of the albums the open database does not have')
+check('removeObjects' not in select and 'toBeRemoved' not in select,
+      'showing the PACS On-Demand preferences removes no smart album filter')
+check('UserDefaults.standard.set' not in select, 'showing the PACS On-Demand preferences writes no smart album filter')
+check(re.search(r'\} catch \{\s+self\.albumDBArray = nil\s+albumNames = \[\]', select),
+      'albums that could not be read are no albums, which keeps every filter')
+unselect = block(pane, 'private func willUnselectOnMainActor() {', 'isolated deinit')
+check('UserDefaults.standard.set(smartAlbumsToSave(), forKey: "smartAlbumStudiesDICOMNodes")' in unselect,
+      'leaving the PACS On-Demand preferences saves the kept smart album filters with the rows')
+to_save = block(pane, 'private func smartAlbumsToSave() -> [Any]? {', 'public override func mainViewDidLoad()')
+check('PACSOnDemandAlbumTable.saving(shown: Array(shown),' in to_save and 'kept: keptSmartAlbums.map' in to_save,
+      'the kept smart album filters go back to their places when they are saved')
+# A filter lasts as long as its smart album and keeps to it under a new name:
+# the database window says which album it deleted or renamed, and the rule is
+# PACSOnDemandAlbumTable.following (IsiXDICOMNetwork, tested there). The pane
+# holds the filters in rows while it is shown, so it saves them before such a
+# change and reads them again after it, or leaving it would undo the change.
+study_list = (root / 'Horos/Sources/StudyListContent.swift').read_text()
+removal = block(study_list, '    func remove(_ album: DicomAlbum) {', '    // MARK: The albums table')
+check(re.search(r'CoreDataAlbumStore\(database: database\)\.delete\(album\).*?'
+                r'if database\.isLocal\(\), album\.isDeleted \|\| album\.managedObjectContext == nil \{\s*'
+                r'PACSOnDemandAlbumFilters\(preferences: preferences\)\.albumDeleted\(named: name, isSmart: isSmart\)',
+                removal, re.S), 'deleting a smart album removes its PACS On-Demand filter, once the album is deleted')
+check(removal.index('let name = album.name') < removal.index('.delete(album)'),
+      'the name of the album is read before the album is deleted')
+edited = block(study_list, '    func smartAlbumSheetEnded(', '    /// Edits the selected album')
+check(re.search(r'let formerName = existing\?\.name\s+let wasSmart = existing\?\.smartAlbum\?\.boolValue \?\? false\s+'
+                r'let album = CoreDataAlbumStore\(database: database\)\.saveSmartAlbum\(existing,', edited),
+      'the name a smart album had is read before the edited one is stored')
+check(re.search(r'if existing != nil, database\.isLocal\(\) \{\s*PACSOnDemandAlbumFilters\(preferences: preferences\)'
+                r'\.albumRenamed\(from: formerName, isSmart: wasSmart, to: album\?\.name\)', edited),
+      'renaming a smart album renames its PACS On-Demand filter; a new album changes none')
+check(edited.index('.albumRenamed(') < edited.index('browser.outlineViewRefresh()'),
+      'the filter is renamed before the list asks the nodes for the album again')
+follows = block(pane, 'private func followsSmartAlbums(_ follows: Bool) {', 'private func showSmartAlbums() {')
+check('name: PACSOnDemandAlbumFilters.willFollowAlbum' in follows and 'name: PACSOnDemandAlbumFilters.didFollowAlbum' in follows,
+      'the shown PACS On-Demand preferences hear that the filters follow an album')
+check(re.search(r'func smartAlbumFiltersWillFollowAlbum\(_ notification: Notification\) \{\s*'
+                r'UserDefaults\.standard\.set\(smartAlbumsToSave\(\), forKey: "smartAlbumStudiesDICOMNodes"\)\s*\}', follows),
+      'the rows are saved before the filters follow an album')
+check(re.search(r'func smartAlbumFiltersDidFollowAlbum\(_ notification: Notification\) \{\s*showSmartAlbums\(\)\s*\}', follows),
+      'the rows are read again after the filters followed an album')
+check('followsSmartAlbums(true)' in block(pane, 'private func willSelectOnMainActor() {', '        // History\n')
+      and 'followsSmartAlbums(false)' in unselect, 'the pane hears the album changes while it is shown and no longer')
 nodes = (root / 'Horos/Sources/QueryControllerDistantStudies.swift').read_text()
 check('RISRequestServers.candidates()' in block(nodes, 'func comparativeServers()', '// MARK: DistantStudyQuerying'),
       'comparative studies use the same nodes')

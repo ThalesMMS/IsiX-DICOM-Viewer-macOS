@@ -165,7 +165,7 @@ else:
         # the list's model is told it, and tints the series shown by it.
         study = presenter[presenter.index('static func windowStudy(of viewer: ViewerController) -> SeriesIdentity.Study {'):]
         study = study[:study.index('\n    }\n')]
-        if 'WindowFrameRule.frame(' not in study or 'SeriesListIdentification.study(of: viewer)' not in study:
+        if 'WindowFrameRule.study(' not in study or 'SeriesListIdentification.study(of: viewer)' not in study:
             fixed.append('the fill of the series shown does not take its study from the rule of the frame')
         if 'countedCells: countedCells, windowStudy: Self.windowStudy(of: viewer))' not in presenter:
             fixed.append("the list's model is not told the study of the window")

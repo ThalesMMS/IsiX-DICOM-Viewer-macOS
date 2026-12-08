@@ -1,0 +1,2 @@
+/* A linha que o gerenciador de plug-ins do aplicativo mostra sob o nome do plug-in. */
+"CFBundleGetInfoString" = "Encontra os estudos do banco de dados cujos arquivos têm uma dada transfer syntax e cria álbuns com eles.";

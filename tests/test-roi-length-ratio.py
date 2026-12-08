@@ -145,6 +145,7 @@ public class ROI: NSObject {
     public var pixelSpacingY: Double
     public var roImode = 0 { didSet { if roImode != oldValue { announce() } } }
     var ratioLink = ROIRatioLink.none
+    var persistentID: UUID?
     public var pix: DCMPix?
     public var curView: DCMView?
     public var samples: [Float] = []
@@ -178,6 +179,10 @@ public class HorosVolumeLengthROI: ROI {
     public var volumeLength: [AnyHashable: Any]!
     public var distanceMM: Double = 0
     public class func validPayload(_ payload: [AnyHashable: Any]!) -> Bool { payload["a"] != nil }
+}
+
+public final class VolumePathROI: HorosVolumeLengthROI {
+    public var path: ROIPatientSpacePath?
 }
 
 public class DicomSeries: NSObject {

@@ -1,0 +1,183 @@
+/* Transfer Syntax Finder: the strings of the window, its alerts and its messages.
+   English is the default; every key here is also in pt-BR.lproj, with the same
+   placeholders in the same order. */
+
+/* Shared. */
+"common.cancel" = "Cancel";
+
+/* Window. */
+"window.description" = "Finds files by their TransferSyntaxUID (0002,0010), grouped by study. The UID below is the filter on the files searched (equal to or different from), not the output codec. Files that cannot be verified never enter the result.";
+"window.uidPlaceholder" = "e.g. 1.2.840.10008.1.2.4.81";
+"window.equalTo" = "is equal to";
+"window.differentFrom" = "is different from";
+"window.knownUIDs" = "Known UIDs…";
+"window.scopeAll" = "Whole local database";
+"window.scopeSelected" = "Studies selected in the database";
+"window.quickScan" = "Quick search (first image of each series)";
+"window.quickScanHelp" = "Reads only the first image of each series. It points to likely studies; run the full search before compressing.";
+"window.search" = "Search";
+"window.refine" = "Full Search of Selected";
+"window.selectAll" = "Select All";
+"window.album" = "Create Album…";
+"window.albumHelp" = "Creates an album in %@ with the studies selected in this list.";
+"window.reveal" = "Show in Finder";
+"window.exportCSV" = "Export CSV…";
+"window.details" = "Details";
+"window.openLog" = "Open Log";
+"window.enableCompression" = "Enable compression";
+"window.modeExport" = "Export copies (the database is not changed)";
+"window.modeReplaceWithBackup" = "Replace in the database (with backup)";
+"window.modeReplaceWithoutBackup" = "Replace in the database (without backup)";
+"window.allowLossy" = "Allow lossy compression in the export";
+"window.compress" = "Compress Selected…";
+"window.noCodecNote" = "%@ gives plugins neither compression nor the replacement of database files: here you search, create albums, export CSV and show the files in the Finder. No database file is changed.";
+"window.codecNote" = "The codec and the quality come from the compression preferences of %@, by modality and resolution. Replacing in the database requires identical decoded pixels and preserved UIDs. Only the files that matched the filter are processed.";
+
+/* Columns of the list. */
+"column.patient" = "Patient";
+"column.id" = "ID";
+"column.study" = "Study";
+"column.date" = "Date";
+"column.modality" = "Modality";
+"column.syntaxes" = "Transfer Syntax";
+"column.files" = "Files";
+"column.filesSampled" = "%ld of %ld series";
+
+/* Status lines. */
+"status.readOnly" = "Read-only search. No file is changed by searching.";
+"status.noSearch" = "No search yet.";
+"status.filter" = "Filter: %@";
+"status.quickSearchStudies" = "studies from the quick search: %ld";
+"status.readingHeaders" = "Reading the headers of the local database…";
+"status.sampledResult" = "Indicative result. “Compress Selected…” first reads every file of the selected studies.";
+"status.searchStopped" = "Search stopped: %@";
+"status.cancelRequested" = "Cancellation requested. The native call in progress will finish; no further file will be started.";
+"status.nothingToCompress" = "No file of these studies matches the filter; nothing to compress.";
+"status.preparing" = "Preparing working copies…";
+"status.operationFinished" = "Operation finished. Search again to see the database as it is now.";
+"status.failed" = "Failed: %@";
+"status.cancelBeforeClosing" = "Click Cancel before closing this window.";
+
+/* The search's summary and progress. */
+"criteria.sampled" = "sample (first image of each series)";
+"report.sample" = "SAMPLE";
+"report.summary" = "Studies: %ld · files found: %ld · read: %ld · not verifiable: %ld · duplicate references: %ld";
+"report.partial" = "PARTIAL SEARCH";
+"report.progress" = "Files read: %ld · studies found: %ld · not verifiable: %ld";
+
+/* Alerts. */
+"alert.invalidUID.title" = "Invalid UID";
+"alert.invalidUID.message" = "Use a numeric DICOM UID with dots, up to 64 characters, with no empty components or leading zeros.";
+"alert.searchNotStarted" = "The search could not start";
+"alert.searchAgain.title" = "Search again";
+"alert.searchAgain.sinceQuickSearch" = "The database or the filter changed since the quick search.";
+"alert.searchAgain.changedOrIncomplete" = "The database or the filter changed, or the search is incomplete.";
+"alert.noStudyUID.title" = "No StudyInstanceUID";
+"alert.noStudyUID.message" = "The selected studies have no StudyInstanceUID in the host's index.";
+"alert.readOnlyDatabase.title" = "Read-only database";
+"alert.readOnlyDatabase.message" = "Export copies instead.";
+"alert.jobProblems.title" = "Operation finished with problems";
+"alert.jobProblems.first" = "First problem: %@";
+"alert.jobStopped.title" = "Operation stopped";
+"alert.jobStopped.message" = "Check the destination folder you chose: it may hold records and backups of files already processed.";
+"alert.noStudies.title" = "No studies";
+"alert.noStudies.message" = "Select studies with a StudyInstanceUID in the list.";
+
+/* Compression: the folder and the confirmation. */
+"panel.exportFolder" = "Choose the folder for the compressed copies and the log.";
+"panel.backupFolder" = "Choose a folder OUTSIDE the database for the backups and the log.";
+"panel.workFolder" = "Choose a folder OUTSIDE the database for the log and the temporary working copies (no backup).";
+"panel.useFolder" = "Use Folder";
+"confirm.export.title" = "Export compressed copies of the matching files (%ld)?";
+"confirm.replace.title" = "Replace the matching files in the database (%ld)?";
+"confirm.replaceWithoutBackup.title" = "Replace the matching files in the database (%ld) WITHOUT BACKUP?";
+"confirm.scope" = "Only the files found in the selected studies (%ld; filter %@) will be processed. The codec and the quality come from the host's current preferences.";
+"confirm.withoutBackupWarning" = "WITHOUT BACKUP: this plugin cannot restore the originals. Each file is replaced only after lossless compression with identical decoded pixels and preserved UIDs, but any defect this check does not detect will be permanent.";
+"confirm.replaceNotice" = "Close the viewers of these studies and suspend import, sending and cleanup of the database during the operation.";
+"confirm.replaceStepsWithBackup" = "Backup, conversion in a copy and comparison of the pixels before each replacement.";
+"confirm.replaceSteps" = "Conversion in a copy and comparison of the pixels before each replacement.";
+"confirm.notAtomic" = "The operation is NOT atomic for the whole study: cancellation or failure can leave part of the files converted.";
+"confirm.exportNotice" = "The originals will not be changed. The export does not import the copies into the database.";
+"confirm.lossyAllowed" = "LOSSY COMPRESSION ALLOWED: only copies with a new SOPInstanceUID and the DICOM lossy marking will be published.";
+"confirm.lossyNotAllowed" = "Lossy compression is not allowed.";
+"confirm.export.button" = "Export Copies";
+"confirm.replace.button" = "Confirm Replacement";
+"confirm.replaceWithoutBackup.button" = "Replace Without Backup";
+
+/* The operation's progress and summary. */
+"job.copying" = "copying and checking the originals…";
+"job.decodingSource" = "decoding the source…";
+"job.compressing" = "compressing with the host's preferences…";
+"job.decodingResult" = "decoding the result to check it…";
+"job.publishing" = "publishing…";
+"job.summary" = "Published: %ld · unchanged: %ld · failed: %ld";
+"job.cancelled" = "cancelled";
+"job.folder" = "Log and backups: %@";
+
+/* Albums. */
+"album.title" = "Create an album with the selected studies (%ld)";
+"album.message" = "A regular album (not a smart one) in the local database. The files are not changed.";
+"album.fromQuickSearch" = "The studies come from a quick search (a sample).";
+"album.create" = "Create Album";
+"album.created" = "Album “%@” created; studies added: %ld.";
+"album.notAdded" = "Not added: %ld (removed from the database or refused by the host).";
+"album.failed" = "The album could not be created";
+
+/* Search result details and CSV. */
+"details.title" = "Search result";
+"details.noReadErrors" = "No read error recorded.";
+"details.firstUnreadable" = "First files that could not be verified:";
+"details.noFileMeta" = "A file without File Meta Information is unknown, not a confirmation that the UID is absent.";
+"csv.warning" = "The CSV holds patient identification and local paths. Save it in a protected place.";
+"csv.failed" = "The export failed";
+
+/* Why a file could not be read, verified or processed. */
+"error.invalidLength" = "Invalid DICOM length.";
+"error.truncatedFile" = "Truncated DICOM file.";
+"error.nonASCIIUID" = "The UID is not ASCII.";
+"error.noFileMeta" = "No File Meta Information: TransferSyntaxUID unknown.";
+"error.fileMetaTooLarge" = "File Meta Information exceeds 1 MiB.";
+"error.invalidMetaVR" = "Invalid VR in group 0002.";
+"error.invalidReservedBytes" = "Invalid VR reserved bytes.";
+"error.invalidMetaLength" = "Invalid length in group 0002.";
+"error.invalidMetaUID" = "Duplicated or invalid UID in group 0002.";
+"error.malformedUID" = "Malformed DICOM UID.";
+"error.noSyntaxTag" = "Tag (0002,0010) not found.";
+"error.notNativePixels" = "The decoder did not produce native Pixel Data.";
+"error.tooComplex" = "DICOM structure too complex.";
+"error.invalidDatasetVR" = "Invalid VR in the decoded dataset.";
+"error.unexpectedDelimiter" = "Unexpected DICOM delimiter.";
+"error.encapsulatedPixels" = "Pixel Data still encapsulated.";
+"error.truncatedDataset" = "Truncated decoded dataset.";
+"error.pixelDataMissingOrDuplicated" = "Pixel Data missing or duplicated.";
+"error.invalidImageAttribute" = "Invalid or duplicated image attribute.";
+"error.noValidNativePixels" = "Image without valid native Pixel Data.";
+"error.sopMismatch" = "The dataset's SOP UID does not match its File Meta Information.";
+"error.cancelled" = "Operation cancelled.";
+"error.notRegularFile" = "Not a regular local file (symbolic links are not processed).";
+"error.syncOpen" = "Could not open the file or folder to write it to disk.";
+"error.sync" = "Could not write the file or folder to disk.";
+"error.changedWhileCopying" = "The file changed while it was copied; operation stopped.";
+"error.replaceBlocked" = "Replacement blocked: the original changed, the backup differs, or the file does not belong to the database.";
+"error.changedBeforeReplace" = "The original changed before the replacement; nothing was replaced.";
+"error.atomicReplaceFailed" = "The atomic replacement failed (errno %d); the original was kept.";
+"error.noLocalPath" = "Local path unavailable.";
+"error.changedDuringSearch" = "The file changed during the search.";
+"error.noImageSize" = "Image dimensions unavailable.";
+"error.changedSinceSearch" = "The file changed since the search. Search again.";
+"error.exportOnly" = "File outside the database or with hard links: only export is allowed.";
+"error.headerChanged" = "The header changed after the search.";
+"error.decoderChangedIdentity" = "The decoder changed the object's identity; operation refused.";
+"error.lossyPreferences" = "Lossy preferences. Use the export and allow lossy compression explicitly; the database will not be replaced.";
+"error.wrongCodecFamily" = "The host did not produce the configured JPEG family; no file was published.";
+"error.imageChanged" = "The image's identity or attributes, or the layout of its pixels, changed; output refused.";
+"error.pixelsDiffer" = "The lossless check found a difference in the decoded pixels.";
+"error.encoderChangedUID" = "The encoder changed the SOPInstanceUID in lossless compression; output refused.";
+"error.noLossyMarking" = "The host did not give a new SOPInstanceUID or the lossy marking. The lossy copy was not published.";
+"error.preferencesChanged" = "The preferences changed during the conversion; run the operation again.";
+"error.noCodec" = "This host does not expose its native compression.";
+"error.folderInsideDatabase" = "Choose a folder outside the database, INCOMING and the other folders the host manages.";
+"error.backupChecksum" = "Invalid backup checksum.";
+"error.checkLogAndBackup" = "Check the log and the backup: the file may have been published before the failure to write it to disk.";
+"error.noSelection" = "No study selected. The whole database was not searched.";
+"error.notActive" = "The plugin is not active.";

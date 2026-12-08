@@ -67,6 +67,9 @@ public enum ApplicationPreferences {
     public static let exportFolderFields = PreferenceKey<ExportFolderFields?>("DICOMExportFolderFields")
     public static let doNotDeleteCrashingPlugins = PreferenceKey<Bool>("DoNotDeleteCrashingPlugins", registered: "0")
     public static let editingLevel = PreferenceKey<Int>("editingLevel", registered: "1")
+    /// The plugins inside the application's package that the user turned off, by bundle identifier. The
+    /// store package reads the list as it opens; a plugin that is not in it is on.
+    public static let embeddedPluginsSwitchedOff = PreferenceKey<[String]?>("IsiXEmbeddedPluginsSwitchedOff")
     public static let encryptsBurnedMedia = PreferenceKey<Bool>("EncryptCD")
     /// The export to a folder packs its folders into a ZIP archive protected by the export's password.
     public static let encryptsExport = PreferenceKey<Bool>("encryptForExport")
@@ -133,7 +136,7 @@ public enum ApplicationPreferences {
         addDICOMDIRForExport, addROIsForExport, anonymizedBeforeBurning, authentication, burnDestination, burnHtml,
         burnSupplementaryFolder, burnWeasis, checkForUpdatesPlugins, checkHorosUpdates, burnCompressionMode,
         exportCompressionMode, copyReportsToMedia, dcmExportFormat, dicomEditingWarningSuppressed, exportFolderFields,
-        doNotDeleteCrashingPlugins, editingLevel, encryptsBurnedMedia, encryptsExport, emailZIPPassword, burnsJPEGInsteadOfJPEG2000,
+        doNotDeleteCrashingPlugins, editingLevel, embeddedPluginsSwitchedOff, encryptsBurnedMedia, encryptsExport, emailZIPPassword, burnsJPEGInsteadOfJPEG2000,
         hidesToolbarIfNotActive, lastURL, macAppStore, magneticWindows, moveToApplicationsFolderAlertSuppressed,
         animatesWindowFrames, originalSize, osiEnvironmentActivated, preferencesModificationsEnabled,
         quicktimeExportRateValue, screenCaptureSeriesName, selectedMenuAVFoundationExport, skippedUpdateBuild, startCount,

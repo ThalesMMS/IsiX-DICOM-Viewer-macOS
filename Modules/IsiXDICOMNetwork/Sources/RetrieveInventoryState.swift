@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXPreferences
 
 /// The decisions of a retrieve inventory, as a value: what the node listed,
 /// what this attempt received or was refused, what is here, and from them
@@ -32,6 +33,10 @@ struct RetrieveInventoryState: Sendable {
     var attemptStores = 0
     /// What the peer answered to each C-MOVE and C-GET of this attempt.
     var attemptOperations: [PeerOperation] = []
+    /// The instances the peer named as failed, in this attempt, in the answer
+    /// of a request it failed or ended with some sub-operations failed:
+    /// asked again in the same retrieve, it names them again.
+    var attemptFailedForGood: Set<String> = []
 
     /// The final response of a C-MOVE or C-GET: its status and its counters.
     struct PeerOperation: Sendable, Equatable {
@@ -97,6 +102,7 @@ struct RetrieveInventoryState: Sendable {
         next.tlsUntrusted = record.tlsUntrusted
         next.peerResponses = record.peerResponses
         next.peerFailed = record.peerFailed
+        next.peerDeferred = record.peerDeferred
         next.derived = record.derived
         next.unreferenced = record.unreferenced
         record = next
@@ -107,6 +113,7 @@ struct RetrieveInventoryState: Sendable {
             knownUnsendable = expectedAbsent
             attemptStores = 0
             attemptOperations = []
+            attemptFailedForGood = []
         }
         lastImportRevision = nil
         receivers += 1
@@ -259,28 +266,77 @@ struct RetrieveInventoryState: Sendable {
         return Array(Set(uids.flatMap { derived[$0] ?? [] })).sorted()
     }
 
-    mutating func recordPeerFailedUID(_ uid: String) {
+    /// The final statuses of a C-MOVE or C-GET that speak of sub-operations
+    /// that failed among others that did not: success, a warning, and the
+    /// refusal of some of them. What they left out may arrive when asked again.
+    static let partialStatuses: Set<UInt> = [0x0000, 0xB000, 0xA702]
+
+    /// Whether what the peer names as failed in the final response of a
+    /// request is what it cannot send, and would name again if asked again in
+    /// the same retrieve: after a failure, and after the warning that the
+    /// sub-operations are complete with some failed (0xB000), which says the
+    /// node tried them. Not after success, nor after 0xA702, sub-operations
+    /// refused for want of resources, which may pass; nor after a cancellation
+    /// or a response still pending.
+    static func namesFailedForGood(_ status: UInt) -> Bool {
+        status == 0xB000 || (!partialStatuses.contains(status) && status != 0xFE00 && status != 0xFF00 && status != 0xFF01)
+    }
+
+    /// The final statuses whose failed sub-operations the peer does not give
+    /// up: success, and the refusal of some for want of resources (0xA702),
+    /// as a server that cannot reach the destination of a C-MOVE answers.
+    static let deferringStatuses: Set<UInt> = [0x0000, 0xA702]
+
+    /// See `RetrieveInventory.recordPeerFailedUID`.
+    mutating func recordPeerFailedUID(_ uid: String, requestStatus: UInt? = nil) {
+        if let requestStatus, Self.deferringStatuses.contains(requestStatus) {
+            recordDeferred([uid])
+            return
+        }
         if record.peerFailed == nil { record.peerFailed = [] }
         record.peerFailed?.insert(uid)
+        record.peerDeferred?.remove(uid)
+        if let requestStatus, Self.namesFailedForGood(requestStatus) { attemptFailedForGood.insert(uid) }
+    }
+
+    /// Records `uids` as failed under a deferring status, unless the peer
+    /// already failed them for good.
+    private mutating func recordDeferred(_ uids: Set<String>) {
+        let fresh = uids.subtracting(record.peerFailed ?? [])
+        guard !fresh.isEmpty else { return }
+        record.peerDeferred = (record.peerDeferred ?? []).union(fresh)
     }
 
     /// See `RetrieveInventory.recordUnsent`.
-    mutating func recordUnsent(requested: [String], series: String, status: UInt, failed: UInt, remaining: UInt) -> Bool {
-        guard [0x0000, 0xB000, 0xA702].contains(status), failed > 0, remaining == 0 else { return false }
+    mutating func recordUnsent(requested: [String], series: String, status: UInt, failed: UInt, remaining: UInt,
+                               named: Set<String> = []) -> Bool {
+        guard Self.partialStatuses.contains(status), failed > 0, remaining == 0 else { return false }
         let asked = requested.isEmpty
             ? Set(record.expected.filter { series.isEmpty || $0.value == series }.keys)
             : Set(requested.filter { !$0.isEmpty })
         let refusedHere = asked.intersection(attemptRefused).count
         let unsent = asked.subtracting(attemptReceived).subtracting(attemptRefused)
         guard !unsent.isEmpty, unsent.count == Int(failed) - refusedHere else { return false }
-        record.peerFailed = (record.peerFailed ?? []).union(unsent)
+        // A peer that names what failed has said which: what it neither sent
+        // nor named, as a node that stops at the first failure and counts
+        // the rest as failed leaves, may come by another request.
+        if named.isEmpty {
+            if Self.deferringStatuses.contains(status) {
+                recordDeferred(unsent)
+            } else {
+                record.peerFailed = (record.peerFailed ?? []).union(unsent)
+                record.peerDeferred?.subtract(unsent)
+            }
+        }
         return refusedHere == 0 && unsent.isSubset(of: record.unoffered ?? [])
     }
 
     mutating func forgetPeerFailures() {
         record.peerFailed = []
+        record.peerDeferred = nil
         record.unoffered = []
         knownUnsendable = []
+        attemptFailedForGood = []
     }
 
     /// What will not arrive by asking: what the peer declared it cannot send, and instances of
@@ -396,10 +452,29 @@ struct RetrieveInventoryState: Sendable {
 
     func retrySeries(afterRound round: Int, cancelled: Bool) -> [String: [String]] {
         guard !cancelled, (0..<2).contains(round), inventoryConfirmed else { return [:] }
+        // Not what the peer named as failed in the answer of a request it
+        // failed, or ended with some sub-operations failed, during this
+        // attempt: the same request is answered the same way. What it did
+        // not name is asked again, and so is what a refusal for want of
+        // resources left out.
         let missing = Set(missingUIDs).subtracting(listed(attemptReceived))
             .subtracting(knownUnsendable).subtracting(record.unoffered ?? []).subtracting(excludedUIDs)
+            .subtracting(attemptFailedForGood)
         return Dictionary(grouping: missing.sorted(), by: { record.expected[$0] ?? "" })
             .filter { !$0.key.isEmpty }
+    }
+
+    /// What the study or series level asks for after the IMAGE level left
+    /// something out. See `RetrieveFallback`.
+    var fallback: RetrieveFallback {
+        guard inventoryConfirmed else { return .whole }
+        let left = unreceivedSeries.filter { !$0.key.isEmpty }
+        if left.isEmpty { return .nothing }
+        // The inventory of one series: the node's own request is that series.
+        if !record.series.isEmpty { return .whole }
+        let here = listed(record.imported).union(listed(attemptReceived)).intersection(record.expected.keys)
+        if here.isEmpty { return .whole }
+        return .series(left.keys.sorted())
     }
 
     var nothingLeftToAsk: Bool {
@@ -417,7 +492,8 @@ struct RetrieveInventoryState: Sendable {
     }
 
     var rejectedUIDs: [String] {
-        Set(record.rejected.keys).union(record.httpRejected ?? []).union(record.peerFailed ?? []).sorted()
+        Set(record.rejected.keys).union(record.httpRejected ?? []).union(record.peerFailed ?? [])
+            .union(record.peerDeferred ?? []).sorted()
     }
 
     var unexpectedUIDs: [String] {
@@ -445,48 +521,140 @@ struct RetrieveInventoryState: Sendable {
     var isComplete: Bool { inventoryConfirmed && expectedCount > 0 && missingUIDs.isEmpty }
     var missingSeries: [String: [String]] { Dictionary(grouping: missingUIDs, by: { record.expected[$0] ?? "" }) }
 
-    var summary: String {
-        if !inventoryConfirmed {
-            let refusal = record.listingStatus.map { " (C-FIND status \(RetrieveListing.text(ofStatus: $0)))" } ?? ""
-            let listing = ["failed": " The listing of the server's instances failed.", "cancelled": " The listing of the server's instances was cancelled.",
-                           "in progress": " The listing of the server's instances is still in progress.",
-                           "not supported": " The server does not implement the listing of its series or instances; the whole study or series was retrieved without error.",
-                           "not implemented": " The server refused the listing of its series or instances\(refusal).",
-                           "empty": " The server answered the listing of its series or instances without naming any."][record.discovery ?? ""] ?? ""
-            let start = "Inventory unconfirmed: \(localUniqueCount) local unique instances; \(expectedCount) UIDs announced." + listing
-            if let verdict = record.completeness {
-                return start + " Completeness was judged by the server's counters, not by an inventory: \(verdict.completed) sub-operations completed, none failed, with a warning or left; \(verdict.received) instances arrived, all of them in the index."
-            }
-            return start + " Completeness cannot be established."
+    /// The summary in English, as the log and the manifest's readers have it.
+    var summary: String { summary(localized: { $0 }) }
+
+    /// This computer's listener as a server must know it to send here by
+    /// C-MOVE: the AE title the move names as its destination, and the port.
+    struct MoveDestinationAddress: Sendable, Equatable {
+        var title: String
+        var port: String
+
+        static func reading(_ preferences: any PreferenceStore) -> Self {
+            Self(title: preferences[NetworkPreferences.aeTitle] ?? "", port: preferences[NetworkPreferences.aePort] ?? "")
         }
-        let total = String(expectedCount)
+    }
+
+    /// What the server answered to the last request of a retrieve that
+    /// brought none of the instances it lists, when that answer says where
+    /// to look. The counters cannot tell it: whether the server does not know
+    /// this computer, or sent to another listener it knows by this computer's
+    /// AE title, nothing arrives and nothing is named as failed.
+    enum NothingArrivedAnswer: Equatable {
+        /// 0xA801: the server has no node with the move destination's AE title.
+        case unknownDestination
+        /// Success or a warning with sub-operations completed: the server
+        /// sent them, to another computer than this one.
+        case sentElsewhere(completed: UInt)
+        /// 0xA702 with every sub-operation failed: the server could not send
+        /// any, as when it cannot reach the move destination's address.
+        case couldNotSend(failed: UInt)
+    }
+
+    var nothingArrivedAnswer: NothingArrivedAnswer? {
+        // Something the server lists, sends and the node's rules ask for is still missing.
+        guard inventoryConfirmed, expectedCount > 0, importedCount == 0,
+              !Set(missingUIDs).subtracting(excludedUIDs).subtracting(expectedAbsent).isEmpty,
+              Set(record.received.keys).isDisjoint(with: record.expected.keys),
+              let last = record.peerResponses?.last, last["operation"] == "C-MOVE",
+              let status = last["status"].flatMap({ UInt($0) }) else { return nil }
+        if status == 0xA801 { return .unknownDestination }
+        let completed = last["completed"].flatMap { UInt($0) } ?? 0
+        let failed = last["failed"].flatMap { UInt($0) } ?? 0
+        if status == 0xA702 { return completed == 0 && failed > 0 ? .couldNotSend(failed: failed) : nil }
+        let succeeded = status == 0 || (status & 0xf000) == 0xb000
+        return succeeded && completed > 0 ? .sentElsewhere(completed: completed) : nil
+    }
+
+    /// The summary with each sentence as `localized` gives it: the identity
+    /// for the English of the log, the app's catalogs for a notice. Each
+    /// sentence is one key, its English, whose numbers and names are
+    /// arguments, so that a translation orders them as its language does;
+    /// the identifiers (UIDs, SOP classes, rules, series) stay as they are.
+    func summary(localized: (String) -> String) -> String {
+        summary(localized: localized, listener: .reading(UserDefaults.standard))
+    }
+
+    /// The same, with `listener` the AE title and port the sentence on a
+    /// C-MOVE that brought nothing names.
+    func summary(localized: (String) -> String, listener: MoveDestinationAddress) -> String {
+        func say(_ key: String, _ arguments: any CVarArg...) -> String {
+            String(format: localized(key), arguments: arguments)
+        }
+        if !inventoryConfirmed {
+            var text = say("Inventory unconfirmed: %ld local unique instances; %ld UIDs announced.", localUniqueCount, expectedCount)
+            let listing: String? = switch record.discovery ?? "" {
+            case "failed": say("The listing of the server's instances failed.")
+            case "cancelled": say("The listing of the server's instances was cancelled.")
+            case "in progress": say("The listing of the server's instances is still in progress.")
+            case "not supported": say("The server does not implement the listing of its series or instances; the whole study or series was retrieved without error.")
+            case "not implemented": record.listingStatus.map {
+                say("The server refused the listing of its series or instances (C-FIND status %@).", RetrieveListing.text(ofStatus: $0))
+            } ?? say("The server refused the listing of its series or instances.")
+            case "empty": say("The server answered the listing of its series or instances without naming any.")
+            default: nil
+            }
+            if let listing { text += " " + listing }
+            if let verdict = record.completeness {
+                return text + " " + say("Completeness was judged by the server's counters, not by an inventory: %ld sub-operations completed, none failed, with a warning or left; %ld instances arrived, all of them in the index.",
+                                        verdict.completed, verdict.received)
+            }
+            return text + " " + say("Completeness cannot be established.")
+        }
         let leftOut = excludedUIDs
-        let state = isComplete ? "Complete" : isSatisfied ? "Complete but for expected absences" :
-            !leftOut.isEmpty && leftOut.count == expectedCount ? "Not retrieved: the node's rules leave out every series" :
-            !leftOut.isEmpty && Set(missingUIDs).subtracting(leftOut).subtracting(expectedAbsent).isEmpty
-            ? "Retrieved but for the series the node's rules leave out; the study is not complete" : "Incomplete"
-        var text = "\(state): \(importedCount) of \(total) unique instances imported; \(missingUIDs.count) missing (\(unsendableUIDs.count) the server cannot send), \(duplicateUIDs.count) duplicated, \(rejectedUIDs.count) with recorded rejections, \(record.storageWarnings?.count ?? 0) with storage warnings, \(unexpectedUIDs.count) unexpected."
+        // How the retrieve stands, then the counts: one sentence for each standing.
+        let counts: [any CVarArg] = [importedCount, expectedCount, missingUIDs.count, unsendableUIDs.count, duplicateUIDs.count,
+                                     rejectedUIDs.count, record.storageWarnings?.count ?? 0, unexpectedUIDs.count]
+        let state = isComplete
+            ? "Complete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected."
+            : isSatisfied
+            ? "Complete but for expected absences: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected."
+            : !leftOut.isEmpty && leftOut.count == expectedCount
+            ? "Not retrieved: the node's rules leave out every series: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected."
+            : !leftOut.isEmpty && Set(missingUIDs).subtracting(leftOut).subtracting(expectedAbsent).isEmpty
+            ? "Retrieved but for the series the node's rules leave out; the study is not complete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected."
+            : "Incomplete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected."
+        var text = String(format: localized(state), arguments: counts)
+        switch nothingArrivedAnswer {
+        case .unknownDestination:
+            text += " " + say("The server answered that it does not know this computer as a destination (status 0xA801): in the server's Locations, a node needs the AE title %@, the address of this computer and the port %@.",
+                              listener.title, listener.port)
+        case .sentElsewhere(let completed):
+            text += " " + say("The server says it sent %ld instances, but none arrived at this computer's listener: on the server, the node with the AE title %@ points to another computer, or another node has the same AE title.",
+                              Int(completed), listener.title)
+        case .couldNotSend(let failed):
+            text += " " + say("The server answered that it could not send the %ld instances (status 0xA702), as when it cannot reach this computer: in the server's Locations, the node with the AE title %@ needs the address of this computer and the port %@.",
+                              Int(failed), listener.title, listener.port)
+        case nil:
+            break
+        }
         let untrusted = Set((record.tlsUntrusted ?? [:]).keys).intersection(missingUIDs)
         if !untrusted.isEmpty {
-            text += " \(untrusted.count) not retrieved because the server's certificate is not trusted."
+            text += " " + say("%ld not retrieved because the server's certificate is not trusted.", untrusted.count)
         }
         let byClass = unsendableClasses
         if !byClass.isEmpty {
             let offeredNot = record.unoffered ?? []
-            text += " Not sent by the server: " + byClass.sorted { $0.key < $1.key }.map { sopClass, count in
-                let notOffered = sopClass.isEmpty ? false : unsendableUIDs.contains { record.sopClasses?[$0] == sopClass && offeredNot.contains($0) }
-                return "\(count) of \(sopClass.isEmpty ? "an unknown class" : sopClass)" + (notOffered ? ", a class this retrieve does not offer to receive" : "")
-            }.joined(separator: "; ") + "."
+            let classes = byClass.sorted { $0.key < $1.key }.map { sopClass, count in
+                if sopClass.isEmpty { return say("%ld of an unknown class", count) }
+                let notOffered = unsendableUIDs.contains { record.sopClasses?[$0] == sopClass && offeredNot.contains($0) }
+                return notOffered ? say("%ld of %@, a class this retrieve does not offer to receive", count, sopClass)
+                    : say("%ld of %@", count, sopClass)
+            }
+            text += " " + say("Not sent by the server: %@.", classes.joined(separator: "; "))
         }
         if let excluded = record.excluded, !excluded.isEmpty {
-            text += " \(excluded.count) series left out by the node's rules, intentionally: " +
-                excluded.sorted { $0.key < $1.key }.map { "\"\($0.value.first ?? "")\" (rule \"\($0.value.last ?? "")\")" }.joined(separator: ", ") +
-                ". Retrieve a series by itself, or hold Option while retrieving, to include it."
+            let series = excluded.sorted { $0.key < $1.key }.map {
+                say("\"%@\" (rule \"%@\")", $0.value.first ?? "", $0.value.last ?? "")
+            }
+            text += " " + say("%ld series left out by the node's rules, intentionally: %@. Retrieve a series by itself, or hold Option while retrieving, to include it.",
+                              excluded.count, series.joined(separator: ", "))
         }
         if unlistedCount > 0 {
             let empty = emptySeries.count
-            text += " The server reports \(reportedCount): \(unlistedCount) it counts but does not list" +
-                (empty > 0 ? " (\(empty) series with no instances listed)" : "") + "."
+            text += " " + (empty > 0
+                ? say("The server reports %ld: %ld it counts but does not list (%ld series with no instances listed).", reportedCount, unlistedCount, empty)
+                : say("The server reports %ld: %ld it counts but does not list.", reportedCount, unlistedCount))
         }
         return text
     }

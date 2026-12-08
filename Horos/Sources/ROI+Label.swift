@@ -517,12 +517,11 @@ extension ROI {
         return name
     }
 
-    /// " HU ", " SUV ": the unit of an image's values in the label.
+    /// " HU ", " SUV ": the unit of an image's values in the label. An image
+    /// with no known unit, or no image, gives none: the value stands alone.
     static func pixelUnit(of pix: DCMPix?) -> String {
-        if pix?.suvConverted == true {
-            return String(format: " %@ ", NSLocalizedString("SUV", comment: "SUV = Standard Uptake Value"))
-        }
-        return String(format: " %@ ", (pix?.rescaleType ?? "(null)") as NSString)
+        PixelValueUnit.labelSuffix(rescaleType: pix?.rescaleType, suvConverted: pix?.suvConverted == true,
+                                   suv: NSLocalizedString("SUV", comment: "SUV = Standard Uptake Value"))
     }
 
     /// Whether the ROI's image has ultrasound regions: not without an image.
@@ -755,34 +754,8 @@ extension ROI {
                 let pixels = Double(length(myPoint(0).point, myPoint(1).point))
                 _textualBoxLine2 = String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(pixels: pixels)) as NSString
             }
-
-            // With another length before it, the Cobb angle between the two.
-            if let view, ROI.settings.displayCobbAngle, !_displayCMOrPixels, let roiList = view.curRoiList {
-                let index = roiList.index(of: self)
-                if index != NSNotFound && index > 0 {
-                    for i in 0..<index {
-                        guard let r = roiList.object(at: i) as? ROI, r.type == .tMesure else { continue }
-                        let other = r.points!
-                        let u1 = myPoint(0).point, u2 = myPoint(1).point
-                        let v1 = (other.object(at: 0) as! MyPoint).point, v2 = (other.object(at: 1) as! MyPoint).point
-                        var pX = Float(view.curDCM?.pixelSpacingX ?? 0), pY = Float(view.curDCM?.pixelSpacingY ?? 0)
-                        if pX == 0 || pY == 0 { pX = 1; pY = 1 }
-                        let a1 = NSPoint(x: u1.x * CGFloat(pX), y: u1.y * CGFloat(pY)), a2 = NSPoint(x: u2.x * CGFloat(pX), y: u2.y * CGFloat(pY))
-                        let b1 = NSPoint(x: v1.x * CGFloat(pX), y: v1.y * CGFloat(pY)), b2 = NSPoint(x: v2.x * CGFloat(pX), y: v2.y * CGFloat(pY))
-                        var angle = angleBetween2Lines(a1, a2, b1, b2)
-                        if angle < -180 { angle = -180 - angle } else if angle < -90 { angle += 180 } else if angle < 0 { angle *= -1 }
-                        if angle > 270 { angle = 360 - angle } else if angle > 180 { angle -= 180 } else if angle > 90 { angle = 180 - angle }
-                        var rName = r._name
-                        if rName?.isEqual(to: "Unnamed") == true || rName?.isEqual(to: NSLocalizedString("Unnamed", comment: "")) == true { rName = nil }
-                        if let rName {
-                            _textualBoxLine3 = String(format: NSLocalizedString("Angle: %0.2f%@ with: %@", comment: ""), angle, "\u{00B0}", rName) as NSString
-                        } else {
-                            _textualBoxLine3 = String(format: NSLocalizedString("Angle: %0.2f%@", comment: ""), angle, "\u{00B0}") as NSString
-                        }
-                        break
-                    }
-                }
-            }
+            // The angle between two lines is the Cobb's Angle ROI's: a length
+            // tells its own length only.
         }
         prepareTextualData(tPt)
     }
@@ -931,11 +904,14 @@ extension ROI {
         prepareTextualData(tPt)
     }
 
+    /// The Cobb's Angle ROI (type tDynAngle): the acute angle between its two
+    /// lines, and the other angle they make, which with it makes 180°.
     func labelDynamicAngle(_ angle: Float) {
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
         _textualBoxLine2 = String(format: NSLocalizedString("Angle: %0.2f%@", comment: ""), Double(angle), "\u{00B0}") as NSString
-        _textualBoxLine3 = String(format: NSLocalizedString("Angle 2: %0.2f%@", comment: ""), Double(360 - angle), "\u{00B0}") as NSString
+        _textualBoxLine3 = String(format: NSLocalizedString("Angle 2: %0.2f%@", comment: ""),
+                                  Double(ROIPlanarGeometry.supplementaryAngle(of: angle)), "\u{00B0}") as NSString
         _textualBoxLine4 = nil
         _textualBoxLine5 = nil
         prepareTextualData(tPt)

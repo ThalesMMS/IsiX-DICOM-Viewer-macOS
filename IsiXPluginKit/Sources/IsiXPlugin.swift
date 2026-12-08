@@ -86,6 +86,44 @@ public struct IsiXCapability: RawRepresentable, Hashable, Sendable, CustomString
     /// Setting the colour and opacity of a ROI (`IsiXROIDraft.color` and
     /// `opacity`, `IsiXROIUpdate.color` and `opacity`), with `roi`.
     public static let roiColor = IsiXCapability(rawValue: "roi.color")
+    /// Suggesting a keyboard shortcut for a command (`IsiXCommand.shortcut`).
+    public static let commandShortcut = IsiXCapability(rawValue: "command.shortcut")
+    /// Saying that a task is under way without a fraction
+    /// (`IsiXTaskProgress.reportIndeterminate(message:)`).
+    public static let taskIndeterminate = IsiXCapability(rawValue: "task.indeterminate")
+    /// ROIs many at a time and by criterion (`IsiXViewer.addROIs(_:)`,
+    /// `rois(matching:)`, `updateROIs(matching:_:)` and
+    /// `removeROIs(matching:)`), with `roi`.
+    public static let roiBatch = IsiXCapability(rawValue: "roi.batch")
+    /// The comment of a ROI when it is created, and its group, lock and
+    /// hidden state then and later (`comment`, `group`, `isLocked` and
+    /// `isHidden` of `IsiXROIDraft`; the last three of `IsiXROIUpdate`), with
+    /// `roi`. An application that knows it also creates text and angle ROIs.
+    public static let roiAttributes = IsiXCapability(rawValue: "roi.attributes")
+    /// ROI identifiers that stay the same after the series is saved and
+    /// opened again, and a ROI found by its identifier on whichever image it
+    /// is (`IsiXViewer.roi(withID:)`), with `roi`.
+    public static let roiIdentity = IsiXCapability(rawValue: "roi.identity")
+    /// Label masks laid over a viewer's series, with their colours and names
+    /// (`IsiXViewer.addMaskLayer(_:)`, `maskLayers()`,
+    /// `updateMaskLayer(_:_:)`, `replaceMaskVoxels(_:slices:with:)` and
+    /// `removeMaskLayer(_:)`).
+    public static let viewerMask = IsiXCapability(rawValue: "viewer.mask")
+    /// Mask layers written as DICOM segmentation series of their study, and
+    /// segmentation series read back as layer drafts
+    /// (`IsiXViewer.saveMaskLayer(_:as:progress:)`, with `viewer.mask`;
+    /// `IsiXDatabase.segmentations(forSeries:)`,
+    /// `readSegmentation(seriesInstanceUID:ontoSeries:phase:progress:)` and
+    /// `readSegmentationResult(seriesInstanceUID:ontoSeries:phase:progress:)`,
+    /// with `database.read`).
+    public static let dicomSEG = IsiXCapability(rawValue: "dicom.seg")
+    /// The images of a phase read as one volume off the main actor
+    /// (`IsiXViewer.volume(phase:progress:)`, with `viewer.read`), and the
+    /// statistics of a region over the volume: a set of ROIs
+    /// (`volumeStatistics(of:progress:)`, with `roi`) or one label of a mask
+    /// layer (`volumeStatistics(ofLabel:inMaskLayer:progress:)`, with
+    /// `viewer.mask`).
+    public static let viewerVolume = IsiXCapability(rawValue: "viewer.volume")
 }
 
 /// The plugin's identity, as its Info.plist declares it.
@@ -137,6 +175,9 @@ public enum IsiXPluginError: Error, Sendable, Equatable {
     /// The node could not be reached, refused the association or answered
     /// with a failure; the reason says which.
     case networkFailure(String)
+    /// The mask layer is no longer laid: it was removed, or the viewer showed
+    /// another series.
+    case maskLayerNotFound
 }
 
 /// A sentence for the user. The application shows it when a command or an
@@ -181,6 +222,8 @@ extension IsiXPluginError: LocalizedError {
             return "\(node) is not a DICOM node configured in Locations for this. A plugin reaches only the nodes the user configured."
         case .networkFailure(let reason):
             return reason
+        case .maskLayerNotFound:
+            return "The mask layer no longer exists."
         }
     }
 }

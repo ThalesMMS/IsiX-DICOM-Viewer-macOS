@@ -58,7 +58,6 @@ parser.add_argument('--json', type=Path, default=None)
 parser.add_argument('--opacity-table', action='store_true', help='measure the frame-change cost with and without an opacity table')
 parser.add_argument('--revision', help='compile production sources from this revision')
 parser.add_argument('--filter-transfer', action='store_true', help='measure convolution followed by scalar transfer')
-parser.add_argument('--slab', action='store_true', help='measure changed scalar slabs, including update and render')
 parser.add_argument('--filter', action='store_true', help='measure the frame-change cost with and without a 5x5 convolution filter')
 parser.add_argument('--host-bytes', action='store_true', help='measure the frame-change cost from float samples and from the host\'s bytes')
 parser.add_argument('--fusion', action='store_true', help='measure the frame-change cost with and without a fused series, and of the fusion factor')
@@ -291,46 +290,6 @@ func makeFrame(width: Int, height: Int, colour: Bool, viewWidth: Double, viewHei
             report["fusion"] = workloads
             print(String(data: try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
                          encoding: .utf8)!)
-            return
-        }
-        if CommandLine.arguments.contains("slab") {
-            var workloads: [String: Any] = [:]
-            for (side, depth) in [(128, 4), (512, 16), (1024, 32)] {
-                let base = try makeFrame(width: side, height: side, colour: false, viewWidth: 800, viewHeight: 800)
-                let values = (0..<(side * side * (depth - 1))).map { Float(($0 * 7919) % 20000) }
-                let others = values.withUnsafeBytes { Data($0) }
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 800, height: 800, mipmapped: false)
-                descriptor.storageMode = .shared; descriptor.usage = .renderTarget
-                let target = device.makeTexture(descriptor: descriptor)!
-                let renderer = try PlanarMetalRenderer(device: device)
-                var times: [Double] = [], updates: [Double] = []
-                var previous: PlanarFrame?
-                for iteration in 0..<(iterations + warmup) {
-                    var pixels = base.pixels
-                    pixels.withUnsafeMutableBytes { $0.storeBytes(of: Float(iteration), as: Float.self) }
-                    let next = try PlanarFrame(["width": side, "height": side, "pixels": pixels,
-                        "clut": base.clut, "frameIdentity": "slab-\(iteration)",
-                        "screenToPixel": [0.0, 0.0, Double(side), 0.0, 0.0, Double(side)],
-                        "viewSize": [800.0,800.0], "level": 3000.0, "widthWindow": 8000.0,
-                        "slabMode": 1, "slabSlices": others, "slabCount": depth])
-                    if let previous { precondition(!next.hasSameUpload(as: previous)) }
-                    previous = next
-                    try autoreleasepool {
-                        let start = ProcessInfo.processInfo.systemUptime
-                        try renderer.update(next)
-                        let updated = ProcessInfo.processInfo.systemUptime
-                        let command = renderer.queue.makeCommandBuffer()!
-                        try renderer.encode(into: target, command: command)
-                        command.commit(); command.waitUntilCompleted()
-                        guard command.status == .completed else { throw PlanarMetalRenderer.failure() }
-                        let done = ProcessInfo.processInfo.systemUptime
-                        if iteration >= warmup { times.append((done-start)*1000); updates.append((updated-start)*1000) }
-                    }
-                }
-                workloads["\(side)x\(depth)"] = ["wall_ms": statistics(times), "update_ms": statistics(updates), "raw_ms": times]
-            }
-            report["slab"] = workloads
-            print(String(data: try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]), encoding: .utf8)!)
             return
         }
         if CommandLine.arguments.contains("chain") || CommandLine.arguments.contains("table") || CommandLine.arguments.contains("filter") || CommandLine.arguments.contains("bytes") {
@@ -615,8 +574,8 @@ with (contextlib.nullcontext(_keep) if _keep else tempfile.TemporaryDirectory(pr
     if build.returncode != 0:
         print(build.stderr[-4000:])
         raise SystemExit('the benchmark did not compile')
-    if arguments.slab or arguments.filter_transfer or arguments.opacity_table or arguments.filter or arguments.host_bytes or arguments.fusion or arguments.colour:
-        mode = 'slab' if arguments.slab else 'chain' if arguments.filter_transfer else 'colour' if arguments.colour else 'fusion' if arguments.fusion else 'bytes' if arguments.host_bytes else 'filter' if arguments.filter else 'table'
+    if arguments.filter_transfer or arguments.opacity_table or arguments.filter or arguments.host_bytes or arguments.fusion or arguments.colour:
+        mode = 'chain' if arguments.filter_transfer else 'colour' if arguments.colour else 'fusion' if arguments.fusion else 'bytes' if arguments.host_bytes else 'filter' if arguments.filter else 'table'
         run = subprocess.run([str(work / 'bench'), mode],
                              capture_output=True, text=True, timeout=900)
         if run.returncode == 2:

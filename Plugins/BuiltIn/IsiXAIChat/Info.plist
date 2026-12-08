@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>IsiXAIChat</string>
+	<key>CFBundleIdentifier</key>
+	<string>thalesmms.IsiXAIChat</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>IsiX AI Chat</string>
+	<key>CFBundleDisplayName</key>
+	<string>IsiX AI Chat</string>
+	<key>CFBundleGetInfoString</key>
+	<string>A chat with an AI agent, on an OpenAI-compatible endpoint you choose, that finds and lists studies of the local database and makes albums of them.</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSPrincipalClass</key>
+	<string>IsiXAIChat.IsiXAIChatPlugin</string>
+	<key>IsiXPluginAPIVersion</key>
+	<integer>1</integer>
+	<key>IsiXPluginCapabilities</key>
+	<array>
+		<string>database.read</string>
+		<string>database.write</string>
+	</array>
+</dict>
+</plist>

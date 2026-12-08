@@ -46,6 +46,49 @@ public protocol IsiXViewerBackend: AnyObject {
     func updateROI(_ id: IsiXROIID, _ update: IsiXROIUpdate) throws -> IsiXROI
     /// Shows another phase of the series, at the same slice.
     func setCurrentPhase(_ phase: Int) throws
+    /// Creates the ROIs, all or none, telling its observers once and
+    /// redrawing once, and returns them in the order given.
+    func addROIs(_ drafts: [IsiXROIDraft]) throws -> [IsiXROI]
+    /// The ROIs the query names, by phase, slice and place in their list.
+    func rois(matching query: IsiXROIQuery) throws -> [IsiXROI]
+    /// Changes the ROIs the query names, telling its observers once and
+    /// redrawing once; the update has neither points nor a kind. Returns how
+    /// many ROIs there were.
+    func updateROIs(matching query: IsiXROIQuery, _ update: IsiXROIUpdate) throws -> Int
+    /// Removes the ROIs the query names and redraws once. Returns how many
+    /// ROIs there were.
+    func removeROIs(matching query: IsiXROIQuery) throws -> Int
+    /// The ROI with this identifier, on whichever image it is.
+    func roi(withID id: IsiXROIID) throws -> IsiXROI
+    /// The mask layers laid over the series shown, every phase, in the order
+    /// they were laid.
+    func maskLayers() throws -> [IsiXMaskLayer]
+    /// Lays a mask over the series, at the draft's phase or the one shown,
+    /// keeping the draft's bytes without copying them, and redraws.
+    func addMaskLayer(_ draft: IsiXMaskLayerDraft) throws -> IsiXMaskLayer
+    /// Changes the layer's name, opacity, visibility or labels and redraws.
+    func updateMaskLayer(_ id: IsiXMaskLayerID, _ update: IsiXMaskLayerUpdate) throws -> IsiXMaskLayer
+    /// Replaces the labels of whole slices of the layer and redraws.
+    func replaceMaskVoxels(_ id: IsiXMaskLayerID, slices: Range<Int>, with storage: IsiXLabelVolume.Storage) throws
+    /// Removes the layer and redraws.
+    func removeMaskLayer(_ id: IsiXMaskLayerID) throws
+    /// Writes the layer as a segmentation series of its study, in the
+    /// database, and returns the new series' instance UID. Encodes off the
+    /// main actor, reports to `progress` and stops when it is cancelled.
+    func saveMaskLayer(_ id: IsiXMaskLayerID, as options: IsiXSegmentationOptions,
+                       progress: IsiXTaskProgress?) async throws -> String
+    /// The images of `phase`, the one shown when nil, copied into one block
+    /// off the main actor, once the series has loaded. Reports to
+    /// `progress` and stops when it is cancelled; throws `staleImage` when
+    /// an image changed while it was copied.
+    func volume(phase: Int?, progress: IsiXTaskProgress?) async throws -> IsiXVolume
+    /// The ROIs `ids`, all of one phase, as one region: the union of the
+    /// pixels each measures on its image, over every image.
+    func volumeStatistics(of ids: [IsiXROIID], progress: IsiXTaskProgress?) async throws -> IsiXVolumeStatistics
+    /// The voxels of the layer `id` holding `label`, measured on the images
+    /// of the layer's phase, off the main actor.
+    func volumeStatistics(ofLabel label: Int, inMaskLayer id: IsiXMaskLayerID,
+                          progress: IsiXTaskProgress?) async throws -> IsiXVolumeStatistics
 }
 
 /// What a backend written before these requirements existed answers.
@@ -74,6 +117,116 @@ public extension IsiXViewerBackend {
     func setCurrentPhase(_ phase: Int) throws {
         throw IsiXPluginError.hostFailure("This application cannot show another phase for a plugin.")
     }
+
+    // A backend without the calls for many ROIs answers them one ROI at a
+    // time, with the requirements it has: the result is the same, without
+    // the single notice and the single redraw.
+
+    func addROIs(_ drafts: [IsiXROIDraft]) throws -> [IsiXROI] {
+        var made: [IsiXROI] = []
+        do {
+            for draft in drafts { made.append(try addROI(draft)) }
+        } catch {
+            // All or none: the ROIs made before the one refused go.
+            for roi in made { try? removeROI(roi.id) }
+            throw error
+        }
+        return made
+    }
+
+    func rois(matching query: IsiXROIQuery) throws -> [IsiXROI] {
+        let summary = try seriesSummary()
+        var found: [IsiXROI] = []
+        for phase in 0..<max(summary.phaseCount, 1) where query.phase == nil || query.phase == phase {
+            for slice in 0..<summary.sliceCount where query.slices?.contains(slice) ?? true {
+                found += try rois(slice: slice, phase: phase).filter(query.matches)
+            }
+        }
+        return found
+    }
+
+    func updateROIs(matching query: IsiXROIQuery, _ update: IsiXROIUpdate) throws -> Int {
+        let found = try rois(matching: query)
+        for roi in found { _ = try updateROI(roi.id, update) }
+        return found.count
+    }
+
+    func removeROIs(matching query: IsiXROIQuery) throws -> Int {
+        let found = try rois(matching: query)
+        for roi in found { try removeROI(roi.id) }
+        return found.count
+    }
+
+    func roi(withID id: IsiXROIID) throws -> IsiXROI {
+        guard let found = try rois(matching: IsiXROIQuery(ids: [id])).first else { throw IsiXPluginError.roiNotFound }
+        return found
+    }
+
+    // A backend written before mask layers existed shows none.
+
+    func maskLayers() throws -> [IsiXMaskLayer] {
+        throw IsiXPluginError.hostFailure("This application cannot show masks for plugins.")
+    }
+
+    func addMaskLayer(_ draft: IsiXMaskLayerDraft) throws -> IsiXMaskLayer {
+        throw IsiXPluginError.hostFailure("This application cannot show masks for plugins.")
+    }
+
+    func updateMaskLayer(_ id: IsiXMaskLayerID, _ update: IsiXMaskLayerUpdate) throws -> IsiXMaskLayer {
+        throw IsiXPluginError.hostFailure("This application cannot show masks for plugins.")
+    }
+
+    func replaceMaskVoxels(_ id: IsiXMaskLayerID, slices: Range<Int>, with storage: IsiXLabelVolume.Storage) throws {
+        throw IsiXPluginError.hostFailure("This application cannot show masks for plugins.")
+    }
+
+    func removeMaskLayer(_ id: IsiXMaskLayerID) throws {
+        throw IsiXPluginError.hostFailure("This application cannot show masks for plugins.")
+    }
+
+    // A backend written before segmentation objects were written saves none.
+
+    func saveMaskLayer(_ id: IsiXMaskLayerID, as options: IsiXSegmentationOptions,
+                       progress: IsiXTaskProgress?) async throws -> String {
+        throw IsiXPluginError.hostFailure("This application cannot save masks as DICOM segmentations.")
+    }
+
+    // A backend without the volume read copies the images one at a time, on
+    // the main actor, with the requirements it has: the same block, slower.
+
+    func volume(phase: Int?, progress: IsiXTaskProgress?) async throws -> IsiXVolume {
+        let summary = try seriesSummary()
+        let phase = try phase ?? currentPosition().phase
+        guard (0..<max(summary.phaseCount, 1)).contains(phase) else { throw IsiXPluginError.phaseOutOfRange(phase) }
+        var voxels: [Float] = []
+        var geometries: [IsiXImageGeometry] = []
+        var attributes: [IsiXImageAttributes] = []
+        for slice in 0..<summary.sliceCount {
+            if Task.isCancelled || progress?.isCancelled == true { throw CancellationError() }
+            let image = try image(slice: slice, phase: phase)
+            guard let pixels = image.scalarPixels else {
+                throw IsiXPluginError.invalidValue("A colour series has no volume of values.")
+            }
+            if voxels.isEmpty { voxels.reserveCapacity(pixels.samples.count * summary.sliceCount) }
+            voxels.append(contentsOf: pixels.samples)
+            geometries.append(image.geometry)
+            attributes.append(image.attributes)
+            progress?.report(Double(slice + 1) / Double(summary.sliceCount))
+            await Task.yield()
+        }
+        guard let first = geometries.first else { throw IsiXPluginError.hostFailure("The series has no image.") }
+        return try IsiXVolume(viewerID: viewerID, phase: phase, columns: first.columns, rows: first.rows, voxels: voxels,
+                              geometries: geometries, attributes: attributes)
+    }
+
+    func volumeStatistics(of ids: [IsiXROIID], progress: IsiXTaskProgress?) async throws -> IsiXVolumeStatistics {
+        throw IsiXPluginError.hostFailure("This application cannot measure ROIs over a volume.")
+    }
+
+    func volumeStatistics(ofLabel label: Int, inMaskLayer id: IsiXMaskLayerID,
+                          progress: IsiXTaskProgress?) async throws -> IsiXVolumeStatistics {
+        throw IsiXPluginError.hostFailure("This application cannot measure a mask label over a volume.")
+    }
 }
 
 /// The application, as the host implements it.
@@ -91,6 +244,27 @@ public protocol IsiXHostBackend: AnyObject {
     /// A plugin added or removed a command: the menus need rebuilding.
     func commandsDidChange()
     func writeDerivedSeries(_ request: IsiXDerivedSeriesRequest) async throws -> [URL]
+    /// The segmentation series of the study of `seriesInstanceUID` that
+    /// reference it, read from their headers.
+    func segmentations(forSeries seriesInstanceUID: String) async throws -> [IsiXSegmentationSummary]
+    /// The segmentation series `seriesInstanceUID` as layer drafts on the
+    /// images of `ontoSeries` at `phase`. Decodes off the main actor,
+    /// reports to `progress` and stops when it is cancelled.
+    func readSegmentation(seriesInstanceUID: String, ontoSeries: String, phase: Int,
+                          progress: IsiXTaskProgress?) async throws -> [IsiXMaskLayerDraft]
+    /// `readSegmentation`, and whether segments that overlap were left out
+    /// for want of layers.
+    func readSegmentationResult(seriesInstanceUID: String, ontoSeries: String, phase: Int,
+                                progress: IsiXTaskProgress?) async throws -> IsiXSegmentationReadResult
+    /// The plugin `plugin` started `task`. The host lists it with the work it
+    /// has under way, reading `task.name` and `task.progress` from any
+    /// thread, and calls `task.cancel()` on the main actor when the user
+    /// cancels it there. A host that keeps the task keeps it until
+    /// `taskDidFinish`.
+    func taskDidStart(_ task: IsiXTask, of plugin: IsiXPluginInfo)
+    /// The operation of `task` returned or threw, cancelled or not; called
+    /// once for each `taskDidStart`, after the plugin was deactivated too.
+    func taskDidFinish(_ task: IsiXTask, of plugin: IsiXPluginInfo)
 }
 
 @_spi(IsiXHost)
@@ -98,6 +272,26 @@ public extension IsiXHostBackend {
     func writeDerivedSeries(_ request: IsiXDerivedSeriesRequest) async throws -> [URL] {
         throw IsiXPluginError.hostFailure("This application cannot write DICOM files for plugins.")
     }
+
+    /// A host written before segmentation objects were read knows none.
+    func segmentations(forSeries seriesInstanceUID: String) async throws -> [IsiXSegmentationSummary] {
+        throw IsiXPluginError.hostFailure("This application cannot read DICOM segmentations for plugins.")
+    }
+
+    func readSegmentation(seriesInstanceUID: String, ontoSeries: String, phase: Int,
+                          progress: IsiXTaskProgress?) async throws -> [IsiXMaskLayerDraft] {
+        throw IsiXPluginError.hostFailure("This application cannot read DICOM segmentations for plugins.")
+    }
+
+    func readSegmentationResult(seriesInstanceUID: String, ontoSeries: String, phase: Int,
+                                progress: IsiXTaskProgress?) async throws -> IsiXSegmentationReadResult {
+        throw IsiXPluginError.hostFailure("This application cannot tell what a segmentation read left out.")
+    }
+
+    /// A host written before tasks were listed shows nothing of them.
+    func taskDidStart(_ task: IsiXTask, of plugin: IsiXPluginInfo) {}
+
+    func taskDidFinish(_ task: IsiXTask, of plugin: IsiXPluginInfo) {}
 }
 
 /// Why a bundle's entry class could not be used. Found after the bundle's

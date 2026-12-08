@@ -44,6 +44,7 @@ this tree still has the app's inventory.
 """
 import private_tmpdir  # noqa: F401  - its own TMPDIR for the tools it runs
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -188,9 +189,13 @@ for scenario in 0..<240 {
         case 5:
             m.recordPeerFailedUID(any); what = "peer failed"
         case 6:
+            // Not success nor 0xA702: what a peer counts as failed under them
+            // is now kept as missing, to ask again, where the reference
+            // revision took it as what the peer cannot send. The module's
+            // tests cover them.
             let requested = chance(30) ? [] : Array(Set((0..<next(4)).map { _ in any } + (chance(20) ? [""] : [])))
             let unsent = m.recordUnsent(requested: requested.sorted(), series: chance(30) ? pick(seriesUIDs) : "",
-                                        status: UInt(pick([0, 0xB000, 0xA702, 0xC000])), failed: UInt(next(4)), remaining: UInt(chance(80) ? 0 : 1))
+                                        status: UInt(pick([0xB000, 0xB000, 0xC000, 0xC000])), failed: UInt(next(4)), remaining: UInt(chance(80) ? 0 : 1))
             what = "unsent \(unsent)"
         case 7:
             if chance(30) { m.forgetPeerFailures(); what = "forced" } else { m.recordHTTPRejectedUID(any); what = "http rejected" }
@@ -286,6 +291,16 @@ def compare(what, before, after):
     return len(old)
 
 
+# The one sentence the reference revision did not have: what the server answered
+# to the last C-MOVE of a retrieve that brought none of the instances it lists.
+# The rest of the summary, and every other answer, must not change.
+NOTHING_ARRIVED = re.compile(
+    r" The server (?:answered that it does not know this computer as a destination \(status 0xA801\): in the server's "
+    r"Locations, a node needs the AE title .*?, the address of this computer and the port .*?\.|says it sent \d+ instances, "
+    r"but none arrived at this computer's listener: on the server, the node with the AE title .*? points to another "
+    r"computer, or another node has the same AE title\.)")
+
+
 with tempfile.TemporaryDirectory(prefix='horos-inventory-equivalence-') as directory:
     work = Path(directory)
     before, after = work / 'before', work / 'after'
@@ -294,6 +309,8 @@ with tempfile.TemporaryDirectory(prefix='horos-inventory-equivalence-') as direc
     (before / 'RetrieveInventory.swift').write_bytes(history_reference.show(reference, FORMER))
     old = run_driver(before, [str(before / 'RetrieveInventory.swift')])
     new = run_driver(after, retrieve_inventory_harness.swiftc_arguments(after / 'harness'))
+    answered = len(NOTHING_ARRIVED.findall(new or ''))
+    new = NOTHING_ARRIVED.sub('', new) if new is not None else None
     lines = compare('the inventory', old, new)
 
 # --- the reads ---------------------------------------------------------------------
@@ -389,5 +406,6 @@ for failure in failures:
     print('FAIL:', failure)
 if failures:
     sys.exit(1)
-print('PASS: the inventory of %s answers as the app\'s did over %d lines of 240 scenarios, and LocalSeriesReading reads '
-      'the same instances and files as the direct reads over %d lines' % (reference[:9], lines, read_lines))
+print('PASS: the inventory of %s answers as the app\'s did over %d lines of 240 scenarios (%d with the server\'s answer '
+      'to a C-MOVE that brought nothing, set aside), and LocalSeriesReading reads the same instances and files as the '
+      'direct reads over %d lines' % (reference[:9], lines, answered, read_lines))

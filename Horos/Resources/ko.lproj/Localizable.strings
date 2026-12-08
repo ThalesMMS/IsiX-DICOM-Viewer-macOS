@@ -1898,7 +1898,6 @@
 "IsiX DICOM Viewer is up-to-date" = "IsiX DICOM Viewer가 최신 상태입니다";
 "IsiX DICOM Viewer listener cannot start. Is the Port valid? Is there another process using this Port?\r\rSee Listener - Preferences." = "IsiX DICOM Viewer 리스너를 시작할 수 없습니다. 포트가 유효합니까? 이 포트를 사용하는 다른 프로세스가 있나요?\r\r리스너 - 기본 설정을 참조하세요.";
 "IsiX DICOM Viewer requires MacOS 10.7.5 or higher. Please update your OS: Apple Menu - Software Update..." = "IsiX DICOM Viewer는 MacOS 10.7.5 이상이 필요합니다. OS를 업데이트하십시오 : Apple 메뉴 - 소프트웨어 업데이트 ...";
-"IsiX DICOM Viewer requires macOS 10.11 or higher. Please update your OS: Apple Menu - Software Update..." = "IsiX DICOM Viewer는 macOS 10.11 이상이 필요합니다. OS를 업데이트하십시오. Apple 메뉴 - 소프트웨어 업데이트 ...";
 "IsiX DICOM Viewer requires templates files in Pages '09 format. Open your template in Pages, select File menu and Export to Pages '09 format." = "IsiX DICOM Viewer에는 Pages '09 형식의 템플릿 파일이 필요합니다. Pages에서 템플릿을 열고 파일 메뉴를 선택한 다음 Pages '09 형식으로 내보내기를 선택합니다.";
 "IsiX DICOM Viewer stores its index and imported images in an IsiX Data folder. This folder grows as you import studies.\n\nDocuments: %@\n\nYou can choose another folder or drive. Choosing a location does not move or duplicate existing data. Change it later in Settings > Database." = "IsiX DICOM Viewer는 IsiX Data 폴더에 색인과 가져온 영상을 저장합니다. 이 폴더는 검사를 가져올수록 커집니다.\n\n문서: %@\n\n다른 폴더나 드라이브를 선택할 수 있습니다. 위치를 선택해도 기존 데이터는 이동하거나 복제되지 않습니다. 나중에 설정 > 데이터베이스에서 변경할 수 있습니다.";
 "IsiX DICOM Viewer will automatically send data added in the database according to the following routes:" = "IsiX DICOM Viewer는 다음과 같은 경로에 따라 데이터베이스에 추가된 데이터를 자동으로 전송합니다:";
@@ -2555,7 +2554,7 @@
 "On a specific date" = "특정 날짜에";
 "On component %d: %@" = "구성요소 %1$d: %2$@";
 "On-Demand" = "온디맨드";
-"On:" = "켬:";
+"On:" = "지정일:";
 "Once an inserted disk is successfully indexed, it is automatically selected" = "삽입 된 디스크가 성공적으로 색인되면 자동으로 선택됩니다.";
 "One ROI has an area equal to ZERO!" = "한 ROI의 면적이 0입니다!";
 "One field per line: a DICOM keyword such as PatientName, or a tag written (0010,0010)." = "행당 한 필드: PatientName 같은 DICOM 키워드 또는 (0010,0010) 형식의 태그.";
@@ -3120,6 +3119,7 @@
 "%ld missing" = "%ld개 누락";
 "not complete" = "불완전";
 "%lu of %lu did not arrive complete. Retrieve them again to complete them:" = "%lu/%lu개가 완전히 도착하지 않았습니다. 완료하려면 다시 가져오십시오:";
+"%lu of %lu were not retrieved from this node. It refused the request below, and was not asked again in this retrieve:" = "%lu/%lu개를 이 노드에서 가져오지 못했습니다. 노드가 아래 요청을 거부했으며, 이번 가져오기에서는 다시 요청하지 않았습니다:";
 "Retrieve Syntax" = "가져오기 구문";
 "Retrieve Syntax:" = "가져오기 구문:";
 "Retrieve and display the images" = "영상을 검색하고 표시";
@@ -3856,7 +3856,6 @@
 "This IsiX DICOM Viewer database is inside a %@ folder. An active database has not been validated on cloud storage. Do not keep the live database on OneDrive or another cloud provider. Import and export of on-demand files also require the files to be available offline; incomplete copies are not published." = "이 IsiX DICOM Viewer 데이터베이스는 %@ 폴더 안에 있습니다. 활성 데이터베이스는 클라우드 스토리지에서 검증되지 않았습니다. 라이브 데이터베이스를 OneDrive 등 클라우드에 두지 마십시오. 요청 시 다운로드 파일을 가져오거나 내보내려면 파일을 오프라인에서 사용할 수 있어야 합니다. 불완전한 사본은 게시되지 않습니다.";
 "This URL is invalid. Check syntax." = "이 URL은 유효하지 않습니다. 구문을 확인하십시오.";
 "This application requires Mac OS X 10.6 or higher. Please upgrade your operating system." = "이 응용 프로그램은 Mac OS X 10.6 이상이 필요합니다. 운영 체제를 업그레이드하십시오.";
-"This application requires macOS 10.11 or higher. Please upgrade your operating system." = "이 응용 프로그램은 macOS 10.11 이상이 필요합니다. 운영 체제를 업그레이드하십시오.";
 "This computer - drdd" = "이 컴퓨터 - drdd";
 "This convolution filter cannot be loaded." = "이 컨볼루션 필터를 로드할 수 없습니다.";
 "This database is protected by a password." = "이 데이터베이스는 암호로 보호됩니다.";
@@ -5195,3 +5194,260 @@
 "built for %@ only; it will not load on this Mac" = "%@ 전용으로 빌드되어 이 Mac에서는 로드되지 않습니다";
 "it will not load on this Mac" = "이 Mac에서는 로드되지 않습니다";
 "These plugins could not be loaded. They stay in the plugins folder, and Plugins Manager lists them under Loading Details." = "이 플러그인을 로드할 수 없었습니다. 플러그인 폴더에 그대로 남으며, 플러그인 관리자의 로드 세부 정보에 표시됩니다.";
+"Verifying…" = "확인 중…";
+"The node answered the verification." = "노드가 확인에 응답했습니다.";
+"Not verified: the node is not activated." = "확인하지 않음: 노드가 활성화되어 있지 않습니다.";
+"The node has no usable address, AE title or port." = "노드에 사용할 수 있는 주소, AE Title 또는 포트가 없습니다.";
+"The address of the node could not be resolved." = "노드의 주소를 해석할 수 없습니다.";
+"Connection refused: nothing is listening on this port of the node." = "연결 거부됨: 노드의 이 포트에서 수신 대기 중인 서비스가 없습니다.";
+"There is no route to the address of the node." = "노드의 주소로 가는 경로가 없습니다.";
+"No answer from the address of the node within the time allowed." = "허용된 시간 안에 노드의 주소에서 응답이 없습니다.";
+"The system did not let the application connect to the node. Check Local Network in Privacy & Security." = "시스템이 응용 프로그램의 노드 연결을 허용하지 않았습니다. ‘개인정보 보호 및 보안’의 ‘로컬 네트워크’를 확인하십시오.";
+"The TLS connection with the node failed." = "노드와의 TLS 연결에 실패했습니다.";
+"The TLS certificate was not accepted." = "TLS 인증서가 수락되지 않았습니다.";
+"The node does not recognize the AE title entered for it." = "노드가 이 노드에 입력된 AE Title을 인식하지 못합니다.";
+"The node does not recognize the AE title of this application." = "노드가 이 응용 프로그램의 AE Title을 인식하지 못합니다.";
+"The node is busy and refused one more association." = "노드가 사용 중이어서 추가 DICOM 연결(association)을 거부했습니다.";
+"The node rejected the association." = "노드가 DICOM 연결(association)을 거부했습니다.";
+"The node did not accept the verification service." = "노드가 확인 서비스를 수락하지 않았습니다.";
+"The node did not answer before the timeout." = "노드가 시간 초과 전에 응답하지 않았습니다.";
+"The node closed the connection." = "노드가 연결을 닫았습니다.";
+"The node answered the verification with the status %@." = "노드가 확인에 상태 %@(으)로 응답했습니다.";
+"The verification failed." = "확인에 실패했습니다.";
+"\"Previous\" means older than:" = "'이전' 기준:";
+"The patient's newest study in the database" = "데이터베이스에 있는 환자의 최신 검사";
+"The patient's newest study open in a viewer" = "뷰어에 열려 있는 환자의 최신 검사";
+"Use the previous study's color even when its viewer is alone on screen" = "뷰어가 화면에 하나뿐이어도 이전 검사의 색상 사용";
+/* ROI Enhancement chart */
+"ROI Enhancement" = "ROI 조영 증강";
+"The curves need a 4D series: the series shown has a single phase." = "곡선에는 4D 시리즈가 필요합니다. 표시된 시리즈에는 위상이 하나뿐입니다.";
+"The curves need a ROI with an area on the image shown." = "곡선에는 표시된 영상에 면적이 있는 ROI가 필요합니다.";
+"The image shown could not be measured in every phase of the series." = "표시된 영상을 시리즈의 모든 위상에서 측정할 수 없습니다.";
+
+/* Embedded plugin that stopped the launch */
+"IsiX DICOM Viewer did not finish loading the plugin “%@” the last time it opened, so the plugin has been switched off. You can switch it on again in Plugin Manager." = "IsiX DICOM Viewer가 지난번 실행 시 플러그인 “%@”의 로드를 끝내지 못하여 해당 플러그인을 껐습니다. 플러그인 관리자에서 다시 켤 수 있습니다.";
+
+/* Plugin load failure reasons */
+"Another plugin with the identifier %@ is already loaded. Remove the duplicate and restart IsiX DICOM Viewer." = "식별자가 %@인 다른 플러그인이 이미 로드되어 있습니다. 중복 항목을 제거하고 IsiX DICOM Viewer를 재시작하십시오.";
+"The plugin failed to start: %@ Obtain an updated plugin from its author." = "플러그인을 시작하지 못했습니다: %@ 작성자에게서 업데이트된 플러그인을 받으십시오.";
+"The plugin stopped with %@ while starting, and was not loaded. Obtain an updated plugin from its author." = "플러그인이 시작하는 중 %@(으)로 중단되어 로드되지 않았습니다. 작성자에게서 업데이트된 플러그인을 받으십시오.";
+"No successful load was recorded in this session. Restart IsiX DICOM Viewer; check protected mode and the plugin's switch in Plugin Manager if it remains unavailable." = "이 세션에서 성공적으로 로드된 기록이 없습니다. IsiX DICOM Viewer를 재시작하고, 계속 사용할 수 없으면 보호 모드와 플러그인 관리자의 플러그인 스위치를 확인하십시오.";
+
+/* Move to Applications while importing */
+"Waiting for the import to finish before reopening from Applications..." = "응용 프로그램 폴더에서 다시 열기 전에 가져오기가 완료되기를 기다리는 중...";
+
+/* DICOM network failure notice */
+"DICOM Network Failure (query)" = "DICOM 네트워크 실패 (쿼리)";
+"DICOM Network Failure (TLS query)" = "DICOM 네트워크 실패 (TLS 쿼리)";
+"DICOM Network Failure" = "DICOM 네트워크 실패";
+"Node configuration:" = "노드 구성:";
+"The node accepted the association and refused every Storage presentation context of the C-GET, proposed in the SCP role, in both roles and without role selection: it has no context to send the images on" = "노드가 연결은 수락했지만 SCP 역할, 두 역할 모두, 역할 선택 없이 제안된 C-GET의 Storage 프레젠테이션 컨텍스트를 모두 거부했습니다: 이미지를 보낼 컨텍스트가 없습니다";
+
+/* T2 Fit Map refusals and plugin notices */
+"T2 Fit Map needs the original files of the series to present the map." = "T2 Fit Map으로 맵을 표시하려면 시리즈의 원본 파일이 필요합니다.";
+"T2 Fit Map needs images that all have pixels and the same width and height." = "T2 Fit Map에는 모든 이미지에 픽셀이 있고 너비와 높이가 같아야 합니다.";
+"T2 Fit Map needs, for each slice, images at two or more echo times (TE): a series that holds every echo, or the series of the echoes opened together as a 4D series." = "T2 Fit Map에는 각 슬라이스마다 에코 시간(TE) 2개 이상의 이미지가 필요합니다. 모든 에코를 담은 시리즈이거나, 에코별 시리즈를 4D 시리즈로 함께 연 것이어야 합니다.";
+"The plugin was made with a newer plugin SDK than this application has. Update the application, or obtain a version of the plugin made for this one. (%@)" = "이 플러그인은 이 응용 프로그램보다 최신 플러그인 SDK로 만들어졌습니다. 응용 프로그램을 업데이트하거나 이 응용 프로그램용으로 만든 플러그인 버전을 받으십시오. (%@)";
+"The command “%1$@” stopped with %2$@. The application caught it and the plugin stays loaded, but what the command left undone is lost. Report this to the plugin's author." = "“%1$@” 명령이 %2$@(으)로 중단되었습니다. 응용 프로그램이 이를 잡아냈고 플러그인은 로드된 상태로 유지되지만, 명령이 끝내지 못한 작업은 손실되었습니다. 플러그인 작성자에게 알리십시오.";
+"The plugin raised %@." = "플러그인이 %@을(를) 발생시켰습니다.";
+"Duplicate plugin" = "중복 플러그인";
+
+/* why a DICOM node could not be reached, and its settings, in the notice of a network failure */
+"On macOS Sequoia and later an application must be granted Local Network access before it can reach another machine on the LAN; if it has been denied, the connection fails exactly like this. System Settings ▸ Privacy & Security ▸ Local Network." = "macOS Sequoia 이상에서는 응용 프로그램이 LAN의 다른 컴퓨터에 연결하려면 로컬 네트워크 접근 권한이 있어야 합니다. 권한이 거부된 경우 연결이 바로 이렇게 실패합니다. 시스템 설정 ▸ 개인정보 보호 및 보안 ▸ 로컬 네트워크.";
+"The port at %@ accepted a diagnostic TCP connection. This confirms TCP reachability only; it does not establish why the DICOM operation failed." = "%@의 포트가 진단용 TCP 연결을 수락했습니다. 이는 TCP 연결이 가능하다는 것만 확인할 뿐, DICOM 작업이 실패한 이유를 밝히지는 않습니다.";
+"Nothing is listening on port %ld at %@. The host answered - it refused the connection - so this is the port or the node being down, not a network permission." = "%2$@의 포트 %1$ld에서 수신 대기 중인 서비스가 없습니다. 호스트가 응답하여 연결을 거부했으므로, 네트워크 권한이 아니라 포트나 중단된 노드가 원인입니다.";
+"There is no route to %@." = "%@(으)로 가는 경로가 없습니다.";
+"No answer from %@ within the time allowed. Something is dropping the packets - a firewall, or a host that is not there." = "허용된 시간 안에 %@에서 응답이 없습니다. 방화벽이나 존재하지 않는 호스트 등 무언가가 패킷을 버리고 있습니다.";
+"The system refused to let this application connect to %@." = "시스템이 이 응용 프로그램의 %@ 연결을 거부했습니다.";
+"The name %@ could not be resolved. Check the spelling, or use the address." = "이름 %@을(를) 확인할 수 없습니다. 철자를 확인하거나 주소를 사용하십시오.";
+"The connection to %@ failed: %@." = "%@ 연결에 실패했습니다: %@.";
+"TLS certificate verification failed. Check the peer certificate, its validity and the configured trust policy." = "TLS 인증서 확인에 실패했습니다. 상대방 인증서, 유효성, 설정된 신뢰 정책을 확인하십시오.";
+"The TLS connection failed. Check the configured TLS protocol, cipher suites and certificate settings." = "TLS 연결에 실패했습니다. 설정된 TLS 프로토콜, 암호 제품군, 인증서 설정을 확인하십시오.";
+"The peer did not complete the DICOM exchange before the timeout. Check the peer service and the configured DICOM timeout; no association rejection was confirmed." = "상대방이 시간 제한 전에 DICOM 교환을 완료하지 않았습니다. 상대방 서비스와 설정된 DICOM 시간 제한을 확인하십시오. 연결(association) 거부는 확인되지 않았습니다.";
+"The peer rejected the DICOM association. Check the called and calling AE titles and the peer's association policy." = "상대방이 DICOM 연결(association)을 거부했습니다. 호출된 AE Title과 호출하는 AE Title, 상대방의 연결 정책을 확인하십시오.";
+"unknown retrieve mode %ld" = "알 수 없음 (%ld)";
+"explicit little endian" = "명시적 Little Endian";
+"implicit little endian" = "암시적 Little Endian";
+"JPEG 2000 lossless" = "JPEG 2000 무손실";
+"JPEG 2000 lossy 10:1" = "JPEG 2000 손실 10:1";
+"JPEG 2000 lossy 20:1" = "JPEG 2000 손실 20:1";
+"JPEG 2000 lossy 50:1" = "JPEG 2000 손실 50:1";
+"JPEG lossless" = "JPEG 무손실";
+"JPEG high quality" = "JPEG 고품질";
+"JPEG medium quality" = "JPEG 중간 품질";
+"JPEG low quality" = "JPEG 저품질";
+"transfer syntax choice %ld" = "선택 %ld";
+"on (node setting)" = "켬";
+"off (node setting)" = "끔";
+"yes (node setting)" = "예";
+"no (node setting)" = "아니요";
+"(none) (node setting)" = "(없음)";
+"calling AE title" = "호출하는 AE Title";
+"called AE title" = "호출된 AE Title";
+"address (node setting)" = "주소";
+"port (node setting)" = "포트";
+"retrieve (node setting)" = "가져오기";
+"transfer syntax" = "전송 구문";
+"activated (node setting)" = "활성화됨";
+"WADO url" = "WADO URL";
+"WADO port" = "WADO 포트";
+"WADO transfer syntax" = "WADO 전송 구문";
+
+/* Study list: the icon before a study's name (Settings > Database), the dot of the studies not opened and the contextual menu that marks them. "None" is reused as it is in every catalog. */
+"Icon before the name:" = "이름 앞 아이콘:";
+"Recently acquired or received" = "최근 획득 또는 수신";
+"Studies not opened" = "열어 보지 않은 검사";
+"Not opened" = "열어 보지 않음";
+"Mark as Opened" = "열어 본 것으로 표시";
+"Mark as Not Opened" = "열어 보지 않은 것으로 표시";
+
+/* File > Import and the study list's contextual menu: images and PDFs become a new patient and study, typed in a sheet */
+"Import Images and PDFs as New Study…" = "이미지 및 PDF를 새 검사로 가져오기…";
+
+/* The sheet of Import Images and PDFs as New Study…, above its fields: patient name, patient ID, study date, study description */
+"The images and PDFs you choose next become a new study of this patient. The patient name and ID are required." = "다음에 선택하는 이미지와 PDF는 이 환자의 새 검사가 됩니다. 환자 이름과 환자 ID는 필수입니다.";
+
+/* The name of a new ROI of the Cobb's Angle tool (two lines and the angle between them), numbered after it; keep the space at the end of the string. The same words as the existing key "Cobb's Angle" in each catalog. */
+"Cobb's Angle " = "Cobb의 각도 ";
+
+/* Network notices of the remaining items: the store alert's title of what failed, the inventory summary of an incomplete retrieve, and how a C-MOVE or C-GET ended or was cancelled. Whole sentences; the log keeps the English key. */
+"DICOM Network Failure (STORE-SCU)" = "DICOM 네트워크 실패 (STORE-SCU)";
+"DICOM Network Failure (STORE-SCU TLS)" = "DICOM 네트워크 실패 (STORE-SCU TLS)";
+"Inventory unconfirmed: %ld local unique instances; %ld UIDs announced." = "인벤토리 미확인: 로컬 고유 인스턴스 %ld개, 알려진 UID %ld개.";
+"The listing of the server's instances failed." = "서버의 인스턴스 목록 조회에 실패했습니다.";
+"The listing of the server's instances was cancelled." = "서버의 인스턴스 목록 조회가 취소되었습니다.";
+"The listing of the server's instances is still in progress." = "서버의 인스턴스 목록 조회가 아직 진행 중입니다.";
+"The server does not implement the listing of its series or instances; the whole study or series was retrieved without error." = "서버가 시리즈나 인스턴스 목록 조회를 지원하지 않습니다. 검사 또는 시리즈 전체를 오류 없이 가져왔습니다.";
+"The server refused the listing of its series or instances (C-FIND status %@)." = "서버가 시리즈 또는 인스턴스 목록 조회를 거부했습니다(C-FIND 상태 %@).";
+"The server refused the listing of its series or instances." = "서버가 시리즈 또는 인스턴스 목록 조회를 거부했습니다.";
+"The server answered the listing of its series or instances without naming any." = "서버가 시리즈 또는 인스턴스 목록 조회에 응답했지만 아무것도 알려 주지 않았습니다.";
+"Completeness was judged by the server's counters, not by an inventory: %ld sub-operations completed, none failed, with a warning or left; %ld instances arrived, all of them in the index." = "완전성은 인벤토리가 아니라 서버의 카운터로 판단했습니다. 완료된 하위 작업 %ld개(실패, 경고, 남은 작업 없음), 도착한 인스턴스 %ld개(모두 색인에 있음).";
+"Completeness cannot be established." = "완전성을 확인할 수 없습니다.";
+"Complete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "완료: 고유 인스턴스 %2$ld개 중 %1$ld개 가져옴, 누락 %3$ld개(서버가 보낼 수 없는 것 %4$ld개), 중복 %5$ld개, 거부 기록 %6$ld개, 저장 경고 %7$ld개, 예상 밖 %8$ld개.";
+"Complete but for expected absences: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "예상된 누락을 제외하고 완료: 고유 인스턴스 %2$ld개 중 %1$ld개 가져옴, 누락 %3$ld개(서버가 보낼 수 없는 것 %4$ld개), 중복 %5$ld개, 거부 기록 %6$ld개, 저장 경고 %7$ld개, 예상 밖 %8$ld개.";
+"Not retrieved: the node's rules leave out every series: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "가져오지 않음: 노드 규칙이 모든 시리즈를 제외함: 고유 인스턴스 %2$ld개 중 %1$ld개 가져옴, 누락 %3$ld개(서버가 보낼 수 없는 것 %4$ld개), 중복 %5$ld개, 거부 기록 %6$ld개, 저장 경고 %7$ld개, 예상 밖 %8$ld개.";
+"Retrieved but for the series the node's rules leave out; the study is not complete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "노드 규칙이 제외한 시리즈를 빼고 가져옴, 검사가 완전하지 않음: 고유 인스턴스 %2$ld개 중 %1$ld개 가져옴, 누락 %3$ld개(서버가 보낼 수 없는 것 %4$ld개), 중복 %5$ld개, 거부 기록 %6$ld개, 저장 경고 %7$ld개, 예상 밖 %8$ld개.";
+"Incomplete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "미완료: 고유 인스턴스 %2$ld개 중 %1$ld개 가져옴, 누락 %3$ld개(서버가 보낼 수 없는 것 %4$ld개), 중복 %5$ld개, 거부 기록 %6$ld개, 저장 경고 %7$ld개, 예상 밖 %8$ld개.";
+"%ld not retrieved because the server's certificate is not trusted." = "서버 인증서를 신뢰할 수 없어 가져오지 못함: %ld개.";
+"%ld of an unknown class" = "알 수 없는 클래스 %ld개";
+"%ld of %@, a class this retrieve does not offer to receive" = "%2$@ %1$ld개(이번 가져오기가 받겠다고 제시하지 않은 클래스)";
+"%ld of %@" = "%2$@ %1$ld개";
+"Not sent by the server: %@." = "서버가 보내지 않음: %@.";
+"%ld series left out by the node's rules, intentionally: %@. Retrieve a series by itself, or hold Option while retrieving, to include it." = "노드 규칙이 의도적으로 제외한 시리즈 %ld개: %@. 시리즈를 포함하려면 그 시리즈만 가져오거나 가져올 때 Option 키를 누르십시오.";
+"The server reports %ld: %ld it counts but does not list (%ld series with no instances listed)." = "서버 보고 %ld개, 집계되었지만 목록에 없는 것 %ld개(목록에 인스턴스가 없는 시리즈 %ld개).";
+"The server reports %ld: %ld it counts but does not list." = "서버 보고 %ld개, 집계되었지만 목록에 없는 것 %ld개.";
+"The node counts %ld instances and lists fewer; %ld are here." = "노드는 인스턴스를 %ld개로 집계하지만 목록은 그보다 적으며, 여기에는 %ld개가 있습니다.";
+"Manifest: %@" = "매니페스트: %@";
+"status 0x%@ %@" = "상태 0x%@ %@";
+"status 0x%@" = "상태 0x%@";
+"%@ complete: the peer reported no sub-operations (%@)" = "%@ 완료: 상대방이 하위 작업을 보고하지 않았습니다(%@)";
+"%@ failed: the peer reported no sub-operations (%@)" = "%@ 실패: 상대방이 하위 작업을 보고하지 않았습니다(%@)";
+"%@ complete: %lu of %lu sub-operations arrived (%@)" = "%1$@ 완료: 하위 작업 %3$lu개 중 %2$lu개 도착(%4$@)";
+"%@ incomplete: %lu of %lu sub-operations arrived, %lu failed, %lu with warnings, %lu not attempted (%@)" = "%1$@ 미완료: 하위 작업 %3$lu개 중 %2$lu개 도착, 실패 %4$lu개, 경고 %5$lu개, 시도하지 않음 %6$lu개(%7$@)";
+"%@ cancelled: %lu of %lu instances received." = "%1$@ 취소됨: 인스턴스 %3$lu개 중 %2$lu개 받음.";
+"%@ cancelled: %lu of %lu instances confirmed received in the last response; final count not confirmed." = "%1$@ 취소됨: 마지막 응답에서 수신이 확인된 인스턴스 %3$lu개 중 %2$lu개. 최종 개수는 확인되지 않았습니다.";
+"%@ cancelled: %lu instances (total unknown) received." = "%@ 취소됨: 받은 인스턴스 %lu개(전체 개수 알 수 없음).";
+"%@ cancelled: %lu instances (total unknown) confirmed received in the last response; final count not confirmed." = "%@ 취소됨: 마지막 응답에서 수신이 확인된 인스턴스 %lu개(전체 개수 알 수 없음). 최종 개수는 확인되지 않았습니다.";
+
+/* Follow-up network texts: the node line of the autorouting alert, a plug-in's failed C-FIND, the reasons a DICOM send gives its alert (the report of the files and the association), and the inventory tooltip of a retrieved row. Whole sentences; the log keeps English. */
+"Server: %@ at %@, port %@" = "서버: %@(%@, 포트 %@)";
+"The association with %@ could not be prepared: %@" = "%@와(과)의 연결을 준비할 수 없습니다: %@";
+"%@ does not answer the modality worklist: it accepted no presentation context for it." = "%@은(는) 모달리티 작업 목록에 응답하지 않습니다: 이를 위한 프레젠테이션 컨텍스트를 수락하지 않았습니다.";
+"%@ does not answer queries: it accepted no presentation context for it." = "%@은(는) 검색에 응답하지 않습니다: 이를 위한 프레젠테이션 컨텍스트를 수락하지 않았습니다.";
+"The C-FIND on %@ failed: %@" = "%@에 대한 C-FIND가 실패했습니다: %@";
+"%@ answered the C-FIND with %@: %@" = "%1$@이(가) C-FIND에 %2$@(으)로 응답했습니다: %3$@";
+"%@ answered the C-FIND with %@." = "%@이(가) C-FIND에 %@(으)로 응답했습니다.";
+"Nothing was sent." = "아무것도 보내지 않았습니다.";
+"%ld of %ld sent." = "%2$ld개 중 %1$ld개를 보냈습니다.";
+"%ld of %ld sent; %ld failed — %@." = "%2$ld개 중 %1$ld개 보냄, 실패 %3$ld개 — %4$@.";
+"%ld the file could not be read or names no SOP Instance" = "읽을 수 없거나 SOP Instance가 없는 파일 %ld개";
+"%ld the node accepted no presentation context" = "노드가 프레젠테이션 컨텍스트를 수락하지 않음 %ld개";
+"%ld the node refused the C-STORE" = "노드가 C-STORE를 거부함 %ld개";
+"%ld the transmission failed" = "전송 실패 %ld개";
+"%@: the file could not be read as DICOM — %@." = "%@: 파일을 DICOM으로 읽을 수 없습니다 — %@.";
+"%@: the file has no SOP Class and SOP Instance UID, so no C-STORE could name what it holds." = "%@: 파일에 SOP Class UID와 SOP Instance UID가 없어 C-STORE로 내용을 지정할 수 없습니다.";
+"%@: %@ is not a storage SOP class, so it cannot be sent with a C-STORE." = "%@: %@은(는) 스토리지 SOP 클래스가 아니므로 C-STORE로 보낼 수 없습니다.";
+"%@: the node accepted no presentation context for %@ in %@. The association is up — a successful C-ECHO says nothing about which SOP classes and transfer syntaxes it will take." = "%1$@: 노드가 %3$@의 %2$@에 대한 프레젠테이션 컨텍스트를 수락하지 않았습니다. 연결은 유지됩니다 — C-ECHO가 성공해도 어떤 SOP 클래스와 전송 구문을 받을지는 알 수 없습니다.";
+"%@: the node answered the C-STORE with %@." = "%@: 노드가 C-STORE에 %@(으)로 응답했습니다.";
+"%@: the transmission failed — %@." = "%@: 전송에 실패했습니다 — %@.";
+"The node accepted no presentation context for the files of the send." = "노드가 보낼 파일에 대한 프레젠테이션 컨텍스트를 하나도 수락하지 않았습니다.";
+"The secure transport layer of the association could not be set up (ASC_setTransportLayer): %@" = "연결의 보안 전송 계층을 설정할 수 없습니다(ASC_setTransportLayer): %@";
+"The presentation contexts of the send could not be proposed (addStoragePresentationContexts): %@" = "전송의 프레젠테이션 컨텍스트를 제안할 수 없습니다(addStoragePresentationContexts): %@";
+"The association could not be set up (%@): %@" = "연결을 설정할 수 없습니다(%@): %@";
+"The association could not be released: %@" = "연결을 해제할 수 없습니다: %@";
+"Protocol error: the node asked to release the association during the send, so it was aborted: %@" = "프로토콜 오류: 전송 중에 노드가 연결 해제를 요청하여 연결을 중단했습니다: %@";
+"The send failed: %@" = "전송에 실패했습니다: %@";
+"The association could not be closed (%@): %@" = "연결을 닫을 수 없습니다(%@): %@";
+"The remote count changed; retrieve again to refresh the inventory." = "원격 개수가 바뀌었습니다. 인벤토리를 새로 고치려면 다시 가져오십시오.";
+"Inventory queried: %@" = "인벤토리 조회: %@";
+
+/* Query results: the completeness tooltip of a row (instances here against those the node reports) */
+"%ld here; the node did not say how many it holds." = "여기에 %ld개. 노드가 보유 개수를 알려 주지 않았습니다.";
+"%ld here, more than the %ld the node reports." = "여기에 %1$ld개, 노드가 알린 %2$ld개보다 많습니다.";
+"%ld of %ld here." = "%2$ld개 중 %1$ld개가 여기에 있습니다.";
+"%ld of %ld here; %ld still to retrieve." = "%2$ld개 중 %1$ld개가 여기에 있습니다. %3$ld개를 더 가져와야 합니다.";
+
+/* why a retrieve from a DICOM node failed, in the notice of the failure */
+"The peer aborted the DICOM association or closed the connection. Check the peer service and its log." = "상대방이 DICOM 연결(association)을 중단했거나 접속을 닫았습니다. 상대방 서비스와 로그를 확인하십시오.";
+"The DICOM exchange with the node failed: %@" = "노드와의 DICOM 교환에 실패했습니다: %@";
+
+/* Plugins menu: the item that opens the plugin manager, named as its window and the messages name it */
+"Plugin Manager..." = "플러그인 관리자...";
+
+/* Retrieve inventory summary: what the server answered to the last C-MOVE of a retrieve that brought none of the listed instances. The AE title and the port are this computer's listener's. */
+"The server answered that it does not know this computer as a destination (status 0xA801): in the server's Locations, a node needs the AE title %@, the address of this computer and the port %@." = "서버가 이 컴퓨터를 대상으로 알지 못한다고 응답했습니다(상태 0xA801). 서버의 위치에 AE Title %@, 이 컴퓨터의 주소, 포트 %@인 노드가 있어야 합니다.";
+"The server says it sent %ld instances, but none arrived at this computer's listener: on the server, the node with the AE title %@ points to another computer, or another node has the same AE title." = "서버는 인스턴스 %ld개를 보냈다고 하지만 이 컴퓨터의 리스너에는 하나도 도착하지 않았습니다. 서버에서 AE Title %@인 노드가 다른 컴퓨터를 가리키거나, 다른 노드가 같은 AE Title을 가지고 있습니다.";
+"The server answered that it could not send the %ld instances (status 0xA702), as when it cannot reach this computer: in the server's Locations, the node with the AE title %@ needs the address of this computer and the port %@." = "서버가 인스턴스 %ld개를 보낼 수 없었다고 응답했습니다(상태 0xA702). 이 컴퓨터에 연결할 수 없을 때와 같습니다. 서버의 위치에서 AE Title %@인 노드에 이 컴퓨터의 주소와 포트 %@ 설정이 필요합니다.";
+
+/* The mask layers of a 2D viewer: title of their panel and of the toolbar item that opens it */
+"Masks" = "마스크";
+
+/* ROI menu: opens the Masks panel of the 2D viewer */
+"Masks…" = "마스크…";
+
+/* ROI menu, Masks panel and shortcut preferences: hides or shows every mask layer of the 2D viewer at once */
+"Show/Hide Masks" = "마스크 보기/가리기";
+
+/* Tooltip of the Masks toolbar item of the 2D viewer */
+"Show and change the masks laid over this series" = "이 시리즈 위에 놓인 마스크를 보고 변경";
+
+/* Masks panel: the headings of its three parts — the mask layers laid over the series, the labels of the layer chosen, and the segmentation series of the study that refer to the series shown */
+"Layers" = "레이어";
+"Labels" = "레이블";
+"Segmentations of this series" = "이 시리즈의 분할";
+
+/* Masks panel: saves the layer chosen as a segmentation series of its study (DICOM SEG is a format name, kept as is) */
+"Save as DICOM SEG…" = "DICOM SEG로 저장…";
+
+/* Masks panel: the kinds of segmentation series, in the list of the series and as the choices of the save sheet — a label map's voxels hold the number of their label; binary has one bit-per-pixel frame for each segment; fractional frames hold the fraction or probability of a segment */
+"Label map" = "레이블 맵";
+"Binary" = "바이너리";
+"Fractional" = "분율";
+
+/* Masks panel: the sheet that saves a mask layer as a segmentation series — its title (%@ is the layer's name) and the note on its two encodings */
+"Save “%@” as DICOM SEG" = "“%@”을(를) DICOM SEG로 저장";
+"A label map keeps the number of each label. Binary is for software that does not read label maps." = "레이블 맵은 각 레이블의 번호를 유지합니다. 바이너리는 레이블 맵을 읽지 못하는 소프트웨어를 위한 것입니다.";
+
+/* Activity: a segmentation series read as mask layers of a 2D viewer, and a mask layer written as a segmentation series of its study */
+"Loading DICOM SEG…" = "DICOM SEG 불러오는 중…";
+"Saving as DICOM SEG…" = "DICOM SEG로 저장하는 중…";
+
+/* Masks panel: alert when a segmentation is to be loaded while the viewer holds as many mask layers as it can (%ld is that number) */
+"The viewer has no room for another mask layer." = "뷰어에 마스크 레이어를 더 추가할 공간이 없습니다.";
+"A viewer shows at most %ld mask layers. Remove one to load this segmentation." = "뷰어에는 마스크 레이어를 최대 %ld개까지 표시할 수 있습니다. 이 분할을 불러오려면 하나를 제거하십시오.";
+
+/* Masks panel: alert when segments of a segmentation were left out, because they overlap others and needed more mask layers than the viewer had room for */
+"Some segments were not loaded." = "일부 세그먼트를 불러오지 못했습니다.";
+"They overlap other segments, and the viewer has no room for the layers they need." = "다른 세그먼트와 겹치며, 뷰어에 필요한 레이어를 추가할 공간이 없습니다.";
+
+/* Masks panel: alert when the frames of a segmentation do not match the images of the series the viewer shows */
+"This segmentation does not lie on the images of this viewer." = "이 분할은 이 뷰어의 이미지와 맞지 않습니다.";
+"Its frames do not match the size or the positions of the images the viewer shows." = "프레임이 뷰어에 표시된 이미지의 크기나 위치와 일치하지 않습니다.";
+
+/* Masks panel: alerts when a segmentation series could not be read as mask layers, or a mask layer could not be saved as a segmentation series; the reason follows in English */
+"The segmentation could not be loaded." = "분할을 불러올 수 없습니다.";
+"The mask could not be saved as DICOM SEG." = "마스크를 DICOM SEG로 저장할 수 없습니다.";
+
+/* Tooltip sentences of a DIMSE node row in Settings > Locations whose AE title another activated node also has, or that is the AE title of this computer's DICOM listener (NodeAETitleClash). No format arguments. */
+"Another activated node has the same AE title. When a C-MOVE asks this computer to send to it, only one of them receives: the one at the address of the computer that asked, or else the first in the list." = "활성화된 다른 노드가 같은 AE Title을 가지고 있습니다. C-MOVE가 이 컴퓨터에 이 타이틀로 보내도록 요청하면 그중 하나만 받습니다. 요청한 컴퓨터의 주소에 있는 노드, 없으면 목록의 첫 번째 노드입니다.";
+"This node has the AE title of this computer's listener. Other computers cannot tell the two apart, and images sent to this title may reach the wrong one." = "이 노드는 이 컴퓨터 수신기의 AE Title을 가지고 있습니다. 다른 컴퓨터는 둘을 구별할 수 없으며, 이 타이틀로 보낸 이미지가 잘못된 쪽에 도착할 수 있습니다.";

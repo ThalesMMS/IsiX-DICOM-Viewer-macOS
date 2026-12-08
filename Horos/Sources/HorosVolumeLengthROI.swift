@@ -123,7 +123,7 @@ public class HorosVolumeLengthROI: ROI {
     }
 
     /// The plane of an image in patient space; nil without an image.
-    private static func plane(of pix: DCMPix?) -> ROIImagePlane? {
+    static func plane(of pix: DCMPix?) -> ROIImagePlane? {
         guard let pix else { return nil }
         var o = [Double](repeating: 0, count: 9)
         pix.orientationDouble(&o)
@@ -174,22 +174,12 @@ public class HorosVolumeLengthROI: ROI {
         return Float(self.distanceMM / 10.0)
     }
 
-    /// Where the length shows on the view's image: its ends, where they
-    /// project, and where it crosses the image's slab; not visible when it is
-    /// in another frame of reference or away from the slab. Sets the points
-    /// to the projected ends. In the runtime under its Objective-C name, as
-    /// it was, for a probe to ask.
-    @objc(volumeProjection)
-    private func volumeProjection() -> ROIPlaneCrossing? {
-        guard let view, let p = view.curDCM else { return nil }
-        if !view.is2DViewer() || !valid() || !HorosVolumeLengthROI.validGeometry(p) { return nil }
-        guard let frame = p.frameofReferenceUID, let reference = _volumeLength?["frameOfReference"] as? String,
-              (frame as NSString).isEqual(to: reference) else { return nil }
-        var da = 0.0, db = 0.0
-        let a = HorosVolumeLengthROI.projectPoint(_volumeLength?["a"] as? [Any], pix: p, depth: &da)
-        let b = HorosVolumeLengthROI.projectPoint(_volumeLength?["b"] as? [Any], pix: p, depth: &db)
-        // A slice occupies its physical thickness. With missing thickness only
-        // the plane tolerance is used; never invent spacing for measurement itself.
+    /// The depth the view's image shows, in millimetres from its plane: half
+    /// the slice on each side, and for a thick slab from its first image to
+    /// its last. A slice occupies its physical thickness. With missing
+    /// thickness only the plane tolerance is used; never invent spacing for
+    /// measurement itself.
+    static func slab(of p: DCMPix, in view: ROIDrawingView) -> (half: Double, lower: Double, upper: Double) {
         let half = p.sliceThickness.isFinite ? fmax(0.01, abs(p.sliceThickness) / 2) : 0.01
         var lo = -half, hi = half
         if p.stack > 1 {
@@ -205,6 +195,24 @@ public class HorosVolumeLengthROI: ROI {
                 hi = fmax(hi, dz + endHalf)
             }
         }
+        return (half, lo, hi)
+    }
+
+    /// Where the length shows on the view's image: its ends, where they
+    /// project, and where it crosses the image's slab; not visible when it is
+    /// in another frame of reference or away from the slab. Sets the points
+    /// to the projected ends. In the runtime under its Objective-C name, as
+    /// it was, for a probe to ask.
+    @objc(volumeProjection)
+    private func volumeProjection() -> ROIPlaneCrossing? {
+        guard let view, let p = view.curDCM else { return nil }
+        if !view.is2DViewer() || !valid() || !HorosVolumeLengthROI.validGeometry(p) { return nil }
+        guard let frame = p.frameofReferenceUID, let reference = _volumeLength?["frameOfReference"] as? String,
+              (frame as NSString).isEqual(to: reference) else { return nil }
+        var da = 0.0, db = 0.0
+        let a = HorosVolumeLengthROI.projectPoint(_volumeLength?["a"] as? [Any], pix: p, depth: &da)
+        let b = HorosVolumeLengthROI.projectPoint(_volumeLength?["b"] as? [Any], pix: p, depth: &db)
+        let (half, lo, hi) = HorosVolumeLengthROI.slab(of: p, in: view)
         let crossing = ROIPlaneCrossing(a: a, b: b, depthA: da, depthB: db, half: half, lower: lo, upper: hi, stacked: p.stack > 1)
         if !crossing.visible { return nil }
         // The points are transient drawing coordinates. The archived patient

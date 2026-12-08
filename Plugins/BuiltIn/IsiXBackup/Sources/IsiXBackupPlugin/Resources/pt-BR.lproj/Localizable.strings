@@ -1,0 +1,98 @@
+/* Comandos de menu (menu Plug-ins da janela do banco de dados). */
+"command.window" = "IsiX Backup…";
+"command.backUpAll" = "IsiX Backup: fazer backup de todos os estudos";
+"command.backUpSelection" = "IsiX Backup: fazer backup dos estudos selecionados";
+
+/* A tarefa que o IsiX mostra enquanto um backup roda. */
+"task.name" = "Backup DICOM";
+
+/* Janela. */
+"window.title" = "IsiX Backup";
+"window.destination" = "Destino:";
+"window.destinationNote" = "Os destinos são os nós DICOM de Locais do IsiX com Enviar ativado. A verificação também precisa de Consulta/Recuperação.";
+"window.noDestinations" = "Nenhum nó DICOM com Enviar ativado em Locais do IsiX. Adicione um em Configurações › Locais e clique em Atualizar.";
+"window.refresh" = "Atualizar";
+"window.verification" = "Antes de enviar:";
+"window.verifyAfterSending" = "Conferir o destino depois de enviar cada estudo";
+"window.attempts" = "Tentativas por estudo:";
+"window.concurrency" = "Estudos ao mesmo tempo:";
+"window.backUpAll" = "Backup de todos os estudos";
+"window.backUpSelection" = "Backup da seleção";
+"window.pause" = "Pausar";
+"window.resume" = "Retomar";
+"window.stop" = "Parar";
+"window.copyReport" = "Copiar relatório";
+"window.incremental" = "Incremental:";
+"window.skipUnchanged" = "Pular estudos sem alteração desde o último backup aqui";
+"window.forgetHistory" = "Esquecer";
+"window.automatic" = "Automático:";
+"window.schedule" = "Fazer backup de todos os estudos todos os dias às";
+"window.lastRun" = "Último backup para este destino: %@ — %d enviados, %d pulados, %d com falha.";
+"window.noLastRun" = "Nenhum backup para este destino ainda.";
+"window.nextRun" = "Próximo backup automático: %@.";
+"window.noFailures" = "Nenhum estudo com falha.";
+"window.failures" = "%d estudos não puderam ser copiados:";
+"window.column.study" = "Estudo";
+"window.column.attempts" = "Tentativas";
+"window.column.problem" = "Problema";
+
+"verification.studyLevel" = "Pular estudos que o destino já tem";
+"verification.seriesLevel" = "Comparar séries e enviar só o que falta";
+"verification.none" = "Enviar todos os estudos";
+
+/* Linha de status. */
+"status.idle" = "Pronto.";
+"status.starting" = "Fazendo backup de %d estudos para %@…";
+"status.progress" = "%d de %d estudos: %d enviados, %d pulados, %d com falha.";
+"status.paused" = "Pausado. %@";
+"status.stopping" = "Parando depois dos estudos em andamento…";
+"status.historyForgotten" = "Histórico esquecido: o próximo backup para este destino verifica todos os estudos novamente.";
+"status.succeeded" = "Backup concluído: %d estudos enviados, %d pulados (já no destino ou sem alteração).";
+"status.finishedWithFailures" = "Backup concluído com falhas: %d enviados, %d pulados, %d com falha.";
+"status.cancelled" = "Backup interrompido: %d de %d estudos processados.";
+"status.stoppedEarly" = "Backup interrompido: %@";
+
+/* Alertas. */
+"alert.cannotStart" = "O backup não pode começar";
+"alert.failuresDetail" = "Os estudos que não puderam ser copiados estão listados na janela do IsiX Backup, com o motivo. Copiar relatório coloca a lista na área de transferência.";
+
+/* Avisos. */
+"notice.settingsUnreadable" = "Os ajustes do backup não puderam ser lidos e foram redefinidos. O arquivo ilegível foi mantido como %@.";
+"notice.settingsUnavailable" = "Os ajustes do backup não podem ser guardados (%@): as alterações valem até o IsiX ser encerrado.";
+"notice.settingsNotSaved" = "Os ajustes do backup não puderam ser salvos: %@";
+"notice.historyUnreadable" = "O histórico de backups não pôde ser lido e foi reiniciado: o próximo backup incremental confere todos os estudos. O arquivo ilegível foi mantido como %@.";
+"notice.historyNotSaved" = "O histórico de backups não pôde ser salvo: %@";
+"notice.scheduledNotStarted" = "O backup automático não pôde começar: %@";
+
+/* Armazenamento. */
+"storage.notAPrivateFolder" = "%@ não é uma pasta que o plug-in possa manter privada (é um link ou um arquivo).";
+
+/* Etapas de um estudo, nas mensagens de falha. */
+"stage.readingDatabase" = "Lendo o banco de dados";
+"stage.queryingDestination" = "Consultando o destino";
+"stage.sending" = "Enviando";
+"stage.verifying" = "Conferindo o destino";
+
+/* O relatório que Copiar relatório coloca na área de transferência. */
+"report.heading" = "Relatório do IsiX Backup";
+"report.destination" = "Destino: %@";
+"report.period" = "De %@ a %@ (%@)";
+"report.counts" = "Estudos: %d; enviados: %d; pulados: %d; com falha: %d; não processados: %d.";
+"report.failures" = "Estudos com falha:";
+"report.failureLine" = "- %@ [%@], %d tentativas: %@";
+"report.partialFiles" = "(%d de %d arquivos enviados)";
+
+/* Por que um backup não pode começar. */
+"setup.noDestination" = "Escolha um destino primeiro.";
+"setup.destinationNotFound" = "O destino %@ não está mais em Locais do IsiX. Escolha outro.";
+"setup.destinationCannotSend" = "%@ não tem Enviar ativado em Locais do IsiX.";
+"setup.destinationCannotQuery" = "%@ não tem Consulta/Recuperação ativada em Locais do IsiX, e a verificação precisa dela. Ative-a, ou escolha “Enviar todos os estudos” e desmarque a conferência depois de enviar.";
+"setup.noStudies" = "Não há estudo para fazer backup.";
+"setup.alreadyRunning" = "Já há um backup em andamento.";
+
+/* Por que um estudo falhou. */
+"failure.partialSend" = "O destino aceitou %d de %d arquivos.";
+"failure.verifySeries" = "Depois do envio, ainda faltam no destino instâncias de %d séries.";
+"failure.verifyCount" = "Depois do envio, o destino tem %d das %d instâncias do estudo.";
+"failure.verifyAbsent" = "Depois do envio, o destino não lista o estudo.";
+"failure.studyNotInDatabase" = "O estudo %@ não está mais no banco de dados local.";

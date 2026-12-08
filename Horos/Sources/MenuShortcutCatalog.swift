@@ -12,17 +12,27 @@
 
 import AppKit
 import Foundation
+import IsiXPreferences
 
 /// Persistent menu shortcuts for plugins and reconstruction viewers.
 ///
 /// The Hot Keys pane still owns single-key viewer tools. This catalogue is
 /// the in-app preference for menu items that currently have no equivalent:
-/// 2D/3D MPR, curved MPR, MIP, volume and surface rendering, endoscopy, and
-/// each plugin title.
-/// An assignment that would steal another command is refused.
+/// 2D/3D MPR, curved MPR, MIP, volume and surface rendering, endoscopy, the
+/// filters the application provides itself, and each plugin title: the menu
+/// titles a former plugin declares, and the commands a plugin of the current
+/// API registers.
+/// An assignment that would steal another command is refused. Who has a key
+/// already is MenuShortcutRules of IsiXPreferences.
 @objc(HorosMenuShortcutCatalog)
 public final class MenuShortcutCatalog: NSObject {
     @objc public static let defaultsKey = "HorosMenuShortcuts"
+    /// The shortcuts commands suggested for themselves and were offered
+    /// once, by command: the keys each one asked for.
+    static let offersDefaultsKey = "HorosMenuShortcutOffers"
+    /// What the identifier of a command of a plugin of the current API
+    /// starts with; a former plugin's starts with "plugin.".
+    static let kitCommandPrefix = "isixplugin."
     @objc public static let didChangeNotification = Notification.Name("HorosMenuShortcutsDidChange")
 
     @objc public static let orthogonalMPRID = "reconstruction.orthogonalMPR"
@@ -34,6 +44,23 @@ public final class MenuShortcutCatalog: NSObject {
     @objc public static let volumeRenderingID = "reconstruction.vr"
     @objc public static let surfaceRenderingID = "reconstruction.sr"
     @objc public static let endoscopyID = "reconstruction.endoscopy"
+
+    /// ROI > Show/Hide Masks: every mask layer of the 2D viewer hidden or
+    /// shown at once. It has no key until the user gives it one.
+    @objc public static let toggleMasksID = "viewer.toggleMasks"
+
+    /// The filters the application provides itself, in the Plugins menu with
+    /// no bundle behind them.
+    @objc public static let t1FitMapID = "native.t1FitMap"
+    @objc public static let t2FitMapID = "native.t2FitMap"
+    @objc public static let roiEnhancementID = "native.roiEnhancement"
+
+    /// Each of those filters: the title it is registered under, which is the
+    /// title of its menu item in every language, and its identifier, which
+    /// does not follow the title.
+    static let nativeFilters: [(title: String, id: String)] = [
+        ("T1 Fit Map", t1FitMapID), ("T2 Fit Map", t2FitMapID), ("ROI Enhancement", roiEnhancementID),
+    ]
 
     private static let commandFlag = NSEvent.ModifierFlags.command.rawValue
     private static let shiftFlag = NSEvent.ModifierFlags.shift.rawValue
@@ -52,6 +79,29 @@ public final class MenuShortcutCatalog: NSObject {
             command(id: surfaceRenderingID, title: NSLocalizedString("3D Surface Rendering", comment: "Reconstruction command"), selector: "SRViewer:", tag: 5),
             command(id: endoscopyID, title: NSLocalizedString("3D Endoscopy", comment: "Reconstruction command"), selector: "endoscopyViewer:", tag: 9),
         ]
+    }
+
+    /// The commands of the 2D viewer the shortcut pane lists, in their own group.
+    @objc public static func viewerCommands() -> [[String: Any]] {
+        [["id": toggleMasksID, "title": toggleMasksTitle, "group": "viewer"]]
+    }
+
+    private static var toggleMasksTitle: String {
+        NSLocalizedString("Show/Hide Masks", comment: "Hides or shows every mask layer of the 2D viewer at once")
+    }
+
+    /// The filters of the application, as the panel lists them: with the
+    /// plugins, whose menus hold them, under the name each menu item shows.
+    @objc public static func nativeFilterCommands() -> [[String: Any]] {
+        nativeFilters.map { ["id": $0.id, "title": shownTitle(ofNativeFilter: $0.title), "group": "plugin"] }
+    }
+
+    /// The name the menu shows for the filter registered as `title`: ROI
+    /// Enhancement as its chart window is titled; the others have no other.
+    private static func shownTitle(ofNativeFilter title: String) -> String {
+        title == "ROI Enhancement"
+            ? NSLocalizedString("ROI Enhancement", comment: "Title of the chart of ROI values over the phases of a 4D series, and of its alerts")
+            : title
     }
 
     /// The English titles of the reconstruction commands, as a nib that is
@@ -85,6 +135,54 @@ public final class MenuShortcutCatalog: NSObject {
         "plugin.\(plugin).\(menuTitle)"
     }
 
+    /// The identifier of the command `command` of the plugin of the current
+    /// API whose bundle identifier is `plugin`: by the two identifiers, which
+    /// stay when the title of the command is translated or reworded.
+    static func kitCommandID(plugin: String, command: String) -> String {
+        "\(kitCommandPrefix)\(plugin).\(command)"
+    }
+
+    /// A command of a plugin of the current API, as the panel lists it.
+    static func kitCommand(plugin: String, pluginName: String, command: String, title: String) -> [String: Any] {
+        ["id": kitCommandID(plugin: plugin, command: command), "title": title, "group": "plugin", "plugin": pluginName]
+    }
+
+    /// Offers the command `commandID` the shortcut it suggests for itself,
+    /// once: free keys become its assignment in `defaults`, as if the user
+    /// had typed them in the panel, and keys something else has are refused
+    /// as the panel refuses them. From then on the shortcut is the user's, to
+    /// change or remove in the panel; removed, it does not come back.
+    /// Answers the conflict that refused it, nil otherwise.
+    @discardableResult
+    static func offerSuggested(keyEquivalent: String, modifierFlags: UInt, toCommand commandID: String, defaults: UserDefaults,
+                               occupiedMenuShortcuts: [[String: Any]], viewerHotKeys: [String: Any]) -> [String: Any]? {
+        let suggested = MenuShortcut(keyEquivalent: keyEquivalent, modifierFlags: modifierFlags)
+        let record = MenuShortcutRules.offerRecord(of: suggested)
+        var offered = (defaults.dictionary(forKey: offersDefaultsKey) ?? [:]).compactMapValues { $0 as? String }
+        let current = assignments(from: defaults)
+        let decision = MenuShortcutRules.decision(suggesting: suggested, forCommand: commandID, offered: offered,
+                                                  assignments: current.mapValues(shortcut), occupied: occupied(occupiedMenuShortcuts),
+                                                  viewerHotKeys: Array(viewerHotKeys.keys))
+        // Recorded whatever came of it: an offer the user's own shortcut made
+        // unnecessary is not made later, when the user removes that shortcut.
+        if offered[commandID] != record {
+            offered[commandID] = record
+            defaults.set(offered, forKey: offersDefaultsKey)
+        }
+        switch decision {
+        case .leave:
+            return nil
+        case .assign:
+            var next = current
+            let assigned = suggested.withMenuModifier
+            next[commandID] = binding(keyEquivalent: assigned.keyEquivalent, modifierFlags: assigned.modifierFlags)
+            save(next, to: defaults)
+            return nil
+        case .refuse(let conflict):
+            return dictionary(conflict)
+        }
+    }
+
     @objc public static func pluginCommands(fromDescriptors descriptors: [[String: Any]]) -> [[String: Any]] {
         var result: [[String: Any]] = []
         for descriptor in descriptors {
@@ -102,8 +200,13 @@ public final class MenuShortcutCatalog: NSObject {
         return result
     }
 
+    /// The commands a shortcut can be given to. A filter of the application
+    /// whose title a loaded plugin declares is left out: the item of that
+    /// title is the plugin's, listed as such.
     @objc public static func assignableCommands(pluginDescriptors: [[String: Any]]) -> [[String: Any]] {
-        reconstructionCommands() + pluginCommands(fromDescriptors: pluginDescriptors)
+        let declared = Set(pluginDescriptors.flatMap { $0["menuTitles"] as? [String] ?? [] })
+        let natives = zip(nativeFilters, nativeFilterCommands()).filter { !declared.contains($0.0.title) }.map(\.1)
+        return reconstructionCommands() + natives + pluginCommands(fromDescriptors: pluginDescriptors)
     }
 
     @objc(bindingWithKeyEquivalent:modifierFlags:)
@@ -188,52 +291,31 @@ public final class MenuShortcutCatalog: NSObject {
         occupiedMenuShortcuts: [[String: Any]],
         viewerHotKeys: [String: Any]
     ) -> [String: Any]? {
-        let signature = shortcutSignature(
-            keyEquivalent: string(assigning["keyEquivalent"]) ?? "",
-            modifierFlags: uint(assigning["modifierFlags"])
-        )
-        guard !signature.key.isEmpty else { return nil }
+        MenuShortcutRules.conflict(assigning: shortcut(assigning), toCommand: commandID,
+                                   assignments: currentAssignments.mapValues(shortcut), occupied: occupied(occupiedMenuShortcuts),
+                                   viewerHotKeys: Array(viewerHotKeys.keys)).map(dictionary)
+    }
 
-        for (otherID, binding) in currentAssignments where otherID != commandID {
-            let other = shortcutSignature(
-                keyEquivalent: string(binding["keyEquivalent"]) ?? "",
-                modifierFlags: uint(binding["modifierFlags"])
-            )
-            if other == signature {
-                return [
-                    "kind": "assignment",
-                    "commandID": otherID,
-                    "title": title(forCommand: otherID),
-                ]
-            }
-        }
+    /// A binding of the stored assignments as the rules read it.
+    private static func shortcut(_ binding: [String: Any]) -> MenuShortcut {
+        MenuShortcut(keyEquivalent: string(binding["keyEquivalent"]) ?? "", modifierFlags: uint(binding["modifierFlags"]))
+    }
 
-        for item in occupiedMenuShortcuts {
-            if let occupiedID = string(item["commandID"]), occupiedID == commandID {
-                continue
-            }
-            let other = shortcutSignature(
-                keyEquivalent: string(item["keyEquivalent"]) ?? "",
-                modifierFlags: uint(item["modifierFlags"])
-            )
-            if other == signature {
-                return [
-                    "kind": "menu",
-                    "title": string(item["title"]) ?? "",
-                    "commandID": string(item["commandID"]) ?? "",
-                ]
-            }
-        }
+    /// The menu items that have a shortcut, as the rules read them.
+    private static func occupied(_ items: [[String: Any]]) -> [OccupiedMenuShortcut] {
+        items.map { OccupiedMenuShortcut(title: string($0["title"]) ?? "", shortcut: shortcut($0), commandID: string($0["commandID"])) }
+    }
 
-        if !hasMenuModifier(signature.flags) {
-            for (key, _) in viewerHotKeys {
-                let hot = shortcutSignature(keyEquivalent: key, modifierFlags: 0)
-                if hot == signature {
-                    return ["kind": "hotkey", "key": key, "title": key]
-                }
-            }
+    /// A conflict as the panel and Objective-C read it.
+    private static func dictionary(_ conflict: MenuShortcutConflict) -> [String: Any] {
+        switch conflict {
+        case .assignment(let commandID):
+            return ["kind": "assignment", "commandID": commandID, "title": title(forCommand: commandID)]
+        case .menu(let title, let commandID):
+            return ["kind": "menu", "title": title, "commandID": commandID ?? ""]
+        case .hotKey(let key):
+            return ["kind": "hotkey", "key": key, "title": key]
         }
-        return nil
     }
 
     @objc public static func commandID(for item: NSMenuItem) -> String? {
@@ -252,9 +334,21 @@ public final class MenuShortcutCatalog: NSObject {
             return surfaceRenderingID
         case "endoscopyViewer:":
             return endoscopyID
+        case "toggleMasks:":
+            return toggleMasksID
         case "executeFilter:", "executeFilterDB:", "endBlendingType:":
-            guard let plugin = pluginName(from: item.representedObject) else { return nil }
-            return pluginCommandID(plugin: plugin, menuTitle: item.title)
+            if let plugin = pluginName(from: item.representedObject) {
+                return pluginCommandID(plugin: plugin, menuTitle: item.title)
+            }
+            // An item that names no plugin and has the title of a filter of
+            // the application is that filter's: the viewer finds it by the
+            // title, which no language changes.
+            guard action == "executeFilter:", item.representedObject == nil else { return nil }
+            return nativeFilters.first { $0.title == item.title }?.id
+        case "runCommand:":
+            // An item of a plugin of the current API: its plugin and its command.
+            guard let pair = item.representedObject as? [String], pair.count == 2 else { return nil }
+            return kitCommandID(plugin: pair[0], command: pair[1])
         default:
             return nil
         }
@@ -349,7 +443,8 @@ public final class MenuShortcutCatalog: NSObject {
     }
 
     private static func isManaged(_ commandID: String) -> Bool {
-        commandID.hasPrefix("reconstruction.") || commandID.hasPrefix("plugin.")
+        commandID.hasPrefix("reconstruction.") || commandID.hasPrefix("native.") || commandID.hasPrefix("plugin.")
+            || commandID.hasPrefix(kitCommandPrefix) || commandID.hasPrefix("viewer.")
     }
 
     private static func hasMenuModifier(_ flags: UInt) -> Bool {
@@ -390,30 +485,19 @@ public final class MenuShortcutCatalog: NSObject {
         if let match = reconstructionCommands().first(where: { string($0["id"]) == commandID }) {
             return string(match["title"]) ?? commandID
         }
+        if let native = nativeFilters.first(where: { $0.id == commandID }) {
+            return shownTitle(ofNativeFilter: native.title)
+        }
+        if commandID == toggleMasksID {
+            return toggleMasksTitle
+        }
         if commandID.hasPrefix("plugin.") {
             return String(commandID.dropFirst("plugin.".count))
         }
+        if commandID.hasPrefix(kitCommandPrefix) {
+            return String(commandID.dropFirst(kitCommandPrefix.count))
+        }
         return commandID
-    }
-
-    private struct ShortcutSignature: Equatable {
-        var key: String
-        var flags: UInt
-    }
-
-    private static func shortcutSignature(keyEquivalent: String, modifierFlags: UInt) -> ShortcutSignature {
-        guard let first = keyEquivalent.first else {
-            return ShortcutSignature(key: "", flags: 0)
-        }
-        var flags = modifierFlags & modifierMask
-        var key = String(first)
-        if first.isLetter, first.isUppercase {
-            key = key.lowercased()
-            flags |= shiftFlag
-        } else {
-            key = key.lowercased()
-        }
-        return ShortcutSignature(key: key, flags: flags)
     }
 
     private static func string(_ value: Any?) -> String? {

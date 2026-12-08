@@ -45,6 +45,38 @@ if 'T2FitMap.fitSeries(' not in host:
 if 'newWindow' not in host:
     print('FAIL: a successful fit must open the T2 map in a new 2D viewer', file=sys.stderr)
     sys.exit(1)
+# A series without a map: the filter has the viewer tell the user why, in an alert titled as the
+# menu item, and answers 0; the sentences are the catalogs', one for each thing that can be missing.
+filter_source = source_text('T2FitMap')
+if ('NSClassFromString("IsiXT2FitMapRefusalNotice")' not in filter_source or 'NSSelectorFromString("explainCode:reason:")' not in filter_source
+        or '@objc(IsiXT2FitMapRefusalNotice) final class' not in host or '@objc(explainCode:reason:)' not in host):
+    print('FAIL: the filter does not have the viewer explain a series without a map', file=sys.stderr)
+    sys.exit(1)
+explained = host[host.index('@objc(explainCode:reason:)'):]
+if 'HorosAlertPanel.run(title: T2FitMap.menuTitle, message: message' not in explained[:explained.index('\n    }\n')]:
+    print('FAIL: the reason of a series without a map is not told in an alert titled as the menu item', file=sys.stderr)
+    sys.exit(1)
+REASONS = ('T2 Fit Map needs the original files of the series to present the map.',
+           'T2 Fit Map needs images that all have pixels and the same width and height.',
+           'T2 Fit Map needs, for each slice, images at two or more echo times (TE): a series that holds every echo, '
+           'or the series of the echoes opened together as a 4D series.')
+for reason in REASONS:
+    if f'NSLocalizedString("{reason}", comment: "")' not in host:
+        print(f'FAIL: the viewer no longer says: {reason}', file=sys.stderr)
+        sys.exit(1)
+import subprocess  # noqa: E402
+import json  # noqa: E402
+untranslated = []
+for catalog in sorted((root / 'Horos/Resources').glob('*.lproj/Localizable.strings')):
+    strings = json.loads(subprocess.check_output(['plutil', '-convert', 'json', '-o', '-', str(catalog)]))
+    language = catalog.parent.name
+    for reason in REASONS:
+        value = strings.get(reason)
+        if not value or (language not in ('en.lproj', 'Base.lproj') and value == reason):
+            untranslated.append(f'{language}: {reason[:48]}...')
+if untranslated:
+    print('FAIL: the reasons of a series without a T2 map are not in every catalog:\n  ' + '\n  '.join(untranslated), file=sys.stderr)
+    sys.exit(1)
 if 'T2FitMap.swift' not in pbx:
     print('FAIL: T2FitMap.swift is not in the app target', file=sys.stderr)
     sys.exit(1)

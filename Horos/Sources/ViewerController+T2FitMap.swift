@@ -48,6 +48,18 @@ extension ViewerController: @MainActor T2FitMapViewerProcessing {
     }
 }
 
+/// Tells the user, in an alert titled as the menu item, why the series shown
+/// has no map. T2FitMapFilter finds it by its name and sends it the code and
+/// the reason the viewer answered, for the item of the menu, in place of the
+/// alert of a failed plugin, which gives the code and no reason.
+@MainActor @objc(IsiXT2FitMapRefusalNotice) final class T2FitMapRefusalNotice: NSObject {
+    @objc(explainCode:reason:)
+    static func explain(code: NSNumber, reason: String) {
+        let message = ViewerT2FitMap.message(forCode: code.intValue, reason: reason)
+        HorosAlertPanel.run(title: T2FitMap.menuTitle, message: message, defaultButton: nil, alternateButton: nil, otherButton: nil)
+    }
+}
+
 /// The T2 fit map of the series a 2D viewer shows. Which images are the
 /// echoes of a slice and how the maps are laid out are IsiXImaging's
 /// T2FitMapping; each slice is fitted by T2FitMap.fitSeries. Here the viewer's
@@ -125,6 +137,19 @@ extension ViewerController: @MainActor T2FitMapViewerProcessing {
             openViewer(maps, files, data)
             return (0, "", volume)
         }
+    }
+
+    /// What the user is told of a series without a map, in the user's
+    /// language: what is missing, by the code of the refusal and, for the
+    /// files, which share a code with a series without images, its reason.
+    static func message(forCode code: Int, reason: String) -> String {
+        if reason == T2FitMapping.missingFilesReason {
+            return NSLocalizedString("T2 Fit Map needs the original files of the series to present the map.", comment: "")
+        }
+        if code == T2FitMap.ErrorCode.sizeMismatch.rawValue || reason == T2FitMapping.emptySeriesReason {
+            return NSLocalizedString("T2 Fit Map needs images that all have pixels and the same width and height.", comment: "")
+        }
+        return NSLocalizedString("T2 Fit Map needs, for each slice, images at two or more echo times (TE): a series that holds every echo, or the series of the echoes opened together as a 4D series.", comment: "")
     }
 
     private func list(_ items: Any?) -> [Any] {

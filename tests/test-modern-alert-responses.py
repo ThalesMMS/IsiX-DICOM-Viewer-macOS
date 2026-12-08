@@ -159,8 +159,23 @@ enum SendController { static func sendControllerObjects() -> Int { 0 } }
 // No rebuild of the index is under way here; test-sql-rebuild-direct-writer.py
 // covers the wait for one.
 enum DatabaseRebuildService { @MainActor static func waitForRebuildsBeforeQuitting() -> Bool { true } }
+// The databases of the rows of other local databases are saved with the one
+// shown: test-federated-row-edit-and-quit-saves.py reads which. Counted here.
+nonisolated(unsafe) var originSaves: [(rows: Int, shownSavedFirst: Bool)] = []
+nonisolated(unsafe) var openSaves: [Int] = []
+enum FederatedStudySearch {
+    @MainActor static func saveOrigins(of rows: [Any], besides shown: DatabasePeer?) {
+        originSaves.append((rows.count, (shown?.saves ?? 0) == originSaves.count + 1))
+    }
+    // After those of the rows, the open databases no row is of.
+    @MainActor static func saveOpenDatabases(besides shown: DatabasePeer?) {
+        openSaves.append(originSaves.count)
+    }
+}
 @MainActor final class BrowserPeer: NSObject {
     var horos_databaseIvar: DatabasePeer?
+    var horos_outlineViewArray: [Any]? = ["shown", "of another database"]
+    var horos_originalOutlineViewArray: [Any]? = ["set aside by a filter"]
     var detached = 0
     var database: DatabasePeer? {
         get { horos_databaseIvar }
@@ -196,11 +211,14 @@ MainActor.assumeIsolated {
     check(browser.detached == before + 1, "detached without asking")
     check(modalCalls == calls, "asked at the end of the session")
     check(database.saves == 5, "saved")
+    // Each time, after the database shown: the rows listed and those a filter set aside.
+    check(originSaves.count == 5 && originSaves.allSatisfy { $0.rows == 3 && $0.shownSavedFirst }, "databases of the rows saved")
+    check(openSaves == [1, 2, 3, 4, 5], "the other open databases saved, each time after those of the rows")
     // Before the database window exists there is nothing to ask, close or save.
     let asked = modalCalls
     check(BrowserQuitAgreement(browser: nil).given(asking: true), "result with no database window")
     check(BrowserQuitAgreement(browser: nil).given(asking: false), "result with no database window, not asking")
-    check(modalCalls == asked && database.saves == 5, "asked or saved with no database window")
+    check(modalCalls == asked && database.saves == 5 && originSaves.count == 5 && openSaves.count == 5, "asked or saved with no database window")
     print("PASS: actual Browser termination Cancel/Quit/no-threads/drained-thread guards, and no question at the end of the session")
 }
 '''.replace('METHOD', window_method('@MainActor struct BrowserQuitAgreement'))

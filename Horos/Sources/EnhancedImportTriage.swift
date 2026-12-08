@@ -129,13 +129,22 @@ public final class EnhancedImportTriage: NSObject {
 
     /// Classes without a picture whose UIDs are no prefix: raw data and the spatial registration
     /// family, which a CT processed on a vendor post-processing workstation carries beside its
-    /// slices. Matched exactly, so
-    /// a segmentation (…66.4), which has pixels, is still judged as an image.
+    /// slices. Matched exactly, so a segmentation (…66.4, …66.7), which has pixels, is judged
+    /// by its frames (segmentationStorage).
     static let nonPixelStorageExact: Set<String> = [
         "1.2.840.10008.5.1.4.1.1.66",     // raw data
         "1.2.840.10008.5.1.4.1.1.66.1",   // spatial registration
         "1.2.840.10008.5.1.4.1.1.66.2",   // spatial fiducials
         "1.2.840.10008.5.1.4.1.1.66.3",   // deformable spatial registration
+    ]
+
+    /// Segmentation Storage and Label Map Segmentation Storage. Their frames
+    /// are labels laid over the series they reference, not pictures: a
+    /// BINARY one has one bit per pixel, which no image of the pixel stack
+    /// has, and is kept for what it is. A frame without a size is still refused.
+    static let segmentationStorage: Set<String> = [
+        "1.2.840.10008.5.1.4.1.1.66.4",   // segmentation
+        "1.2.840.10008.5.1.4.1.1.66.7",   // label map segmentation
     ]
 
     /// A Part 10 file in Deflated Explicit VR Little Endian. Neither this gate
@@ -226,6 +235,8 @@ public final class EnhancedImportTriage: NSObject {
             // An image file wrapped under a private transfer syntax is drawn by
             // ImageIO whatever its BitsAllocated says: a PACS's 1-bit G4 TIFF
             // scans were refused here.
+        } else if bitsAllocated == 1 && Self.segmentationStorage.contains(sop ?? "") {
+            // Labels of a BINARY segmentation, eight to a byte.
         } else if bitsAllocated != 8 && bitsAllocated != 16 && bitsAllocated != 32 {
             let text = "BitsAllocated is \(bitsAllocated), which the pixel stack cannot load"
             reasons.append(text)

@@ -50,17 +50,6 @@ emit("bare", DicomNodeConfiguration.description(forServer: bare, callingAETitle:
 // The WADO settings appear only where they mean something.
 emit("moveHasWado", DicomNodeConfiguration.description(forServer: move, callingAETitle: "H")
      .contains("WADO") ? "yes" : "no")
-
-// Two profiles, differing in the two things that matter.
-let other: [String: Any] = ["AETitle": "PACS", "Address": "10.0.0.4", "Port": "104",
-                            "retrieveMode": 1, "TransferSyntax": 0, "Activated": "1"]
-emit("differences", DicomNodeConfiguration.differences(betweenServer: move, andServer: other,
-                                                       callingAETitle: "HOROS",
-                                                       otherCallingAETitle: "OTHER")
-     .joined(separator: " ; "))
-emit("same", DicomNodeConfiguration.differences(betweenServer: move, andServer: move,
-                                                callingAETitle: "HOROS",
-                                                otherCallingAETitle: "HOROS").count.description)
 '''
 
 results = {}
@@ -85,6 +74,29 @@ else:
             for line in run.stdout.splitlines():
                 key, _, value = line.partition('\t')
                 results[key] = value
+            # The same block read through a catalog of another language, next
+            # to the tool as the app's are in its bundle: the heading, the
+            # names and the values that are words come from it; the AE titles,
+            # the address, the port and the name of the service do not.
+            catalog = Path(directory) / 'pt-BR.lproj'
+            catalog.mkdir()
+            (catalog / 'Localizable.strings').write_text('\n'.join('"%s" = "%s";' % pair for pair in (
+                ('Node configuration:', 'Configuração do nó:'), ('calling AE title', 'título AE de origem'),
+                ('address (node setting)', 'endereço'), ('retrieve (node setting)', 'recuperação'),
+                ('explicit little endian', 'little endian explícito'), ('off (node setting)', 'desligado'),
+                ('yes (node setting)', 'sim'), ('(none) (node setting)', '(nenhum)'))) + '\n', encoding='utf-8')
+            translated = subprocess.run([str(binary), '-AppleLanguages', '(pt-BR)'], capture_output=True, text=True)
+            lines = dict(line.partition('\t')[::2] for line in translated.stdout.splitlines())
+            block = lines.get('move', '')
+            for fragment in ('Configuração do nó:', 'título AE de origem  HOROS', 'endereço', '10.0.0.4', '104',
+                             'recuperação', 'C-MOVE', 'little endian explícito', 'desligado', 'sim', 'PACS'):
+                if fragment not in block:
+                    failures.append('the block in another language does not carry %r: %r' % (fragment, block))
+            for english in ('explicit little endian', 'calling AE title', ' off', ' yes'):
+                if english in block:
+                    failures.append('the block in another language keeps %r in English: %r' % (english, block))
+            if '(nenhum)' not in lines.get('bare', ''):
+                failures.append('an unset field is not said in the language of the catalog: %r' % lines.get('bare'))
 
 if results:
     move = results.get('move', '')
@@ -110,10 +122,11 @@ if results:
         if fragment not in bare:
             failures.append('an unset field is missing from the block instead of empty: %r' % bare)
             break
-    if results.get('differences') != 'calling AE title: HOROS vs OTHER ; retrieve: C-MOVE vs C-GET':
-        failures.append('the difference between two profiles is %r' % results.get('differences'))
-    if results.get('same') != '0':
-        failures.append('two identical profiles are reported as differing')
+
+# Two blocks are compared by the person who reads them, in the language each is
+# in: no list of differences in English is made of them.
+if 'differences(' in configuration.read_text():
+    failures.append('the configuration makes a list of differences that no one reads, in English')
 
 # --- every failure that names a node carries it ------------------------------
 described = node[node.index('var nodeConfigurationDescription: String {'):]

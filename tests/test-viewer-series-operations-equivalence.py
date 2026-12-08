@@ -1259,16 +1259,145 @@ def objc_shim(text):
 # printed with the results: the difference is stated here rather than left out
 # of the comparison.
 REFERENCE_CORRECTIONS = [
-    ('the Y reslice of an odd stack scales only the rows it gathered',
-     # -resliceThread: gathers the columns of the even number of slices of
-     # the stack (its `count`, 12 of 13) into the rows of a new slice, then
-     # scaled as many rows as the stack has slices. The row of the slice left
-     # out was never written: what the new volume held there was scaled into
-     # the slice, garbage near its last rows or, for a NaN, NaN everywhere,
-     # and it changed from run to run. The X reslice scaled the rows it
-     # gathered, and so does the Swift in both directions.
-     '        srcVimage.height =  [pixList[ j] count];\n',
-     '        srcVimage.height =  count;\n'),
+    # The rows of a reslice lie where their slices say they are. Squared, the
+    # Objective-C gathered an even number of slices (12 of 13) and stretched
+    # them over the new rows edge to edge with vImageScale: the rows were not
+    # the declared spacing apart, and the first was not on the reference slice
+    # whose position the new slice declares (a stack of 41 slices 2 mm apart
+    # gave rows 0.98 mm apart, up to 2.5 mm from where they said). The Y
+    # thread even scaled as many rows as the stack has slices, the last never
+    # written. The Swift gathers every slice when it squares, samples each new
+    # row where it lies (the new rows the declared spacing apart, centred on
+    # the stack, linearly between the two slices around each) and moves each
+    # new slice's origin to its first row (SeriesReslicePlan.rowSampling,
+    # firstRowOffset; SeriesReslice.resampleRows). The new slices' columns run
+    # from the last slice gathered to the first: against the normal when the
+    # interval is positive, along it when it is negative, where the
+    # Objective-C took them against the normal always (orientationSign).
+    ('the rows of a reslice lie where their slices say: what places them',
+     '    sign = 1.0;\n',
+     '    sign = 1.0;\n'
+     '    long correctedRef = i;\n'
+     '    double correctedAlong = fabs( [firstPix sliceInterval]);\n'
+     '    double correctedStep = newYSpace / correctedAlong;\n'
+     '    double correctedColumnSign = [firstPix sliceInterval] < 0 ? -1.0 : 1.0;\n'
+     '    double correctedOffset = 0;\n'),
+    ('the rows of a reslice lie where their slices say: sampled where they lie',
+     '- (void) resliceThread:(NSDictionary*) dict\n',
+     'static void CorrectedResampleRows( const float *source, long rows, float *destination, long newRows, long width, double first, double step)\n'
+     '{\n'
+     '    if( rows <= 0 || width <= 0) return;\n'
+     '    double last = (double) (rows - 1);\n'
+     '    for( long r = 0; r < newRows; r++)\n'
+     '    {\n'
+     '        double position = fma( (double) r, step, first);\n'
+     '        if( !(position >= 0)) position = 0;\n'
+     '        if( position > last) position = last;\n'
+     '        long row = (long) position;\n'
+     '        float fraction = (float) (position - (double) row);\n'
+     '        if( row >= rows - 1)\n'
+     '        {\n'
+     '            row = rows - 1;\n'
+     '            fraction = 0;\n'
+     '        }\n'
+     '        const float *below = source + row * width;\n'
+     '        float *target = destination + r * width;\n'
+     '        if( fraction == 0) memcpy( target, below, width * sizeof( float));\n'
+     '        else\n'
+     '        {\n'
+     '            const float *above = below + width;\n'
+     '            for( long x = 0; x < width; x++) target[ x] = fmaf( fraction, above[ x] - below[ x], below[ x]);\n'
+     '        }\n'
+     '    }\n'
+     '}\n'
+     '\n'
+     '- (void) resliceThread:(NSDictionary*) dict\n'),
+    ('the rows of a reslice lie where their slices say: the X reslice gathers every slice when it squares',
+     '                    int pwidth = [[pixList[ j] objectAtIndex: 0] pwidth];\n'
+     '                    \n'
+     '                    count /= 2;\n'
+     '                    count *= 2;\n',
+     '                    int pwidth = [[pixList[ j] objectAtIndex: 0] pwidth];\n'
+     '                    \n'
+     '                    if( square == NO)\n'
+     '                    {\n'
+     '                        count /= 2;\n'
+     '                        count *= 2;\n'
+     '                    }\n'),
+    ('the rows of a reslice lie where their slices say: the X reslice samples its rows where they lie',
+     '                        vImageScale_PlanarF( &srcVimage, &dstVimage, nil, kvImageHighQualityResampling);\n',
+     '                        float *gatheredRows = malloc( count * newX * sizeof( float));\n'
+     '                        memcpy( gatheredRows, [curPix fImage], count * newX * sizeof( float));\n'
+     '                        CorrectedResampleRows( gatheredRows, count, [curPix fImage], newY, newX,\n'
+     '                                               fma( -(double) (newY - 1), correctedStep, (double) (count - 1)) / 2, correctedStep);\n'
+     '                        free( gatheredRows);\n'),
+    ('the rows of a reslice lie where their slices say: the X reslice\'s columns',
+     '                    [lastPix orientationDouble: orientation];\n'
+     '                    \n'
+     '                    orientation[ 3] = orientation[ 6] * -sign;\n'
+     '                    orientation[ 4] = orientation[ 7] * -sign;\n'
+     '                    orientation[ 5] = orientation[ 8] * -sign;\n',
+     '                    [lastPix orientationDouble: orientation];\n'
+     '                    \n'
+     '                    orientation[ 3] = orientation[ 6] * -correctedColumnSign;\n'
+     '                    orientation[ 4] = orientation[ 7] * -correctedColumnSign;\n'
+     '                    orientation[ 5] = orientation[ 8] * -correctedColumnSign;\n'),
+    ('the rows of a reslice lie where their slices say: the X reslice\'s origins',
+     '                    [lastPix convertPixDoubleX:0 pixY: i toDICOMCoords: origin pixelCenter: NO];\n',
+     '                    [lastPix convertPixDoubleX:0 pixY: i toDICOMCoords: origin pixelCenter: NO];\n'
+     '                    {\n'
+     '                        long gathered = [pixList[ j] count];\n'
+     '                        if( square == NO) gathered = gathered / 2 * 2;\n'
+     '                        double correctedFirst = square ? fma( -(double) (newY - 1), correctedStep, (double) (gathered - 1)) / 2 : 0;\n'
+     '                        correctedOffset = (correctedFirst - (double) (gathered - 1 - correctedRef)) * correctedAlong;\n'
+     '                    }\n'
+     '                    if( correctedOffset != 0) for( int k = 0; k < 3; k++) origin[ k] = fma( correctedOffset, orientation[ 3 + k], origin[ k]);\n'),
+    ('the rows of a reslice lie where their slices say: the Y reslice\'s columns',
+     '                    orientation[ 2] = orientation[ 5];\n'
+     '                    \n'
+     '                    orientation[ 3] = orientation[ 6] * -sign;\n'
+     '                    orientation[ 4] = orientation[ 7] * -sign;\n'
+     '                    orientation[ 5] = orientation[ 8] * -sign;\n',
+     '                    orientation[ 2] = orientation[ 5];\n'
+     '                    \n'
+     '                    orientation[ 3] = orientation[ 6] * -correctedColumnSign;\n'
+     '                    orientation[ 4] = orientation[ 7] * -correctedColumnSign;\n'
+     '                    orientation[ 5] = orientation[ 8] * -correctedColumnSign;\n'),
+    ('the rows of a reslice lie where their slices say: the Y reslice\'s origins',
+     '                    [lastPix convertPixDoubleX:i pixY:0 toDICOMCoords: origin pixelCenter: NO];\n',
+     '                    [lastPix convertPixDoubleX:i pixY:0 toDICOMCoords: origin pixelCenter: NO];\n'
+     '                    {\n'
+     '                        long gathered = [pixList[ j] count];\n'
+     '                        if( square == NO) gathered = gathered / 2 * 2;\n'
+     '                        double correctedFirst = square ? fma( -(double) (newY - 1), correctedStep, (double) (gathered - 1)) / 2 : 0;\n'
+     '                        correctedOffset = (correctedFirst - (double) (gathered - 1 - correctedRef)) * correctedAlong;\n'
+     '                    }\n'
+     '                    if( correctedOffset != 0) for( int k = 0; k < 3; k++) origin[ k] = fma( correctedOffset, orientation[ 3 + k], origin[ k]);\n'),
+    ('the rows of a reslice lie where their slices say: the Y reslice gathers every slice when it squares',
+     '    int count = [pixList[ j] count];\n'
+     '    \n'
+     '    count /= 2;\n'
+     '    count *= 2;\n',
+     '    int count = [pixList[ j] count];\n'
+     '    \n'
+     '    if( square == NO)\n'
+     '    {\n'
+     '        count /= 2;\n'
+     '        count *= 2;\n'
+     '    }\n'),
+    ('the rows of a reslice lie where their slices say: the Y reslice samples its rows where they lie',
+     '        dstVimage.rowBytes = newX*4;\n'
+     '        \n'
+     '        vImageScale_PlanarF( &srcVimage, &dstVimage, nil, kvImageHighQualityResampling);\n',
+     '        dstVimage.rowBytes = newX*4;\n'
+     '        \n'
+     '        DCMPix *stackFirst = [pixList[ curMovieIndex] objectAtIndex: 0];\n'
+     '        double step = [stackFirst pixelSpacingY] / fabs( [stackFirst sliceInterval]);\n'
+     '        float *gatheredRows = malloc( count * newX * sizeof( float));\n'
+     '        memcpy( gatheredRows, curPixFImage, count * newX * sizeof( float));\n'
+     '        CorrectedResampleRows( gatheredRows, count, curPixFImage, newY, newX,\n'
+     '                               fma( -(double) (newY - 1), step, (double) (count - 1)) / 2, step);\n'
+     '        free( gatheredRows);\n'),
     ('the gantry tilt correction brings a slice to the model along the normal alone',
      # +correctGangtryTilt: gave the reorientation the whole offset between
      # the slice and the model as its translation. The slice is resampled in

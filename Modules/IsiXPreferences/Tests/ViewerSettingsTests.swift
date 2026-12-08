@@ -160,4 +160,31 @@ private func registeredPreferences() -> MemoryPreferences {
         store.set(false, for: key)
         #expect(!store[key])
     }
+
+    @Test func aPreviousExamIsComparedWithTheDatabaseAndALoneWindowKeepsItsColoursUnlessAsked() {
+        // Registered: the newest study of the patient in the database is the reference (0).
+        let reference = ViewerPreferences.previousExamReference
+        // An integer, as the pop-up bound to it writes it, and not the text of one.
+        let registered = reference.registration?.value(in: testEnvironment)
+        #expect(reference.name == "PreviousExamReference" && !(registered is String) && (registered as? NSNumber)?.intValue == 0)
+        #expect(registered.map { CFGetTypeID($0 as CFTypeRef) } == CFNumberGetTypeID())
+        // Registered off: a window alone on screen has only "Previous" on its image.
+        let colours = ViewerPreferences.previousExamColoursLoneWindow
+        #expect(colours.name == "PreviousExamColoursLoneWindow" && colours.registration?.value(in: testEnvironment) as? Bool == false)
+        for name in [reference.name, colours.name] {
+            #expect(DefaultPreferences.catalog.contains { $0.name == name })
+        }
+        let store = registeredPreferences()
+        #expect(store[reference] == 0 && !store[colours])
+        store.set(1, for: reference)
+        store.set(true, for: colours)
+        #expect(store[reference] == 1 && store[colours])
+        // A choice stored as text, as it was registered before, is the same choice.
+        store.set("0", forKey: reference.name)
+        #expect(store[reference] == 0)
+        store.set("1", forKey: reference.name)
+        #expect(store[reference] == 1)
+        #expect(MemoryPreferences(["PreviousExamReference": "1"], registered: ["PreviousExamReference": 0])[reference] == 1)
+        #expect(MemoryPreferences(registered: ["PreviousExamReference": "0"])[reference] == 0)
+    }
 }

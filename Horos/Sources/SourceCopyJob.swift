@@ -240,7 +240,7 @@ struct SourceCopyJob: Sendable {
             let destination = target.privateQueueIndependentDatabase() as? DicomDatabase
 
             thread.status = status(NSLocalizedString("Copying %@ %@...", comment: ""), files: sourcePaths.count)
-            var copied: [String] = []
+            let copied = copiesAwaitingIndex(in: destination)
             var nextIndexing = Date.timeIntervalSinceReferenceDate + 5
             var nextStatus = Date.timeIntervalSinceReferenceDate + 1
 
@@ -253,12 +253,17 @@ struct SourceCopyJob: Sendable {
                     HorosObjCException.synchronized(BrowserController.horos_oneCopyAtATimeLock()) {
                         copy(sourcePath, to: copyPath, readOnly: source?.isReadOnly == true)
                         if FileManager.default.fileExists(atPath: copyPath) {
+                            // A file that is not DICOM takes the extension of its
+                            // source, and it is under that name that it is indexed.
+                            var kept = copyPath
                             if !DicomFile.isDICOMFile(copyPath) {
                                 let renamed = ((copyPath as NSString).deletingPathExtension as NSString)
                                     .appendingPathExtension((sourcePath as NSString).pathExtension)
-                                if let renamed { try? FileManager.default.moveItem(atPath: copyPath, toPath: renamed) }
+                                if let renamed, (try? FileManager.default.moveItem(atPath: copyPath, toPath: renamed)) != nil {
+                                    kept = renamed
+                                }
                             }
-                            copied.append(copyPath)
+                            copied.add(kept)
                         }
                     }
                 }
@@ -266,7 +271,6 @@ struct SourceCopyJob: Sendable {
                 if nextIndexing < Date.timeIntervalSinceReferenceDate {
                     thread.status = status(NSLocalizedString("Indexing %@ %@...", comment: ""), files: copied.count)
                     indexCopies(copied, preset: .sourceCopyBatch, in: destination)
-                    copied.removeAll()
                     nextIndexing = Date.timeIntervalSinceReferenceDate + 5
                 }
                 if nextStatus < Date.timeIntervalSinceReferenceDate {
@@ -295,11 +299,41 @@ struct SourceCopyJob: Sendable {
         }
     }
 
+    /// The copies put in the data folder of `database` and not indexed yet.
+    /// Each is written down in its folder as soon as its copy ended: a copy
+    /// indexes only now and then, or only at its end, and quitting, a
+    /// cancellation or a crash in between left its files there with no row
+    /// for good. What stays written down is indexed at the next launch, as
+    /// the last batch of a copy is, under the data folder as the database
+    /// names it, so that the rows keep the files by their number as the
+    /// copy's own indexing does.
+    private func copiesAwaitingIndex(in database: DicomDatabase?) -> CopiedFilesAwaitingIndex {
+        CopiedFilesAwaitingIndex(journal: database.flatMap { ingest.copiedFilesJournal(of: $0) },
+                                 preset: IngestPreset.sourceCopy.name)
+    }
+
     /// Indexes the copies through the single entry, on the queue of the
-    /// destination's private-queue database.
-    private func indexCopies(_ paths: [String], preset: IngestPreset, in database: DicomDatabase?) {
+    /// destination's private-queue database, and strikes them out of what the
+    /// next launch indexes once the indexing ran to its end. One that raised
+    /// does not come back here, and one that was cancelled stopped before
+    /// some of its files: both stay written down.
+    private func indexCopies(_ copied: CopiedFilesAwaitingIndex, preset: IngestPreset, in database: DicomDatabase?) {
+        copied.writeDown()
         guard let database else { return }
-        database.performBlockAndWait { _ = ingest.index(paths, preset: preset, in: database) }
+        // Quitting has begun: begun now, the indexing would be cancelled part
+        // way, and would read files while the process exits.
+        if copied.isWrittenDown, IncomingImportGate.shared.isStopped {
+            NSLog("(source copy): quitting; %lu copied file(s) are left for the next launch to index", UInt(copied.count))
+            copied.settle(ran: false, cancelled: false)
+            return
+        }
+        let paths = copied.files
+        var ran = false
+        database.performBlockAndWait {
+            _ = ingest.index(paths, preset: preset, in: database)
+            ran = true
+        }
+        copied.settle(ran: ran, cancelled: Thread.current.isCancelled)
     }
 
     private func uploadToSharedDatabase() {
@@ -336,14 +370,14 @@ struct SourceCopyJob: Sendable {
                 .privateQueueIndependentDatabase() as? DicomDatabase
 
             thread.status = status(NSLocalizedString("Fetching %@ %@...", comment: ""), files: fetched.count)
-            var copied: [String] = []
+            let copied = copiesAwaitingIndex(in: local)
             for (index, image) in fetched.enumerated() {
                 if let raised = HorosObjCException.caught({
                     guard let cached = server?.cacheData(for: image, maxFiles: 0) else { return }
                     let ext = DicomFile.isDICOMFile(cached) ? "dcm" : (cached as NSString).pathExtension
                     if let copyPath = local?.uniquePathForNewDataFile(withExtension: ext), !copyPath.isEmpty,
                        (try? FileManager.default.moveItem(atPath: cached, toPath: copyPath)) != nil {
-                        copied.append(copyPath)
+                        copied.add(copyPath)
                     }
                 }) {
                     BrowserObjC.log(raised, stack: true, "-[BrowserController(SourcesCopy) copyRemoteImagesToLocalBrowserSource:]")

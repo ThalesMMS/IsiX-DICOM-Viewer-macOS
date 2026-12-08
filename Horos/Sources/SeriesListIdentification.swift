@@ -20,9 +20,9 @@ import IsiXImaging
 @objc(HorosSeriesListIdentification)
 public final class SeriesListIdentification: NSObject {
 
-    /// The newest open study of a patient, or the only one: blue.
+    /// The study a patient's exams are compared with, or the only one: blue.
     @objc public static let currentStudyColor = NSColor(calibratedRed: 0.30, green: 0.60, blue: 1.00, alpha: 1)
-    /// A study older than another open one of the same patient: orange.
+    /// A previous exam of the patient, older than that study: orange.
     @objc public static let previousStudyColor = NSColor(calibratedRed: 1.00, green: 0.58, blue: 0.12, alpha: 1)
     /// The frame of a window that is not the active one, and the number of a
     /// series no window shows.
@@ -39,10 +39,14 @@ public final class SeriesListIdentification: NSObject {
         PreviousStudyMark.isPrevious(viewer) ? .previous : .current
     }
 
-    /// The colour of the study a window shows.
+    /// The colour of the study a window stands for: that of the number of a
+    /// series it shows. A 2D viewer's is the one its frame and its list go
+    /// by (`SeriesListPresenter.windowStudy(of:)`), so the number is never on
+    /// another study's colour than the cell and the frame around it.
     @objc(colorForViewer:)
     public static func color(for viewer: AnyObject?) -> NSColor {
-        color(of: study(of: viewer))
+        guard let window = viewer as? ViewerController else { return color(of: study(of: viewer)) }
+        return color(of: SeriesListPresenter.windowStudy(of: window))
     }
 
     // MARK: - The former modes

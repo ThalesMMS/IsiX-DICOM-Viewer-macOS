@@ -59,7 +59,10 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
 
     nonisolated func send(_ request: IsiXSendRequest, toNode id: String) throws -> IsiXSendResult {
         if !NetworkPreferences.isOn(NetworkPreferences.dicomSendAllowed, in: PreferencesSource.process.preferences, whenAbsent: true) {
-            throw IsiXPluginError.networkFailure("DICOM sending is not activated. Contact your PACS manager for more information about DICOM Send.")
+            // The plugin is told in the user's language; the log, in English.
+            NSLog("IsiX plugin send to %@ refused: DICOM sending is not activated", id)
+            throw IsiXPluginError.networkFailure(NSLocalizedString("DICOM Sending is not activated. Contact your PACS manager for more information about DICOM Send.",
+                                                                   comment: ""))
         }
         let entry = try Self.entry(id, for: .send)
         var paths = try onMainActorSync { try self.databaseFilePaths(for: request) }
@@ -79,15 +82,21 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
                                   hostname: entry["Address"] as? String, port: Int32(truncatingIfNeeded: Self.int(entry["Port"])),
                                   filesToSend: paths, transferSyntax: syntax, compression: 1.0, extraParameters: entry)
         NSLog("IsiX plugin send: %lu files to %@", UInt(paths.count), id)
-        var reason: String?
+        // The plugin is given the reason in the user's language; the log, in English.
+        var reason: String?, logReason: String?
         do {
             try store.sendFiles()
         } catch let failure as StoreSendFailure {
             reason = failure.reason
+            logReason = failure.logReason
         } catch {
             reason = error.localizedDescription
+            logReason = LogText.error(error)
         }
         let sent = store.report.sentCount
+        if let logReason {
+            NSLog("IsiX plugin send to %@: %ld of %ld files were not sent: %@", id, paths.count - sent, paths.count, logReason)
+        }
         if sent == 0, let reason { throw IsiXPluginError.networkFailure(reason) }
         return IsiXSendResult(sent: sent, failed: paths.count - sent, failureReason: reason)
     }
@@ -181,7 +190,10 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
                 if let thrown {
                     // What the plugin raised or threw is its own text, over values of the request.
                     NSLog("IsiX plugin %@ XML-RPC method %@ failed: %@", runtime.info.identifier, methodName, LogText.error(thrown))
-                    return .fault(thrown is IsiXPluginException ? "The plugin raised \(thrown)." : IsiXUserMessage(for: thrown))
+                    return .fault(thrown is IsiXPluginException
+                        ? String(format: NSLocalizedString("The plugin raised %@.", comment: "The exception a plugin raised while it answered an XML-RPC request"),
+                                 String(describing: thrown) as NSString)
+                        : IsiXUserMessage(for: thrown))
                 }
                 if let answer { return .answer(answer) }
             }
@@ -245,6 +257,11 @@ enum IsiXXMLRPCCoding {
 /// window's associations have them, the request, and the release. Blocks the
 /// calling thread; its failures are IsiXPluginError.networkFailure.
 enum PluginCFind {
+    /// What the translators are told of the sentences a failed C-FIND gives
+    /// the plugin, or the Modality Worklist window, in the user's language;
+    /// the log writes the failure in English.
+    private static let comment = "a C-FIND of a plug-in or of the Modality Worklist window that failed, as they are told it"
+
     static func run(entry: [String: Any], abstractSyntax: String, identifier: IsiXDCMTKDataset) throws -> [IsiXDCMTKDataset] {
         let settings = DICOMAssociationSettings(extraParameters: entry)
         let host = (entry["Address"] as? String) ?? ""
@@ -273,31 +290,44 @@ enum PluginCFind {
         do {
             association = try IsiXDCMTKAssociation(parameters: parameters)
         } catch {
-            throw IsiXPluginError.networkFailure("The association with \(called) could not be prepared: \(error.localizedDescription)")
+            NSLog("C-FIND association with %@ could not be prepared: %@", called, LogText.error(error))
+            throw IsiXPluginError.networkFailure(String(format: NSLocalizedString("The association with %@ could not be prepared: %@", comment: comment),
+                                                        called, error.localizedDescription))
         }
         defer { _ = association.invalidate() }
         var condition = association.request()
         if condition == nil && !association.hasAssociation { condition = IsiXDCMTKError.error(for: .illegalParameter) }
         if let failure = condition {
             let what = failure.conditionKind == .associationRejected ? "Association Rejected : " : "Association Request Failed : "
-            throw IsiXPluginError.networkFailure(NetworkDiagnosis.explainFailure(toHost: host, port: Int(port),
-                                                                                 condition: what + failure.conditionDescription))
+            // The plugin and the Modality Worklist window show the reason in
+            // the user's language; the log keeps it in English.
+            let diagnosis = NetworkDiagnosis.diagnoseFailure(toHost: host, port: Int(port), condition: what + failure.conditionDescription)
+            NSLog("C-FIND association with %@ failed: %@", called, diagnosis.sentence)
+            throw IsiXPluginError.networkFailure(diagnosis.localizedSentence)
         }
         guard association.acceptsAbstractSyntax(abstractSyntax) else {
             _ = association.releaseAssociation()
-            let service = abstractSyntax == PluginQueryKeys.worklistAbstractSyntax ? "the modality worklist" : "queries"
-            throw IsiXPluginError.networkFailure("\(called) does not answer \(service): it accepted no presentation context for it.")
+            NSLog("C-FIND: %@ accepted no presentation context for %@", called, abstractSyntax)
+            let sentence = abstractSyntax == PluginQueryKeys.worklistAbstractSyntax
+                ? NSLocalizedString("%@ does not answer the modality worklist: it accepted no presentation context for it.", comment: comment)
+                : NSLocalizedString("%@ does not answer queries: it accepted no presentation context for it.", comment: comment)
+            throw IsiXPluginError.networkFailure(String(format: sentence, called))
         }
         var matches: [IsiXDCMTKDataset] = []
         let result = association.find(withIdentifier: identifier, abstractSyntax: abstractSyntax) { matches.append($0) }
         if let failure = result.condition {
             _ = association.closeTransportConnection()
-            throw IsiXPluginError.networkFailure("The C-FIND on \(called) failed: \(failure.conditionDescription)")
+            NSLog("The C-FIND on %@ failed: %@", called, failure.conditionDescription)
+            throw IsiXPluginError.networkFailure(String(format: NSLocalizedString("The C-FIND on %@ failed: %@", comment: comment),
+                                                        called, failure.conditionDescription))
         }
         _ = association.releaseAssociation()
         guard result.status == 0x0000 else {
-            throw IsiXPluginError.networkFailure("\(called) answered the C-FIND with \(result.statusText)"
-                                                 + (result.statusDetail.map { ": \($0)" } ?? "."))
+            // The log has the status; what the node added to it, only the user.
+            NSLog("%@ answered the C-FIND with %@", called, result.statusText)
+            throw IsiXPluginError.networkFailure(result.statusDetail.map {
+                String(format: NSLocalizedString("%@ answered the C-FIND with %@: %@", comment: comment), called, result.statusText, $0)
+            } ?? String(format: NSLocalizedString("%@ answered the C-FIND with %@.", comment: comment), called, result.statusText))
         }
         return matches
     }

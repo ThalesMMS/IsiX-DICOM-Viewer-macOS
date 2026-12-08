@@ -342,6 +342,88 @@ public enum StudyListOrder {
     }
 }
 
+// MARK: - A patient's other studies under an album
+
+/// The other studies of the patients an album or a search lists, shown with
+/// the studies it found.
+public enum SamePatientStudies {
+    /// The predicate that finds every study of the patients of the list: a
+    /// study whose patient UID begins with one of `patientUIDs`, ignoring case
+    /// and diacritics. A row without a patient UID asks for nothing: the store
+    /// refuses a comparison with nil, and the whole fetch with it. Nil when no
+    /// row has one, and nothing is fetched then.
+    public static func predicate(patientUIDs: [String?]) -> NSPredicate? {
+        let comparisons: [NSPredicate] = patientUIDs.compactMap { uid in
+            guard let uid, !uid.isEmpty else { return nil }
+            return NSComparisonPredicate(leftExpression: NSExpression(forKeyPath: "patientUID"),
+                                         rightExpression: NSExpression(forConstantValue: uid),
+                                         modifier: .direct, type: .beginsWith, options: [.caseInsensitive, .diacriticInsensitive])
+        }
+        return comparisons.isEmpty ? nil : NSCompoundPredicate(orPredicateWithSubpredicates: comparisons)
+    }
+
+    /// The rows shown, before they are sorted: the studies `fetched` for the
+    /// patients, then, in their order, the `listed` rows the fetch does not
+    /// answer: those without a patient UID, which it did not ask for, the
+    /// `distant` ones, studies a node found that were merged into the list
+    /// and that the database does not hold, and the `federated` ones, studies
+    /// of another database a search added, which the fetch on the database
+    /// shown never returns. A distant row stands for its study, as in the
+    /// list grouped by patient: the fetched study of the same study UID is
+    /// left out, the merge having shown the node's instead of it. A federated
+    /// row stands for no other: the database a study comes from is part of
+    /// what it is, so the fetched study of the same study UID is another row
+    /// and stays beside it, as in the list the search made. A fetch that
+    /// failed (nil) leaves the `listed` rows as they are: the album keeps its
+    /// content.
+    public static func rows<Row>(listed: [Row], fetched: [Row]?, patientUID: (Row) -> String?,
+                                 distant: (Row) -> Bool, federated: (Row) -> Bool,
+                                 studyUID: (Row) -> String?) -> [Row] {
+        guard let fetched else { return listed }
+        let kept = listed.filter { distant($0) || federated($0) || (patientUID($0) ?? "").isEmpty }
+        // A row without a study UID, or with an empty one, stands for no other.
+        let distantUIDs = Set(kept.filter(distant).compactMap(studyUID).filter { !$0.isEmpty })
+        guard !distantUIDs.isEmpty else { return fetched + kept }
+        return fetched.filter { row in studyUID(row).map { !distantUIDs.contains($0) } ?? true } + kept
+    }
+}
+
+// MARK: - A refresh whose fetch failed
+
+/// The second try of a refresh of the list whose fetch failed: the store may
+/// refuse a fetch while another thread writes, and nothing else rebuilds the
+/// list before the periodic refresh.
+public struct FailedRefreshRetry: Sendable {
+    /// The seconds between the refresh that failed and its second try.
+    public static let delay: TimeInterval = 2
+
+    private var tried = false
+    /// Whether a second try was asked for and has not started yet: the list
+    /// that was shown stays meanwhile, whatever other refresh fails.
+    public private(set) var isAwaited = false
+
+    public init() {}
+
+    /// A refresh ended. Whether it is tried again: once after a refresh that
+    /// failed, and not again until a refresh succeeds, so that a fetch that
+    /// keeps failing is asked twice and not forever.
+    public mutating func triesAgain(afterFailure failed: Bool) -> Bool {
+        guard failed else {
+            tried = false
+            return false
+        }
+        if tried { return false }
+        tried = true
+        isAwaited = true
+        return true
+    }
+
+    /// The second try starts: what it finds is shown, even nothing.
+    public mutating func secondTryStarts() {
+        isAwaited = false
+    }
+}
+
 // MARK: - The images of a selection
 
 /// Which image of each series a study's selection takes.

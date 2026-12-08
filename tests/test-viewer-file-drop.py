@@ -165,8 +165,10 @@ for asked in ('database?.isLocal()', 'database?.isReadOnly', 'isDistantRow(study
 row = body(importer, 'static func study(ofRow item: Any?, in browser: BrowserController) -> DicomStudy?')
 check('refusal(of: study, in: database) == nil' in row and '!isDistantRow(item)' in row, 'the row of a study and the window of one no longer refuse the same studies')
 converting = body(importer, 'static func convert(_ paths: [String], into study: DicomStudy, database: DicomDatabase) -> Outcome')
-check('StudyFileImporter(study: study, database: database).convert(paths)' in converting
-      and 'NSLocalizedString("These files could not be converted to DICOM:", comment: "")' in converting,
+# The alert is the one every conversion of the importer ends with, a new study's too.
+telling = body(importer, 'private static func tellFailures(of outcome: Outcome) -> Outcome')
+check('tellFailures(of: StudyFileImporter(study: study, database: database).convert(paths))' in converting
+      and 'NSLocalizedString("These files could not be converted to DICOM:", comment: "")' in telling,
       'the files dropped on a window are not converted as those dropped on a row, with the same alert for those that could not be')
 check('return convert(paths, into: study, database: database)' in body(importer, 'static func convert(_ paths: [String], into study: DicomStudy, browser: BrowserController) -> Outcome?'),
       'the row of a study converts by another way than the window of one')

@@ -193,12 +193,41 @@ final class DatabaseCleanupService: DatabaseCleaning, @unchecked Sendable {
     /// Swift would leave the database retained by its thunk.
     private func readStudies() -> (studies: [DicomStudy], rows: [CleanupStudyRow]) {
         let studies = (database.objects(forEntity: database.studyEntity()) ?? []).compactMap { $0 as? DicomStudy }
+        let seriesOpened = lastSeriesOpenings()
         let rows = studies.enumerated().map { index, study in
-            CleanupStudyRow(id: index, patientUID: study.patientUID, date: study.date, dateOpened: study.dateOpened, dateAdded: study.dateAdded,
-                            isLocked: study.lockedStudy?.boolValue ?? false, isInAlbum: (study.albums?.count ?? 0) > 0,
-                            comment: study.comment, comment2: study.comment2, comment3: study.comment3, comment4: study.comment4)
+            // A study marked as not opened by hand is judged, as before, by
+            // when its series were opened (StudyOpening.lastOpened).
+            let opened = StudyOpening.lastOpened(study: study.dateOpened, series: seriesOpened[study.objectID], dateAdded: study.dateAdded)
+            return CleanupStudyRow(id: index, patientUID: study.patientUID, date: study.date, dateOpened: opened, dateAdded: study.dateAdded,
+                                   isLocked: study.lockedStudy?.boolValue ?? false, isInAlbum: (study.albums?.count ?? 0) > 0,
+                                   comment: study.comment, comment2: study.comment2, comment3: study.comment3, comment4: study.comment4)
         }
         return (studies, rows)
+    }
+
+    /// The last moment a series of each study was opened, by the study's
+    /// object ID: one fetch of the opened series' dates, without their
+    /// objects. On the owning context thread; empty when the fetch fails,
+    /// which leaves each study judged by its own date or, earlier than its
+    /// date added, by that date, so that nothing goes sooner.
+    private func lastSeriesOpenings() -> [NSManagedObjectID: Date] {
+        guard let context = database.managedObjectContext, let entity = database.seriesEntity() else { return [:] }
+        let request = NSFetchRequest<NSFetchRequestResult>()
+        request.entity = entity
+        request.resultType = .dictionaryResultType
+        request.predicate = NSPredicate(format: "dateOpened != nil")
+        request.propertiesToFetch = ["study", "dateOpened"]
+        do {
+            var last: [NSManagedObjectID: Date] = [:]
+            for case let row as [String: Any] in try context.fetch(request) {
+                guard let study = row["study"] as? NSManagedObjectID, let opened = row["dateOpened"] as? Date else { continue }
+                if last[study].map({ opened > $0 }) ?? true { last[study] = opened }
+            }
+            return last
+        } catch {
+            NSLog("Automatic cleanup: the dates the series were opened could not be read: %@", "\(error)")
+            return [:]
+        }
     }
 
     // MARK: Preview

@@ -11,17 +11,26 @@
 import AppKit
 @_spi(IsiXHost) import IsiXPluginKit
 import IsiXROI
+import IsiXSegmentation
+import Synchronization
 
 /// The identities the plugin API gives the application's objects: one
-/// identifier per 2D viewer and per ROI, kept for as long as the object lives,
-/// and the closed state of each viewer. Keys are weak: an identity never
-/// keeps a viewer or a ROI alive.
+/// identifier per 2D viewer, kept for as long as the viewer lives, one per
+/// ROI, which the ROI holds and archives, and the closed state of each
+/// viewer. Keys are weak: an identity never keeps a viewer or a ROI alive.
 @MainActor
 final class IsiXObjectIdentities {
+    typealias ROIPlace = ROIIdentityIndex<ROI>.Place
+
     private let viewerIDs = NSMapTable<ViewerController, NSUUID>.weakToStrongObjects()
-    private let roiIDs = NSMapTable<ROI, NSUUID>.weakToStrongObjects()
     private let pixCommits = NSMapTable<DCMPix, NSNumber>.weakToStrongObjects()
     private var closed = Set<IsiXViewerID>()
+    /// The ROIs of each open viewer a plugin was told of, by identifier.
+    private var roiIndexes: [IsiXViewerID: ROIIdentityIndex<ROI>] = [:]
+    /// What the host does when ROIs of a viewer were added or changed many
+    /// at a time: it tells the plugins of each, without the notification
+    /// per ROI that the application's own observers would get too.
+    var batchObserver: (@MainActor (IsiXViewerID, [IsiXROIID], IsiXROIChange) -> Void)?
     /// The ROI and viewer identifiers of each ROI handed out, by the ROI's
     /// address. A ROI announces its removal from its own -dealloc, when
     /// neither the ROI nor the view it points to may be used: the address is
@@ -39,17 +48,46 @@ final class IsiXObjectIdentities {
         viewerIDs.object(forKey: viewer).map { IsiXViewerID(rawValue: $0 as UUID) }
     }
 
-    /// The identifier of a live ROI of the viewer `viewer`.
-    func id(of roi: ROI, in viewer: IsiXViewerID) -> IsiXROIID {
-        let id: IsiXROIID
-        if let known = roiIDs.object(forKey: roi) {
-            id = IsiXROIID(rawValue: known as UUID)
-        } else {
-            id = IsiXROIID(rawValue: UUID())
-            roiIDs.setObject(id.rawValue as NSUUID, forKey: roi)
-        }
+    /// The identifier of a live ROI of the viewer `viewer`, found on the
+    /// image at `place` when that is known.
+    ///
+    /// The ROI keeps the identifier it holds, which its archive gave it or
+    /// an earlier call did. One that holds none takes the identifier of its
+    /// tie to a ratio, or a new one. A ROI that holds the identifier of
+    /// another ROI of the viewer is a copy made through the archive, and
+    /// takes a new one.
+    func id(of roi: ROI, in viewer: IsiXViewerID, at place: ROIPlace? = nil) -> IsiXROIID {
+        let held = roi.persistentID
+        let identifier = roiIndexes[viewer, default: ROIIdentityIndex()].identifier(
+            of: roi, held: held, suggested: ROIPersistentIdentifier.identifier(tiedBy: roi.ratioLink), place: place,
+            isPresent: { self.isPresent($0, in: viewer) })
+        if held != identifier { roi.persistentID = identifier }
+        let id = IsiXROIID(rawValue: identifier)
         roiOwners[Self.address(of: roi)] = (id, viewer)
         return id
+    }
+
+    /// Whether `roi` is in a list of the viewer `id` names.
+    private func isPresent(_ roi: ROI, in id: IsiXViewerID) -> Bool {
+        for case let viewer as ViewerController in viewerIDs.keyEnumerator().allObjects where knownID(of: viewer) == id {
+            for phase in 0..<max(Int(viewer.maxMovieIndex()), 1) {
+                for case let list? in IsiXViewerAdapter.roiLists(of: viewer, phase: phase) where list.indexOfObjectIdentical(to: roi) != NSNotFound {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// The ROI of the viewer a plugin was told of under `id`, while it
+    /// lives, and the image it was last found on.
+    func knownROI(_ id: IsiXROIID, in viewer: IsiXViewerID) -> (roi: ROI, place: ROIPlace?)? {
+        guard let index = roiIndexes[viewer], let roi = index.object(for: id.rawValue) else { return nil }
+        return (roi, index.place(for: id.rawValue))
+    }
+
+    func note(_ place: ROIPlace, for id: IsiXROIID, in viewer: IsiXViewerID) {
+        roiIndexes[viewer]?.note(place, for: id.rawValue)
     }
 
     static func address(of object: AnyObject) -> UInt {
@@ -59,9 +97,15 @@ final class IsiXObjectIdentities {
     /// The identifiers handed out for the ROI at this address, if any.
     func owner(ofROIAt address: UInt) -> (IsiXROIID, IsiXViewerID)? { roiOwners[address] }
 
-    func forgetROI(at address: UInt) { roiOwners[address] = nil }
+    func forgetROI(at address: UInt) {
+        if let (id, viewer) = roiOwners[address] { roiIndexes[viewer]?.forget(id.rawValue, objectAt: address) }
+        roiOwners[address] = nil
+    }
 
-    func markClosed(_ id: IsiXViewerID) { closed.insert(id) }
+    func markClosed(_ id: IsiXViewerID) {
+        closed.insert(id)
+        roiIndexes[id] = nil
+    }
 
     func isClosed(_ id: IsiXViewerID) -> Bool { closed.contains(id) }
 
@@ -101,12 +145,20 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
 
     private func phaseCount(_ viewer: ViewerController) -> Int { max(Int(viewer.maxMovieIndex()), 1) }
 
+    /// The ROIs of one image, as the viewer keeps them.
+    typealias ROIList = NSMutableArray
+
+    /// The viewer's lists of ROIs of a time point, one per image.
+    static func roiLists(of viewer: ViewerController, phase: Int) -> [ROIList?] {
+        ((viewer.roiList(phase) as NSArray?) ?? []).map { $0 as? ROIList }
+    }
+
     private struct Located {
         let viewer: ViewerController
         let pix: DCMPix
         let slice: Int
         let phase: Int
-        let rois: NSMutableArray?
+        let rois: ROIList?
     }
 
     private func locate(slice: Int?, phase: Int?) throws -> Located {
@@ -116,8 +168,8 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         let list: NSMutableArray = viewer.pixList(p) ?? NSMutableArray()
         let s = slice ?? Int(viewer.imageView()?.curImage ?? 0)
         guard (0..<list.count).contains(s), let pix = list[s] as? DCMPix else { throw IsiXPluginError.sliceOutOfRange(s) }
-        let rois = (viewer.roiList(p) as NSArray?).flatMap { s < $0.count ? $0[s] as? NSMutableArray : nil }
-        return Located(viewer: viewer, pix: pix, slice: s, phase: p, rois: rois)
+        let lists = Self.roiLists(of: viewer, phase: p)
+        return Located(viewer: viewer, pix: pix, slice: s, phase: p, rois: s < lists.count ? lists[s] : nil)
     }
 
     // MARK: series and images
@@ -378,11 +430,12 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         if let opacity { roi.setOpacity(Float(opacity), globally: false) }
     }
 
-    private func snapshot(_ roi: ROI, slice: Int, phase: Int, pix: DCMPix) -> IsiXROI {
+    private func snapshot(_ roi: ROI, slice: Int, phase: Int, pix: DCMPix, geometry known: IsiXImageGeometry? = nil) -> IsiXROI {
         let kind = Self.kind(of: roi.type)
         let points: [IsiXPixelPoint]
         switch kind {
-        case .point:
+        case .point, .text:
+            // A text's rect has its middle for origin.
             points = [Self.pixelPoint(roi.rect.origin)]
         case .rectangle, .oval:
             // An oval's rect is its centre and radii, a rectangle's its origin and size.
@@ -391,39 +444,80 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         default:
             points = ((roi.points as NSArray?) ?? []).compactMap { ($0 as? MyPoint).map { Self.pixelPoint($0.point) } }
         }
-        let geometry = Self.geometry(of: pix)
+        let geometry = known ?? Self.geometry(of: pix)
         let selected = roi.roImode == Int(ROI_selected) || roi.roImode == Int(ROI_selectedModify)
-        return IsiXROI(id: identities.id(of: roi, in: viewerID), kind: kind, name: roi.name ?? "", comment: roi.comments ?? "",
+        let id = identities.id(of: roi, in: viewerID, at: Place(phase: phase, slice: slice))
+        return IsiXROI(id: id, kind: kind, name: roi.name ?? "", comment: roi.comments ?? "",
                        slice: slice, phase: phase, points: points, patientPoints: points.map { geometry.patientPoint(of: $0) },
                        isSelected: selected, showsTextBox: roi.displayTextualData,
-                       color: Self.pluginColor(roi.rgbcolor), opacity: Double(roi.opacity))
+                       color: Self.pluginColor(roi.rgbcolor), opacity: Double(roi.opacity),
+                       group: Self.isGrouped(roi) ? IsiXROIGroup(rawValue: roi.groupID) : nil, isLocked: roi._locked, isHidden: roi._hidden)
+    }
+
+    private typealias Place = IsiXObjectIdentities.ROIPlace
+
+    private static func isGrouped(_ roi: ROI) -> Bool { roi.groupID != ROIGroups.ungrouped }
+
+    /// Gives the ROI a plugin's comment, group, lock and hidden state; nil
+    /// keeps what it has. The hidden state is set without the redraw its
+    /// setter asks of the ROI's view: the caller redraws the viewer once.
+    private static func applyAttributes(comment: String?, group: IsiXROIGroup?, isLocked: Bool?, isHidden: Bool?, to roi: ROI) {
+        if let comment {
+            roi.comments = comment
+            // A text shows its comment under its name: its string and frame follow both.
+            if roi.type == .tText { roi.setNameValue(roi.nameString) }
+        }
+        if let group { roi.groupID = group.rawValue }
+        if let isLocked { roi.locked = isLocked }
+        if let isHidden {
+            roi._hidden = isHidden
+            // A hidden ROI sleeps.
+            if isHidden, roi.roImode != Int(ROI_sleep) { roi.roImode = Int(ROI_sleep) }
+        }
+    }
+
+    /// The tool and the shape of the kinds a plugin gives points to.
+    private static func shape(of kind: IsiXROIKind) -> (mode: ToolMode, shape: ROIDraftRules.Shape)? {
+        switch kind {
+        case .point: return (.t2DPoint, .point)
+        case .line: return (.tMesure, .line)
+        case .rectangle: return (.tROI, .rectangle)
+        case .oval: return (.tOval, .oval)
+        case .polygon: return (.tCPolygon, .polygon)
+        case .polyline: return (.tOPolygon, .polyline)
+        case .angle: return (.tAngle, .angle)
+        case .text: return (.tText, .text)
+        default: return nil
+        }
+    }
+
+    /// The points a plugin gives a ROI of `kind`: as many as its shape
+    /// takes, each finite.
+    private static func check(_ points: [IsiXPixelPoint], of kind: IsiXROIKind, shape: ROIDraftRules.Shape) throws {
+        guard ROIDraftRules.pointCount(of: shape).contains(points.count) else {
+            throw IsiXPluginError.invalidROI("A \(kind) ROI takes \(ROIDraftRules.pointCountText(of: shape)) points.")
+        }
+        guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { throw IsiXPluginError.invalidROI("A point is not finite.") }
     }
 
     func rois(slice: Int?, phase: Int?) throws -> [IsiXROI] {
         let located = try locate(slice: slice, phase: phase)
+        let geometry = Self.geometry(of: located.pix)
         return ((located.rois as NSArray?) ?? []).compactMap { $0 as? ROI }
-            .map { snapshot($0, slice: located.slice, phase: located.phase, pix: located.pix) }
+            .map { snapshot($0, slice: located.slice, phase: located.phase, pix: located.pix, geometry: geometry) }
     }
 
-    func addROI(_ draft: IsiXROIDraft) throws -> IsiXROI {
-        let located = try locate(slice: draft.slice, phase: draft.phase)
-        guard let list = located.rois else { throw IsiXPluginError.sliceOutOfRange(located.slice) }
-        if draft.kind == .brush { return try addBrush(draft, located: located, list: list) }
-        let mode: ToolMode
-        let needed: ClosedRange<Int>
-        switch draft.kind {
-        case .point: (mode, needed) = (.t2DPoint, 1...1)
-        case .line: (mode, needed) = (.tMesure, 2...2)
-        case .rectangle: (mode, needed) = (.tROI, 2...2)
-        case .oval: (mode, needed) = (.tOval, 2...2)
-        case .polygon: (mode, needed) = (.tCPolygon, 3...Int.max)
-        case .polyline: (mode, needed) = (.tOPolygon, 2...Int.max)
-        default: throw IsiXPluginError.unsupportedROIKind(draft.kind)
+    /// The ROI of a draft, on its image and in no list yet.
+    private func make(_ draft: IsiXROIDraft, on located: Located) throws -> ROI {
+        if let group = draft.group, group != .none, !ROIDraftRules.isGroup(group.rawValue) {
+            throw IsiXPluginError.invalidROI("The group is not a number.")
         }
-        guard needed.contains(draft.points.count) else {
-            throw IsiXPluginError.invalidROI("A \(draft.kind) ROI takes \(needed.lowerBound == needed.upperBound ? "\(needed.lowerBound)" : "at least \(needed.lowerBound)") points.")
-        }
-        guard draft.points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { throw IsiXPluginError.invalidROI("A point is not finite.") }
+        return draft.kind == .brush ? try makeBrush(draft, on: located) : try makeShape(draft, on: located)
+    }
+
+    private func makeShape(_ draft: IsiXROIDraft, on located: Located) throws -> ROI {
+        guard let (mode, shape) = Self.shape(of: draft.kind) else { throw IsiXPluginError.unsupportedROIKind(draft.kind) }
+        try Self.check(draft.points, of: draft.kind, shape: shape)
         let pix = located.pix
         guard let roi = ROI(type: mode, Float(pix.pixelSpacingX), Float(pix.pixelSpacingY), DCMPix.originCorrected(accordingToOrientation: pix)) else {
             throw IsiXPluginError.hostFailure("The ROI could not be created.")
@@ -432,6 +526,9 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         switch draft.kind {
         case .point:
             roi.rect = NSRect(origin: points[0], size: .zero)
+        case .text:
+            // The frame of a text follows its string; its middle is the point.
+            roi.rect = NSRect(origin: points[0], size: roi.rect.size)
         case .rectangle, .oval:
             roi.rect = ROIBoundingBox.rect(corner: points[0], corner: points[1], oval: draft.kind == .oval)
         default:
@@ -439,21 +536,14 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         }
         if let name = draft.name { roi.name = name }
         Self.applyStyle(color: draft.color, opacity: draft.opacity, to: roi)
+        Self.applyAttributes(comment: draft.comment, group: draft.group, isLocked: draft.isLocked, isHidden: draft.isHidden, to: roi)
         roi.pix = pix
-        let view = located.viewer.imageView()
-        view?.roiSet(roi)
-        list.add(roi)
-        // As the view announces a ROI the user drew, then the change.
-        NotificationCenter.default.post(name: .OsirixAddROI, object: view,
-                                        userInfo: ["ROI": roi, "sliceNumber": NSNumber(value: located.slice)])
-        NotificationCenter.default.post(name: .OsirixROIChange, object: roi)
-        located.viewer.needsDisplayUpdate()
-        return snapshot(roi, slice: located.slice, phase: located.phase, pix: pix)
+        return roi
     }
 
     /// A brush ROI of the mask's pixels that fall inside the image, as the
     /// application's own segmentation makes one.
-    private func addBrush(_ draft: IsiXROIDraft, located: Located, list: NSMutableArray) throws -> IsiXROI {
+    private func makeBrush(_ draft: IsiXROIDraft, on located: Located) throws -> ROI {
         guard let mask = draft.mask, draft.points.isEmpty else {
             throw IsiXPluginError.invalidROI("A brush ROI takes a mask and no points.")
         }
@@ -477,26 +567,233 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         if roi.reduceTextureIfPossible() { throw IsiXPluginError.invalidROI("The mask has no pixel inside the image.") }
         roi.sliceThickness = pix.sliceThickness
         Self.applyStyle(color: draft.color, opacity: draft.opacity, to: roi)
+        Self.applyAttributes(comment: draft.comment, group: draft.group, isLocked: draft.isLocked, isHidden: draft.isHidden, to: roi)
         roi.pix = pix
+        return roi
+    }
+
+    func addROI(_ draft: IsiXROIDraft) throws -> IsiXROI {
+        let located = try locate(slice: draft.slice, phase: draft.phase)
+        guard let list = located.rois else { throw IsiXPluginError.sliceOutOfRange(located.slice) }
+        let roi = try make(draft, on: located)
         let view = located.viewer.imageView()
         view?.roiSet(roi)
         list.add(roi)
+        // As the view announces a ROI the user drew, then the change.
         NotificationCenter.default.post(name: .OsirixAddROI, object: view,
                                         userInfo: ["ROI": roi, "sliceNumber": NSNumber(value: located.slice)])
         NotificationCenter.default.post(name: .OsirixROIChange, object: roi)
         located.viewer.needsDisplayUpdate()
-        return snapshot(roi, slice: located.slice, phase: located.phase, pix: pix)
+        return snapshot(roi, slice: located.slice, phase: located.phase, pix: located.pix)
     }
 
-    /// Where a ROI of this viewer is, by its identifier.
-    private func find(_ id: IsiXROIID) throws -> (ROI, NSMutableArray, Located) {
+    // MARK: ROIs many at a time
+
+    /// Makes every ROI before any enters its list, so that a draft refused
+    /// leaves the series as it was, and makes them silent: a ROI tells of
+    /// itself when it is made and when it is named, and each of those
+    /// notices is read by every observer of the application. The lists are
+    /// then announced as changed, once.
+    func addROIs(_ drafts: [IsiXROIDraft]) throws -> [IsiXROI] {
         let viewer = try openViewer()
+        var places: [[Int?]: Located] = [:]
+        let made: [(roi: ROI, located: Located)] = try ROI.changingQuietly {
+            try drafts.map { draft in
+                let key = [draft.slice, draft.phase]
+                let located = try places[key] ?? self.locate(slice: draft.slice, phase: draft.phase)
+                places[key] = located
+                guard located.rois != nil else { throw IsiXPluginError.sliceOutOfRange(located.slice) }
+                return (try self.make(draft, on: located), located)
+            }
+        }
+        let view = viewer.imageView()
+        for (roi, located) in made {
+            view?.roiSet(roi)
+            located.rois?.add(roi)
+        }
+        var geometries: [Place: IsiXImageGeometry] = [:]
+        let added = made.map { roi, located in
+            let place = Place(phase: located.phase, slice: located.slice)
+            let geometry = geometries[place] ?? Self.geometry(of: located.pix)
+            geometries[place] = geometry
+            return snapshot(roi, slice: located.slice, phase: located.phase, pix: located.pix, geometry: geometry)
+        }
+        announce(.added, of: added.map(\.id), in: viewer)
+        return added
+    }
+
+    /// Tells of ROIs added or changed together: the application once, by a
+    /// change that names no ROI, which is how it is told of brushes resliced
+    /// together and makes each list of ROIs read again; the plugins of each
+    /// ROI; and the viewer, which redraws once.
+    private func announce(_ change: IsiXROIChange, of ids: [IsiXROIID], in viewer: ViewerController) {
+        guard !ids.isEmpty else { return }
+        NotificationCenter.default.post(name: .OsirixROIChange, object: nil)
+        identities.batchObserver?(viewerID, ids, change)
+        viewer.needsDisplayUpdate()
+    }
+
+    /// A ROI where it is in the viewer.
+    private struct Found {
+        let roi: ROI
+        let list: ROIList
+        let place: Place
+    }
+
+    /// A ROI as the criteria see it. Its lock is its own: the application
+    /// also treats a hidden ROI as locked, which is not what a plugin set.
+    /// Its tool is given as the number of its
+    /// kind's tool, so that every tool a plugin sees as `other` is one.
+    private static func facts(of roi: ROI) -> ROIBatchCriteria.Facts {
+        ROIBatchCriteria.Facts(group: roi.groupID, name: roi.name ?? "", tool: toolNumber(of: kind(of: roi.type)),
+                               isLocked: roi._locked, isHidden: roi._hidden)
+    }
+
+    private static func toolNumber(of kind: IsiXROIKind) -> Int {
+        kinds.first { $0.1 == kind }.map { Int($0.0.rawValue) } ?? -1
+    }
+
+    /// The ROIs a query names, by phase, slice and place in their list. A
+    /// query by identifier looks each ROI up; any other walks the lists of
+    /// the images it allows, without making a copy of any ROI.
+    private func find(matching query: IsiXROIQuery, in viewer: ViewerController) -> [Found] {
+        let criteria = ROIBatchCriteria(group: query.group?.rawValue, name: query.name, namePrefix: query.namePrefix,
+                                        tools: query.kinds.map { Set($0.map(Self.toolNumber(of:))) }, slices: query.slices, phase: query.phase,
+                                        isLocked: query.isLocked, isHidden: query.isHidden)
+        if let ids = query.ids {
+            let found: [(Found, Int)] = ids.compactMap { id in
+                guard let (roi, list, located) = try? find(id) else { return nil }
+                guard criteria.includes(phase: located.phase, slice: located.slice), criteria.matches(Self.facts(of: roi)) else { return nil }
+                return (Found(roi: roi, list: list, place: Place(phase: located.phase, slice: located.slice)), list.indexOfObjectIdentical(to: roi))
+            }
+            return found.sorted { ($0.0.place.phase, $0.0.place.slice, $0.1) < ($1.0.place.phase, $1.0.place.slice, $1.1) }.map(\.0)
+        }
+        var found: [Found] = []
+        for phase in criteria.phases(among: phaseCount(viewer)) {
+            let lists = Self.roiLists(of: viewer, phase: phase)
+            for slice in criteria.slices(among: lists.count) {
+                guard let list = lists[slice] else { continue }
+                for case let roi as ROI in list where criteria.matches(Self.facts(of: roi)) {
+                    found.append(Found(roi: roi, list: list, place: Place(phase: phase, slice: slice)))
+                }
+            }
+        }
+        return found
+    }
+
+    func rois(matching query: IsiXROIQuery) throws -> [IsiXROI] {
+        let viewer = try openViewer()
+        var images: [Place: (DCMPix, IsiXImageGeometry)] = [:]
+        return try find(matching: query, in: viewer).map { found in
+            let image: (DCMPix, IsiXImageGeometry)
+            if let known = images[found.place] {
+                image = known
+            } else {
+                let pix = try locate(slice: found.place.slice, phase: found.place.phase).pix
+                image = (pix, Self.geometry(of: pix))
+                images[found.place] = image
+            }
+            return snapshot(found.roi, slice: found.place.slice, phase: found.place.phase, pix: image.0, geometry: image.1)
+        }
+    }
+
+    func updateROIs(matching query: IsiXROIQuery, _ update: IsiXROIUpdate) throws -> Int {
+        guard update.points == nil, update.kind == nil else {
+            throw IsiXPluginError.invalidROI("Points and a kind are given to one ROI, with updateROI.")
+        }
+        if let group = update.group, group != .none, !ROIDraftRules.isGroup(group.rawValue) {
+            throw IsiXPluginError.invalidROI("The group is not a number.")
+        }
+        let viewer = try openViewer()
+        let found = find(matching: query, in: viewer)
+        try ROI.changingQuietly {
+            for item in found {
+                Self.applyStyle(color: update.color, opacity: update.opacity, to: item.roi)
+                Self.applyFields(of: update, to: item.roi)
+            }
+        }
+        announce(.modified, of: found.map { identities.id(of: $0.roi, in: viewerID, at: $0.place) }, in: viewer)
+        return found.count
+    }
+
+    /// Each ROI says that it leaves, as when the user deletes the ROIs of a
+    /// series: a window that shows one closes, and a plugin told of one
+    /// learns that it is gone. The lists are then emptied of them, and the
+    /// application is told once that ROIs left and redraws once.
+    ///
+    /// Each ROI is told of once. A ROI says that it leaves again as it is
+    /// deallocated, which doubled the notices of a removal of thousands: the
+    /// ROIs found are let go here, with what the notices autoreleased, while
+    /// those that are deallocated stay silent.
+    func removeROIs(matching query: IsiXROIQuery) throws -> Int {
+        let viewer = try openViewer()
+        var found = find(matching: query, in: viewer)
+        let count = found.count
+        guard count > 0 else { return 0 }
+        ROI.releasingAnnounced {
+            autoreleasepool {
+                take(found, out: viewer, together: true)
+                found = []
+            }
+        }
+        return count
+    }
+
+    /// Takes ROIs out of their lists. `together` also tells the application
+    /// that ROIs left lists, which the removal of one ROI never did.
+    private func take(_ found: [Found], out viewer: ViewerController, together: Bool) {
+        for item in found { NotificationCenter.default.post(name: .OsirixRemoveROI, object: item.roi) }
+        // By identity, from the last of each list: an observer of a removal
+        // may have taken other ROIs out of the same list.
+        var leaving: [ObjectIdentifier: (list: ROIList, rois: Set<ObjectIdentifier>)] = [:]
+        for item in found {
+            leaving[ObjectIdentifier(item.list), default: (item.list, [])].rois.insert(ObjectIdentifier(item.roi))
+        }
+        for (list, rois) in leaving.values {
+            for index in stride(from: list.count - 1, through: 0, by: -1) where rois.contains(ObjectIdentifier(list[index] as AnyObject)) {
+                list.removeObject(at: index)
+            }
+        }
+        if together { NotificationCenter.default.post(name: .OsirixROIRemovedFromArray, object: nil) }
+        viewer.needsDisplayUpdate()
+    }
+
+    func roi(withID id: IsiXROIID) throws -> IsiXROI {
+        let (roi, _, located) = try find(id)
+        return snapshot(roi, slice: located.slice, phase: located.phase, pix: located.pix)
+    }
+
+    private func roiList(at place: Place, of viewer: ViewerController) -> ROIList? {
+        guard (0..<phaseCount(viewer)).contains(place.phase) else { return nil }
+        let lists = Self.roiLists(of: viewer, phase: place.phase)
+        return lists.indices.contains(place.slice) ? lists[place.slice] : nil
+    }
+
+    /// Where a ROI of this viewer is, by its identifier: on the image it was
+    /// last found on, which is one list to look in; else wherever the ROI a
+    /// plugin was told of under the identifier has gone; else, for an
+    /// identifier kept from another session or put back by an undo, the ROI
+    /// of the series that holds it.
+    private func find(_ id: IsiXROIID) throws -> (ROI, ROIList, Located) {
+        let viewer = try openViewer()
+        let known = identities.knownROI(id, in: viewerID)
+        if let known, let place = known.place, let list = roiList(at: place, of: viewer),
+           list.indexOfObjectIdentical(to: known.roi) != NSNotFound {
+            return (known.roi, list, try locate(slice: place.slice, phase: place.phase))
+        }
         for phase in 0..<phaseCount(viewer) {
-            let slices = (viewer.roiList(phase) as NSArray?) ?? []
-            for (slice, entry) in slices.enumerated() {
-                guard let list = entry as? NSMutableArray else { continue }
-                for case let roi as ROI in list where identities.id(of: roi, in: viewerID) == id {
-                    return (roi, list, try locate(slice: slice, phase: phase))
+            for (slice, entry) in Self.roiLists(of: viewer, phase: phase).enumerated() {
+                guard let list = entry else { continue }
+                for case let roi as ROI in list {
+                    let place = Place(phase: phase, slice: slice)
+                    if let known, roi === known.roi {
+                        identities.note(place, for: id, in: viewerID)
+                        return (roi, list, try locate(slice: slice, phase: phase))
+                    }
+                    let held = roi.persistentID ?? ROIPersistentIdentifier.identifier(tiedBy: roi.ratioLink)
+                    if held == id.rawValue, identities.id(of: roi, in: viewerID, at: place) == id {
+                        return (roi, list, try locate(slice: slice, phase: phase))
+                    }
                 }
             }
         }
@@ -505,9 +802,16 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
 
     func removeROI(_ id: IsiXROIID) throws {
         let (roi, list, located) = try find(id)
-        NotificationCenter.default.post(name: .OsirixRemoveROI, object: roi)
-        list.remove(roi)
-        located.viewer.needsDisplayUpdate()
+        take([Found(roi: roi, list: list, place: Place(phase: located.phase, slice: located.slice))], out: located.viewer, together: false)
+    }
+
+    /// What an update changes besides the points, the kind, the colour and
+    /// the opacity.
+    private static func applyFields(of update: IsiXROIUpdate, to roi: ROI) {
+        if let name = update.name { roi.name = name }
+        if let selected = update.isSelected { roi.roImode = selected ? Int(ROI_selected) : Int(ROI_sleep) }
+        if let shows = update.showsTextBox { roi.displayTextualData = shows }
+        Self.applyAttributes(comment: update.comment, group: update.group, isLocked: update.isLocked, isHidden: update.isHidden, to: roi)
     }
 
     /// Changes the ROI in place, as the application's own tools do: a
@@ -524,20 +828,12 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
             throw IsiXPluginError.invalidROI("A ROI that becomes a polygon needs the polygon's points.")
         }
         if let points = update.points {
-            guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { throw IsiXPluginError.invalidROI("A point is not finite.") }
-            let needed: ClosedRange<Int>
-            switch kind {
-            case .point: needed = 1...1
-            case .line, .rectangle, .oval: needed = 2...2
-            case .polygon: needed = 3...Int.max
-            case .polyline: needed = 2...Int.max
-            default: throw IsiXPluginError.unsupportedROIKind(kind)
-            }
-            guard needed.contains(points.count) else {
-                throw IsiXPluginError.invalidROI("A \(kind) ROI takes \(needed.lowerBound == needed.upperBound ? "\(needed.lowerBound)" : "at least \(needed.lowerBound)") points.")
-            }
+            guard let (_, shape) = Self.shape(of: kind) else { throw IsiXPluginError.unsupportedROIKind(kind) }
+            try Self.check(points, of: kind, shape: shape)
         }
-        if roi.locked, update.points != nil { throw IsiXPluginError.invalidROI("The ROI is locked.") }
+        if let group = update.group, group != .none, !ROIDraftRules.isGroup(group.rawValue) {
+            throw IsiXPluginError.invalidROI("The group is not a number.")
+        }
         if let points = update.points?.map(Self.hostPoint) {
             if kind != current {
                 roi.isSpline = false
@@ -546,6 +842,8 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
             switch kind {
             case .point:
                 roi.rect = NSRect(origin: points[0], size: .zero)
+            case .text:
+                roi.rect = NSRect(origin: points[0], size: roi.rect.size)
             case .rectangle, .oval:
                 roi.rect = ROIBoundingBox.rect(corner: points[0], corner: points[1], oval: kind == .oval)
             default:
@@ -553,11 +851,8 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
             }
             roi.forgetStatistics()
         }
-        if let name = update.name { roi.name = name }
-        if let comment = update.comment { roi.comments = comment }
-        if let selected = update.isSelected { roi.roImode = selected ? Int(ROI_selected) : Int(ROI_sleep) }
-        if let shows = update.showsTextBox { roi.displayTextualData = shows }
         Self.applyStyle(color: update.color, opacity: update.opacity, to: roi)
+        Self.applyFields(of: update, to: roi)
         roi.postChange()
         located.viewer.needsDisplayUpdate()
         return snapshot(roi, slice: located.slice, phase: located.phase, pix: located.pix)
@@ -601,7 +896,222 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
                                  maximum: Double(maximum), sum: Double(total), area: area, length: length)
     }
 
+    // MARK: mask layers
+
+    func maskLayers() throws -> [IsiXMaskLayer] { ViewerMaskLayers.of(try openViewer()).layers() }
+
+    func addMaskLayer(_ draft: IsiXMaskLayerDraft) throws -> IsiXMaskLayer { try ViewerMaskLayers.of(try openViewer()).add(draft) }
+
+    func updateMaskLayer(_ id: IsiXMaskLayerID, _ update: IsiXMaskLayerUpdate) throws -> IsiXMaskLayer {
+        try ViewerMaskLayers.of(try openViewer()).update(id, update)
+    }
+
+    func replaceMaskVoxels(_ id: IsiXMaskLayerID, slices: Range<Int>, with storage: IsiXLabelVolume.Storage) throws {
+        try ViewerMaskLayers.of(try openViewer()).replace(id, slices: slices, with: storage)
+    }
+
+    func removeMaskLayer(_ id: IsiXMaskLayerID) throws { try ViewerMaskLayers.of(try openViewer()).remove(id) }
+
+    func saveMaskLayer(_ id: IsiXMaskLayerID, as options: IsiXSegmentationOptions,
+                       progress: IsiXTaskProgress?) async throws -> String {
+        try await ViewerMaskLayers.of(try openViewer()).save(id, as: options, progress: progress)
+    }
+
     func setNeedsDisplay() {
         viewer?.needsDisplayUpdate()
+    }
+}
+
+// MARK: - volumes
+
+/// The images of one phase of a viewer, gathered on the main actor for a
+/// read off it: a pointer to the values of each image, the objects that keep
+/// those values alive (the images, and the phase's volume data, which holds
+/// them in one buffer), which stay on the main actor and are let go there
+/// once the read is over, and the state of each image, to tell afterwards
+/// whether one changed meanwhile.
+private struct BorrowedPhase {
+    let phase: Int
+    let columns: Int
+    let rows: Int
+    let images: [DCMPix]
+    let volumeData: AnyObject?
+    let values: PhaseValues
+    let tokens: [UInt64]
+    let geometries: [IsiXImageGeometry]
+}
+
+/// The values of each image of a phase, for the read off the main actor;
+/// valid while the main actor keeps the phase's `BorrowedPhase`.
+private struct PhaseValues: @unchecked Sendable {
+    let images: [UnsafePointer<Float>]
+}
+
+/// Set when the viewer changes the values of a phase in place - a filter, a
+/// revert - which it tells with OsirixUpdateVolumeData and the phase's list
+/// of images, while the phase is read off the main actor.
+private final class VolumeChangeFlag: Sendable {
+    private let state = Mutex(false)
+
+    func set() { state.withLock { $0 = true } }
+
+    var isSet: Bool { state.withLock { $0 } }
+}
+
+extension IsiXViewerAdapter {
+    /// The viewer once every image of its series is loaded: the loading
+    /// thread fills the images' buffers, which are read only after it.
+    private func loadedViewer(_ job: MaskJobProgress) async throws -> ViewerController {
+        var viewer = try openViewer()
+        while !viewer.isEverythingLoaded() {
+            if Task.isCancelled || job.isCancelled() { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(50))
+            viewer = try openViewer()
+        }
+        return viewer
+    }
+
+    private func borrow(phase: Int, of viewer: ViewerController) throws -> BorrowedPhase {
+        guard (0..<phaseCount(viewer)).contains(phase) else { throw IsiXPluginError.phaseOutOfRange(phase) }
+        let listed = viewer.pixList(phase).map { Array($0) } ?? []
+        let images = listed.compactMap { $0 as? DCMPix }
+        guard let first = images.first, images.count == listed.count else { throw IsiXPluginError.hostFailure("The phase has no images.") }
+        let columns = Int(first.pwidth), rows = Int(first.pheight)
+        var values: [UnsafePointer<Float>] = []
+        for pix in images {
+            guard !pix.isRGB else { throw IsiXPluginError.invalidValue("A colour series has no volume of values.") }
+            guard Int(pix.pwidth) == columns, Int(pix.pheight) == rows else { throw IsiXPluginError.dimensionMismatch }
+            guard let buffer = pix.fImage else { throw IsiXPluginError.hostFailure("An image has no pixels.") }
+            values.append(UnsafePointer(buffer))
+        }
+        return BorrowedPhase(phase: phase, columns: columns, rows: rows, images: images, volumeData: viewer.volumeData(phase),
+                             values: PhaseValues(images: values), tokens: images.map { token(of: $0) },
+                             geometries: images.map(Self.geometry(of:)))
+    }
+
+    /// Runs `work`, which reads `borrowed.values`, off the main actor with
+    /// the cancellation of `job` and of the calling task, and its fractions
+    /// reported to `job`. The objects `borrowed` holds live until the work is
+    /// over, and the main actor lets them go.
+    private func offMain<Result: Sendable>(
+        _ borrowed: BorrowedPhase, in viewer: ViewerController, _ job: MaskJobProgress,
+        _ work: @escaping @Sendable (_ isCancelled: () -> Bool, _ report: (Double) -> Void) throws -> Result
+    ) async throws -> Result {
+        defer { withExtendedLifetime(borrowed) {} }
+        let flag = VolumeChangeFlag()
+        let list = viewer.pixList(borrowed.phase).map { ObjectIdentifier($0) }
+        let observer = NotificationCenter.default.addObserver(forName: .OsirixUpdateVolumeData, object: nil, queue: nil) { note in
+            if let object = note.object.map({ $0 as AnyObject }), ObjectIdentifier(object) == list { flag.set() }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let running = Task.detached(priority: .userInitiated) {
+            try work({ Task.isCancelled || job.isCancelled() }, job.report)
+        }
+        // Task.value returns once the work is over, cancelled or not.
+        let result = try await withTaskCancellationHandler { try await running.value } onCancel: { running.cancel() }
+        // The values read are those of the images borrowed, unless one was
+        // changed, replaced or committed to while they were read.
+        let shown = try openViewer()
+        let now = (shown.pixList(borrowed.phase).map { Array($0) } ?? []).compactMap { $0 as? DCMPix }
+        guard !flag.isSet, now.count == borrowed.images.count, now.map({ token(of: $0) }) == borrowed.tokens else {
+            throw IsiXPluginError.staleImage
+        }
+        return result
+    }
+
+    func volume(phase: Int?, progress: IsiXTaskProgress?) async throws -> IsiXVolume {
+        let job = MaskJobProgress(progress)
+        let viewer = try await loadedViewer(job)
+        let borrowed = try borrow(phase: phase ?? Int(viewer.curMovieIndex()), of: viewer)
+        let sliceAttributes = borrowed.images.enumerated().map { slice, pix in
+            self.attributes(of: Located(viewer: viewer, pix: pix, slice: slice, phase: borrowed.phase, rois: nil))
+        }
+        let plane = borrowed.columns * borrowed.rows, sources = borrowed.values
+        let (total, overflow) = plane.multipliedReportingOverflow(by: sources.images.count)
+        guard !overflow else { throw IsiXPluginError.hostFailure("The volume is too large to copy.") }
+        // One block, filled image by image straight from the viewer's buffers.
+        let voxels = try await offMain(borrowed, in: viewer, job) { isCancelled, report in
+            try [Float](unsafeUninitializedCapacity: total) { block, initialized in
+                for (slice, values) in sources.images.enumerated() {
+                    if isCancelled() { throw CancellationError() }
+                    (block.baseAddress! + slice * plane).initialize(from: values, count: plane)
+                    initialized = (slice + 1) * plane
+                    report(Double(slice + 1) / Double(sources.images.count))
+                }
+            }
+        }
+        return try IsiXVolume(viewerID: viewerID, phase: borrowed.phase, columns: borrowed.columns, rows: borrowed.rows,
+                              voxels: voxels, geometries: borrowed.geometries, attributes: sliceAttributes)
+    }
+
+    private static func pluginStatistics(_ statistics: VoxelStatistics) -> IsiXVolumeStatistics {
+        IsiXVolumeStatistics(voxelCount: statistics.count, mean: statistics.mean, standardDeviation: statistics.standardDeviation,
+                             minimum: statistics.minimum, maximum: statistics.maximum, sum: statistics.sum,
+                             volume: statistics.volumeMm3)
+    }
+
+    /// The ROIs, measured as getROIValue samples each for the 2D statistics,
+    /// on their own images, image by image on the main actor - the ROIs are
+    /// the viewer's objects - letting other work run between two images.
+    func volumeStatistics(of ids: [IsiXROIID], progress: IsiXTaskProgress?) async throws -> IsiXVolumeStatistics {
+        let job = MaskJobProgress(progress)
+        var bySlice: [Int: [ROI]] = [:]
+        var phase: Int?
+        for id in ids {
+            let (roi, _, located) = try find(id)
+            let kind = Self.kind(of: roi.type)
+            guard [.rectangle, .oval, .polygon, .brush].contains(kind) else { throw IsiXPluginError.unsupportedROIKind(kind) }
+            guard phase == nil || phase == located.phase else { throw IsiXPluginError.invalidROI("The ROIs lie on more than one phase.") }
+            phase = located.phase
+            bySlice[located.slice, default: []].append(roi)
+        }
+        guard let phase else { throw IsiXPluginError.invalidROI("No ROI to measure.") }
+        let viewer = try openViewer()
+        let images = (viewer.pixList(phase).map { Array($0) } ?? []).compactMap { $0 as? DCMPix }
+        let spacing = IsiXVolume.sliceSpacing(of: images.map(Self.geometry(of:)))
+        var statistics = VoxelStatistics()
+        let slices = bySlice.keys.sorted()
+        for (done, slice) in slices.enumerated() {
+            if Task.isCancelled || job.isCancelled() { throw CancellationError() }
+            let pix = try locate(slice: slice, phase: phase).pix
+            var union = ROIPixelUnion(width: Int(pix.pwidth), height: Int(pix.pheight))
+            for roi in bySlice[slice] ?? [] {
+                var count = 0
+                var locations: UnsafeMutablePointer<Float>?
+                let values = pix.getROIValue(&count, roi, &locations)
+                defer {
+                    free(values)
+                    free(locations)
+                }
+                if let values, let locations { union.add(values: values, locations: locations, count: count) }
+            }
+            union.drain(into: &statistics, voxelVolumeMm3: abs(pix.pixelSpacingX * pix.pixelSpacingY) * spacing)
+            job.report(Double(done + 1) / Double(slices.count))
+            await Task.yield()
+        }
+        return Self.pluginStatistics(statistics)
+    }
+
+    func volumeStatistics(ofLabel label: Int, inMaskLayer id: IsiXMaskLayerID,
+                          progress: IsiXTaskProgress?) async throws -> IsiXVolumeStatistics {
+        let job = MaskJobProgress(progress)
+        let viewer = try await loadedViewer(job)
+        guard let layer = ViewerMaskLayers.existing(for: viewer)?.hostLayer(id.rawValue) else { throw IsiXPluginError.maskLayerNotFound }
+        let labels = layer.volume
+        guard label <= labels.storage.maximumLabel else {
+            throw IsiXPluginError.invalidValue("Label \(label) is beyond the layer's labels of \(labels.bytesPerLabel * 8) bits.")
+        }
+        let borrowed = try borrow(phase: layer.key.phase, of: viewer)
+        let sources = borrowed.values
+        guard borrowed.columns == labels.columns, borrowed.rows == labels.rows, sources.images.count == labels.slices else {
+            throw IsiXPluginError.dimensionMismatch
+        }
+        let spacing = IsiXVolume.sliceSpacing(of: borrowed.geometries)
+        let voxelVolumes = borrowed.images.map { abs($0.pixelSpacingX * $0.pixelSpacingY) * spacing }
+        let statistics = try await offMain(borrowed, in: viewer, job) { isCancelled, report in
+            try MaskLabelStatistics.measure(label: label, in: labels, voxelVolumesMm3: voxelVolumes, values: { sources.images[$0] },
+                                            isCancelled: isCancelled, report: report)
+        }
+        return Self.pluginStatistics(statistics)
     }
 }

@@ -104,7 +104,9 @@ final class IsiXLegacyState {
         if invocation != nil {
             if failure == nil { failure = error }
         } else {
-            NSLog("%@: %@", context?.info.name ?? "IsiX legacy plugin", (error as? LocalizedError)?.errorDescription ?? "\(error)")
+            // The log names the error by its case, not by the sentence shown
+            // to the user, which is in the user's language.
+            NSLog("%@: %@", context?.info.name ?? "IsiX legacy plugin", String(reflecting: error))
         }
     }
 

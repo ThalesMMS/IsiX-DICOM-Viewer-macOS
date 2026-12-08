@@ -57,6 +57,7 @@ func hostRGBTable(_ level: Float, _ width: Float, _ table: UnsafeMutablePointer<
 driver = r'''
 import Foundation
 import Metal
+import IsiXImaging
 
 @main struct Check {
     static func main() throws {
@@ -345,9 +346,20 @@ import Metal
         filtered["convolutionKernel"] = ([Float(2)] + Array(repeating: Float(0), count: 24)).withUnsafeBytes { Data($0) }
         filtered["convolutionNormalization"] = 1
         _ = try reuse(PlanarFrame(filtered), after: original, image: false, table: true)
-        let slab = payload(color: false, nearest: false)
+        // A thick slab arrives as the bridge reduces it, the module's reduction of
+        // the slices: other samples, so another upload.
+        let mirrored = Array(values.reversed())
+        let reduced = values.withUnsafeBufferPointer { first in mirrored.withUnsafeBufferPointer { second in
+            ThickSlabReduction.slab(of: first.baseAddress!, count: w*h, slices: [second.baseAddress!],
+                                    mode: ThickSlabReduction.maximum, workers: 3) as Data
+        } }
+        precondition(reduced != floats, "the slab of two slices is the first slice")
+        let slab = payload(color: false, nearest: false); slab["pixels"] = reduced
+        let slabTextures = try reuse(PlanarFrame(slab), after: original, image: false, table: true)
+        // The keys of the renderer's former slab stage are ignored: the samples
+        // are already the slab, and are not reduced again.
         slab["slabMode"] = 2; slab["slabCount"] = 2; slab["slabSlices"] = Data(count: w*h*4)
-        _ = try reuse(PlanarFrame(slab), after: original, image: false, table: true)
+        _ = try reuse(PlanarFrame(slab), after: slabTextures, image: true, table: true)
         let colour = payload(color: true, nearest: false); colour["hostBytes"] = Data(argb)
         colour["colourTable"] = Data((0..<1024).map { UInt8($0 % 256) })
         let colourTextures = try PlanarTextures(PlanarFrame(colour), reusing: nil, device: device)
@@ -391,17 +403,19 @@ import Metal
 with tempfile.TemporaryDirectory(prefix='horos-planar-metal-') as temporary:
     work = Path(temporary)
     (work/'Check.swift').write_text(driver)
+    import sys
+    sys.path.insert(0, str(root/'tests'))
+    from isix_modules import module_flags
+    # The driver reduces a thick slab as the bridge does, with IsiXImaging's reduction.
+    imaging = module_flags('IsiXImaging', work/'modules')
     if host_rule:
         (work/'HostRGB.c').write_text(host_rule)
         (work/'HostRGB.h').write_text('void hostRGBTable(float level, float width, unsigned char *table);\n')
         subprocess.run(['xcrun','clang','-O0','-c',str(work/'HostRGB.c'),'-o',str(work/'HostRGB.o')],check=True)
-        host = [str(work/'HostRGB.o'),'-import-objc-header',str(work/'HostRGB.h')]
+        host = [str(work/'HostRGB.o'),'-import-objc-header',str(work/'HostRGB.h'), *imaging]
     else:
-        import sys
-        sys.path.insert(0, str(root/'tests'))
-        from isix_modules import module_flags
         (work/'HostRGB.swift').write_text(HOST_SWIFT)
-        host = [str(work/'HostRGB.swift'), *module_flags('IsiXImaging', work/'modules')]
+        host = [str(work/'HostRGB.swift'), *imaging]
     sources = ['VolumeAllocation.swift', 'VolumeSession.swift', 'MPRMetalReslicer.swift',
                'MetalPerformanceTrace.swift', 'MetalComputePipelineCache.swift', 'Metal4ComputeSubmitter.swift']
     subprocess.run(['xcrun','swiftc','-parse-as-library',*[str(root/'Horos/Sources'/name) for name in sources],

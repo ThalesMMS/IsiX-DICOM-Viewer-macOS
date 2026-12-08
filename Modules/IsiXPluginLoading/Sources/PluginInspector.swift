@@ -44,6 +44,9 @@ public enum PluginDiagnostic: Sendable, Equatable {
     case embedsKitCopy
     case unreadableExecutable
     case architectureMismatch(found: [String], required: String)
+    /// The application runs as x86_64 under Rosetta, and the plugin has code
+    /// for Apple silicon: opened natively, the application would load it.
+    case nativeCodeUnderRosetta(found: [String])
     case notLoadableExecutable
     case legacyDependency(frameworks: [String])
     case kitNotLinked
@@ -88,8 +91,14 @@ public enum PluginDiagnostic: Sendable, Equatable {
             return "The bundle carries its own copy of \(PluginContract.kitFrameworkName).framework. A plugin links the copy the application provides; rebuild it without embedding the framework."
         case .unreadableExecutable:
             return "The bundle's executable is not a readable Mach-O file."
+        case .architectureMismatch(let found, let required)
+            where required == "x86_64" && !found.isEmpty && found.allSatisfy({ $0.hasPrefix("arm64") }):
+            // Code for Apple silicon alone may have no x86_64 build at all (MLX, for one, runs only there).
+            return "The plugin is built for \(found.joined(separator: ", ")), for Macs with Apple silicon; this application runs as x86_64. Obtain a plugin built for x86_64, if its author makes one."
         case .architectureMismatch(let found, let required):
             return "The plugin is built for \(found.isEmpty ? "no known architecture" : found.joined(separator: ", ")); this application runs as \(required). Obtain a plugin built for \(required)."
+        case .nativeCodeUnderRosetta(let found):
+            return "The plugin is built for \(found.joined(separator: ", ")); this application runs as x86_64 under Rosetta. Quit it, turn off \u{201C}Open using Rosetta\u{201D} in its Get Info window in the Finder, and open it again."
         case .notLoadableExecutable:
             return "The bundle's executable is an application, not a loadable bundle or library."
         case .legacyDependency(let frameworks):
@@ -139,15 +148,19 @@ public struct PluginInspection: Sendable, Equatable {
 public struct PluginInspector: Sendable {
     public var supportedAPIVersions: ClosedRange<Int>
     public var hostArchitecture: String
+    /// Whether the process runs translated by Rosetta, on a Mac with Apple silicon.
+    public var hostIsTranslated: Bool
     public var runningSystem: OperatingSystemVersion
     public var knownCapabilities: Set<String>
 
     public init(supportedAPIVersions: ClosedRange<Int> = PluginContract.supportedAPIVersions,
                 hostArchitecture: String = MachOImage.hostArchitecture,
+                hostIsTranslated: Bool = MachOImage.hostIsTranslated,
                 runningSystem: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
                 knownCapabilities: Set<String> = PluginContract.knownCapabilities) {
         self.supportedAPIVersions = supportedAPIVersions
         self.hostArchitecture = hostArchitecture
+        self.hostIsTranslated = hostIsTranslated
         self.runningSystem = runningSystem
         self.knownCapabilities = knownCapabilities
     }
@@ -305,7 +318,11 @@ public struct PluginInspector: Sendable {
             return
         }
         guard let slice = image.slice(for: hostArchitecture) else {
-            diagnostics.append(.architectureMismatch(found: image.architectures, required: hostArchitecture))
+            if hostIsTranslated, image.architectures.contains(where: { $0.hasPrefix("arm64") }) {
+                diagnostics.append(.nativeCodeUnderRosetta(found: image.architectures))
+            } else {
+                diagnostics.append(.architectureMismatch(found: image.architectures, required: hostArchitecture))
+            }
             return
         }
         switch slice.fileType {

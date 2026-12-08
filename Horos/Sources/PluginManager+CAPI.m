@@ -118,13 +118,13 @@ NSComparisonResult PluginManagerCAPICompareVersions(id left, id right)
     return HorosComparePluginVersions(left, right);
 }
 
+// Both channels load a bundle here. Which bundles reach this call is decided
+// before it: in the App Store build only the version 1 loader calls it, after
+// the rule of that channel let the bundle through (a plugin inside the
+// application's own package), and the loader of the former API is compiled out.
 BOOL PluginManagerCAPILoadBundle(NSBundle *bundle, NSError **error)
 {
-    #ifdef MACAPPSTORE
-    return NO;
-#else
     return [bundle loadAndReturnError:error];
-#endif
 }
 
 BOOL PluginManagerCAPIPreflightBundle(NSBundle *bundle, NSError **error)

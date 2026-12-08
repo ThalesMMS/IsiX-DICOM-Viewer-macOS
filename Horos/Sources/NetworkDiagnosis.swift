@@ -56,40 +56,62 @@ public final class NetworkDiagnosis: NSObject {
         }
     }
 
+    /// The catalogs of the log: English, the same text on every machine. The
+    /// sentences the user reads come from the app's catalogs, in their
+    /// language. A process without an English catalog, as a tool built from
+    /// this file alone, reads the sentences as written.
+    static let english = Bundle.main.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:)) ?? .main
+
+    /// What the translators are told of each sentence.
+    private static let translatorComment = "why a DICOM node could not be reached, in the notice of the failure"
+
     /// The sentence for one `connect()` outcome. `code` is `errno`, or 0 when
     /// the connection succeeded, or -1 when it timed out.
     @objc(explanationForErrno:host:port:isLocalNetwork:)
     public static func explanation(forErrno code: Int32, host: String, port: Int,
                                    isLocalNetwork: Bool) -> String {
+        explanation(forErrno: code, host: host, port: port, isLocalNetwork: isLocalNetwork, in: english)
+    }
+
+    /// The same sentence, in the language of the catalogs of `bundle`. The
+    /// host, the port and the system's own message stay as they are.
+    static func explanation(forErrno code: Int32, host: String, port: Int, isLocalNetwork: Bool,
+                            in bundle: Bundle) -> String {
         let where_ = "\(host):\(port)"
+        let comment = translatorComment
         let localNetworkAdvice = isLocalNetwork
-            ? " On macOS Sequoia and later an application must be granted Local Network access"
+            ? " " + NSLocalizedString("On macOS Sequoia and later an application must be granted Local Network access"
                 + " before it can reach another machine on the LAN; if it has been denied, the"
                 + " connection fails exactly like this. System Settings ▸ Privacy & Security ▸"
-                + " Local Network."
+                + " Local Network.", bundle: bundle, comment: comment)
             : ""
 
         switch code {
         case 0:
-            return "The port at \(where_) accepted a diagnostic TCP connection. "
-                + "This confirms TCP reachability only; it does not establish why the DICOM operation failed."
+            return String(format: NSLocalizedString("The port at %@ accepted a diagnostic TCP connection. "
+                + "This confirms TCP reachability only; it does not establish why the DICOM operation failed.",
+                bundle: bundle, comment: comment), where_)
         case ECONNREFUSED:
-            return "Nothing is listening on port \(port) at \(host). The host answered - it "
+            return String(format: NSLocalizedString("Nothing is listening on port %ld at %@. The host answered - it "
                 + "refused the connection - so this is the port or the node being down, not a "
-                + "network permission."
+                + "network permission.", bundle: bundle, comment: comment), port, host)
         case EHOSTUNREACH, ENETUNREACH, EHOSTDOWN, ENETDOWN:
-            return "There is no route to \(host)." + localNetworkAdvice
+            return String(format: NSLocalizedString("There is no route to %@.", bundle: bundle, comment: comment), host)
+                + localNetworkAdvice
         case -1, ETIMEDOUT:
-            return "No answer from \(where_) within the time allowed. Something is dropping the "
-                + "packets - a firewall, or a host that is not there." + localNetworkAdvice
+            return String(format: NSLocalizedString("No answer from %@ within the time allowed. Something is dropping the "
+                + "packets - a firewall, or a host that is not there.", bundle: bundle, comment: comment), where_)
+                + localNetworkAdvice
         case EACCES, EPERM:
-            return "The system refused to let this application connect to \(where_)."
+            return String(format: NSLocalizedString("The system refused to let this application connect to %@.",
+                                                    bundle: bundle, comment: comment), where_)
                 + (isLocalNetwork ? localNetworkAdvice : "")
         case EAI_NONAME_CODE:
-            return "The name \(host) could not be resolved. Check the spelling, or use the "
-                + "address."
+            return String(format: NSLocalizedString("The name %@ could not be resolved. Check the spelling, or use the "
+                + "address.", bundle: bundle, comment: comment), host)
         default:
-            return "The connection to \(where_) failed: \(String(cString: strerror(code)))."
+            return String(format: NSLocalizedString("The connection to %@ failed: %@.", bundle: bundle, comment: comment),
+                          where_, String(cString: strerror(code)))
                 + localNetworkAdvice
         }
     }
@@ -180,44 +202,88 @@ public final class NetworkDiagnosis: NSObject {
     }
 
     /// Classify only evidence in the original protocol condition. A later TCP
-    /// probe cannot establish certificate validity or an A-ASSOCIATE-RJ.
-    static func protocolExplanation(_ condition: String) -> String? {
+    /// probe cannot establish certificate validity or an A-ASSOCIATE-RJ. The
+    /// sentence is in the language of the catalogs of `bundle`.
+    static func protocolExplanation(_ condition: String, in bundle: Bundle = english) -> String? {
         let text = condition.lowercased()
+        let comment = translatorComment
         if text.contains("certificate verify failed") {
-            return "TLS certificate verification failed. Check the peer certificate, its validity and the configured trust policy."
+            return NSLocalizedString("TLS certificate verification failed. Check the peer certificate, its validity and the configured trust policy.",
+                                     bundle: bundle, comment: comment)
         }
         if text.contains("secure transport layer") || text.contains("tls handshake") {
-            return "The TLS connection failed. Check the configured TLS protocol, cipher suites and certificate settings."
+            return NSLocalizedString("The TLS connection failed. Check the configured TLS protocol, cipher suites and certificate settings.",
+                                     bundle: bundle, comment: comment)
         }
         // In the vendored DUL state machine, state 5 waits for association
         // response and event 17 is ARTIM_TIMER_EXPIRED (dulfsm.h).
         let associationTimer = text.contains("0006:0303") && text.contains("state 5 event 17")
         if associationTimer || text.contains("network read timeout") || text.contains("timeout in non-blocking mode") {
-            return "The peer did not complete the DICOM exchange before the timeout. Check the peer service and the configured DICOM timeout; no association rejection was confirmed."
+            return NSLocalizedString("The peer did not complete the DICOM exchange before the timeout. Check the peer service and the configured DICOM timeout; no association rejection was confirmed.",
+                                     bundle: bundle, comment: comment)
         }
         if text.contains("association rejected") {
-            return "The peer rejected the DICOM association. Check the called and calling AE titles and the peer's association policy."
+            return NSLocalizedString("The peer rejected the DICOM association. Check the called and calling AE titles and the peer's association policy.",
+                                     bundle: bundle, comment: comment)
         }
         return nil
+    }
+
+    /// The reason the notice of a failed retrieve (C-GET, C-MOVE) gives, in
+    /// the language of the catalogs of `bundle`: what the condition means
+    /// when it names the cause, and otherwise the toolkit's condition inside a
+    /// sentence of that language. No TCP probe: the association was made.
+    static func retrieveExplanation(_ condition: String, in bundle: Bundle = english) -> String {
+        if let reason = protocolExplanation(condition, in: bundle) {
+            return reason
+        }
+        let comment = "why a retrieve from a DICOM node failed, in the notice of the failure"
+        if condition.lowercased().contains("peer aborted") {
+            return NSLocalizedString("The peer aborted the DICOM association or closed the connection. Check the peer service and its log.",
+                                     bundle: bundle, comment: comment)
+        }
+        return String(format: NSLocalizedString("The DICOM exchange with the node failed: %@", bundle: bundle, comment: comment),
+                      condition)
     }
 
     /// Preserve the original condition. Probe only when it does not already
     /// identify a protocol failure, and avoid replacing it with a later result.
     @objc(explainFailureToHost:port:condition:)
     public static func explainFailure(toHost host: String, port: Int, condition: String?) -> String {
-        let flattened = (condition ?? "")
+        diagnoseFailure(toHost: host, port: port, condition: condition).sentence
+    }
+
+    /// The same sentence, with what the TCP probe gave when the condition did
+    /// not say the cause and the probe was made: 0, an errno, -1 for no
+    /// answer in time, `EAI_NONAME_CODE` for a name that does not resolve.
+    /// `localizedSentence` says it in the user's language, for the notice;
+    /// `sentence`, in English, is the log's.
+    static func diagnoseFailure(toHost host: String, port: Int, condition: String?)
+        -> (sentence: String, localizedSentence: String, connectError: Int32?) {
+        let lines = (condition ?? "")
             .split(whereSeparator: { $0.isNewline })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-            .joined(separator: "; ")
-        let sentence: String
+        let flattened = lines.joined(separator: "; ")
+        // The error a connection that does not block leaves while it is being
+        // made is read where the connection failed: under a sentence that says
+        // how it ended, it would say a connection in progress.
+        let inProgress = ": " + String(cString: strerror(EINPROGRESS)).lowercased()
+        let told = lines.filter { !$0.lowercased().hasSuffix(inProgress) }.joined(separator: "; ")
+        let sentence: String, localized: String
+        var connectError: Int32?
         if let protocolReason = protocolExplanation(flattened) {
             sentence = protocolReason
+            localized = protocolExplanation(flattened, in: .main) ?? protocolReason
         } else {
             let code = probe(host: host, port: port, timeout: 2)
             let local = isLocalNetworkAddress(firstAddress(ofHost: host, port: port) ?? host)
             sentence = explanation(forErrno: code, host: host, port: port, isLocalNetwork: local)
+            localized = explanation(forErrno: code, host: host, port: port, isLocalNetwork: local, in: .main)
+            connectError = code
         }
-        return flattened.isEmpty ? sentence : sentence + " (\(flattened))"
+        // The condition is the toolkit's, as it is in both.
+        let toolkit = told.isEmpty ? "" : " (\(told))"
+        return (sentence + toolkit, localized + toolkit, connectError)
     }
 }

@@ -68,6 +68,13 @@ public struct MachOImage: Sendable, Equatable {
         #endif
     }
 
+    /// Whether the running process is x86_64 code translated by Rosetta.
+    public static var hostIsTranslated: Bool {
+        var translated: Int32 = 0
+        var length = MemoryLayout<Int32>.size
+        return sysctlbyname("sysctl.proc_translated", &translated, &length, nil, 0) == 0 && translated == 1
+    }
+
     public static func versionString(_ version: OperatingSystemVersion) -> String {
         "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
     }

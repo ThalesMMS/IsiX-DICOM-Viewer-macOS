@@ -351,3 +351,42 @@ public enum ModalityWorklistRefresh {
         return choices.first { $0 >= minutes } ?? choices[choices.count - 1]
     }
 }
+
+/// What the status line of the Modality Worklist window says of a node that
+/// did not answer. The line is one row of the window's width: the reason of
+/// a node that could not be reached is a diagnosis of several sentences,
+/// whose first says what was found and the others what it means, and the
+/// whole of it ran past the window's edge. The line keeps the first sentence;
+/// the tooltip and the log keep the whole reason.
+public enum ModalityWorklistStatus {
+    /// Marks that end a sentence where they stand: the full stops and the
+    /// question and exclamation marks of Chinese and Japanese, the danda of
+    /// Hindi, and the full stop of Urdu.
+    private static let closingMarks: Set<Character> = ["。", "！", "？", "।", "॥", "۔"]
+    /// Marks that end a sentence when a space or the end of the text follows
+    /// them, so that the dots of an address (127.0.0.1), a name or a number
+    /// do not: the Latin full stop, question and exclamation marks, the
+    /// ellipsis, and the Arabic question mark.
+    private static let closingBeforeSpace: Set<Character> = [".", "?", "!", "…", "؟"]
+    /// What may close a quotation or a parenthesis right after the mark.
+    private static let closers: Set<Character> = [")", "\"", "'", "”", "’", "»", "」", "』", "）"]
+
+    /// The first sentence of `text`, its closing mark included, without the
+    /// spaces around it; the whole text when it is one sentence.
+    public static func firstSentence(of text: String) -> String {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let mark = text[index]
+            var end = text.index(after: index)
+            if closingMarks.contains(mark) || closingBeforeSpace.contains(mark) {
+                while end < text.endIndex, closers.contains(text[end]) { end = text.index(after: end) }
+                if closingMarks.contains(mark) || end == text.endIndex || text[end].isWhitespace {
+                    return String(text[..<end])
+                }
+            }
+            index = text.index(after: index)
+        }
+        return text
+    }
+}

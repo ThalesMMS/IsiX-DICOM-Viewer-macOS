@@ -139,4 +139,30 @@ import Testing
         #expect(!SeriesListDock.syncsScrolling(preference: true, commandDown: true))
         #expect(SeriesListDock.syncsScrolling(preference: false, commandDown: true))
     }
+
+    @Test func aHiddenListStillMarksTheStudiesOfTheWindows() {
+        var asked = 0
+        let shown = { () -> Bool in asked += 1; return true }
+        let hidden = { () -> Bool in asked += 1; return false }
+        #expect(SeriesListDock.build(windowVisible: true, windowClosing: false, listVisible: shown) == .cellsAndMarks)
+        // No cell of a hidden list is made; the windows are marked all the same.
+        #expect(SeriesListDock.build(windowVisible: true, windowClosing: false, listVisible: hidden) == .marks)
+        #expect(asked == 2)
+        // A window off screen, or one that closes, does nothing and is not asked about its list.
+        #expect(SeriesListDock.build(windowVisible: false, windowClosing: false, listVisible: shown) == .nothing)
+        #expect(SeriesListDock.build(windowVisible: true, windowClosing: true, listVisible: hidden) == .nothing)
+        #expect(SeriesListDock.build(windowVisible: false, windowClosing: true, listVisible: shown) == .nothing)
+        #expect(asked == 2)
+    }
+
+    @Test func theWindowsLeftByAClosedOneAreMarkedApartOnlyWhenNoneBuilds() {
+        // A window on screen builds its list again, which marks them all.
+        #expect(!SeriesListDock.marksApartAfterClosing(remainingWindowsVisible: [true]))
+        #expect(!SeriesListDock.marksApartAfterClosing(remainingWindowsVisible: [false, true, false]))
+        // All in the Dock: no build, and the marks would keep the closed window.
+        #expect(SeriesListDock.marksApartAfterClosing(remainingWindowsVisible: [false]))
+        #expect(SeriesListDock.marksApartAfterClosing(remainingWindowsVisible: [false, false]))
+        // The last window closed, or they all close: nothing is left to mark.
+        #expect(!SeriesListDock.marksApartAfterClosing(remainingWindowsVisible: [Bool]()))
+    }
 }

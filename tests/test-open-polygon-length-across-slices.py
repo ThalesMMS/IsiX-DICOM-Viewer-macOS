@@ -73,6 +73,28 @@ else:
         if argument not in click.group(1):
             failures.append('addsVertexOverLast is asked without `%s`' % argument)
 
+# A vertex repeated over the last one cannot be smoothed: the outline is then
+# its points, with no segment known for them, and a point added on the outline
+# goes in with the slice on screen, so that the slices stay one per point.
+geometry = (root / 'Horos/Sources/ROI+Geometry.swift').read_text()
+spline = body(geometry, 'public func splinePoints(_ scale: Float, correspondingSegmentArray: '
+                        'AutoreleasingUnsafeMutablePointer<NSMutableArray?>?) -> NSMutableArray!')
+unsmoothed, segments = spline.find('if newPoints.count == 0 { return self.points }'), spline.find('correspondingSegmentArray.pointee = segments')
+if not 0 <= unsmoothed < segments:
+    failures.append('an outline that cannot be smoothed is given back with a list of segments')
+add = body(interaction, 'public func addPointUnderMouse(_ pt: NSPoint, scale: Float)')
+for needed, what in (
+        ('ROIOutlineInsertion.segmentsTested(outline: count, smoothed: segments != nil, closed: _type != .tOPolygon)',
+         'a click is not tested against the segments the outline has, smoothed or not'),
+        ('let at = ROIOutlineInsertion.index(tested: i, segments: segments, vertices: _points.count)',
+         'a point is added on the outline at a place other than after the segment clicked'),
+        ('_zPositions.insert(NSNumber(value: Int32(view?.curImage ?? 0)), at: at)', 'a point added on the outline has no slice'),
+):
+    if needed not in add:
+        failures.append(what)
+if not 0 <= add.find('_zPositions.insert(') < add.find('_points.insert(MyPoint(point: pt), at: at)'):
+    failures.append('the slice of a point added on the outline is not kept with the point')
+
 # The open polygon's ToolMode (DCMView.h).
 tool_modes = (root / 'Horos/Sources/DCMView.h').read_bytes().decode('latin1')
 if not re.search(r'\btOPolygon\s*,\s*//\s*10\b', tool_modes):

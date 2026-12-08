@@ -155,10 +155,15 @@ public struct IsiXDerivedSeriesRequest: Sendable, Equatable {
 public final class IsiXDatabase {
     let host: any IsiXHostBackend
     let capabilities: Set<IsiXCapability>
+    /// The plugin's registrations, which a viewer this database opens for the
+    /// plugin carries as one its context gives it: the plugin draws over it
+    /// at once, without asking the context for the viewer again.
+    let registry: ObservationRegistry?
 
-    init(host: any IsiXHostBackend, capabilities: Set<IsiXCapability>) {
+    init(host: any IsiXHostBackend, capabilities: Set<IsiXCapability>, registry: ObservationRegistry?) {
         self.host = host
         self.capabilities = capabilities
+        self.registry = registry
     }
 
     func require(_ capability: IsiXCapability) throws {
@@ -179,6 +184,63 @@ public final class IsiXDatabase {
     public func series(inStudy studyInstanceUID: String) async throws -> [IsiXSeries] {
         try require(.databaseRead)
         return try await host.series(inStudy: studyInstanceUID)
+    }
+
+    /// The segmentation series (Label Map and Segmentation Storage) of the
+    /// study of `seriesInstanceUID` that reference that series, read from
+    /// their headers without their pixels. Needs the `database.read` and
+    /// `dicom.seg` capabilities; throws `notFound` for an unknown series.
+    public func segmentations(forSeries seriesInstanceUID: String) async throws -> [IsiXSegmentationSummary] {
+        try require(.databaseRead)
+        try require(.dicomSEG)
+        guard Self.isValidUID(seriesInstanceUID) else { throw IsiXPluginError.invalidValue("Not a series instance UID.") }
+        return try await host.segmentations(forSeries: seriesInstanceUID)
+    }
+
+    /// The segmentation series `seriesInstanceUID` as mask layer drafts for
+    /// the images of `ontoSeries` at `phase`, ready for
+    /// `IsiXViewer.addMaskLayer(_:)` in a viewer that shows that series. Each
+    /// frame is laid on the image it names or, without one the series
+    /// holds, on the image at its position. A label map gives one draft
+    /// whose labels keep their values. BINARY and FRACTIONAL segments are
+    /// valued by their numbers, a fractional voxel counting from half the
+    /// maximum value; segments that overlap go to further drafts, four at
+    /// most, the last one taking the rest over what it holds.
+    ///
+    /// Needs the `database.read` and `dicom.seg` capabilities, and a viewer
+    /// that shows `ontoSeries`. Decodes off the main actor, reporting to
+    /// `progress` and stopping with `CancellationError` when it is
+    /// cancelled. Throws `notFound` for an unknown series or no viewer
+    /// showing `ontoSeries`, `phaseOutOfRange`, and `dimensionMismatch` when
+    /// the frames do not have the images' size or lie off their places.
+    public func readSegmentation(seriesInstanceUID: String, ontoSeries: String, phase: Int = 0,
+                                 progress: IsiXTaskProgress? = nil) async throws -> [IsiXMaskLayerDraft] {
+        try require(.databaseRead)
+        try require(.dicomSEG)
+        guard Self.isValidUID(seriesInstanceUID), Self.isValidUID(ontoSeries) else {
+            throw IsiXPluginError.invalidValue("Not a series instance UID.")
+        }
+        guard phase >= 0 else { throw IsiXPluginError.phaseOutOfRange(phase) }
+        return try await host.readSegmentation(seriesInstanceUID: seriesInstanceUID, ontoSeries: ontoSeries,
+                                               phase: phase, progress: progress)
+    }
+
+    /// What `readSegmentation(seriesInstanceUID:ontoSeries:phase:progress:)`
+    /// returns, and whether it is all of the series: `isIncomplete` is true
+    /// when segments that overlap needed more than four drafts, so that the
+    /// last one holds the rest laid over what it had and segments were left
+    /// out where they overlap. Needs, checks and throws what
+    /// `readSegmentation` does.
+    public func readSegmentationResult(seriesInstanceUID: String, ontoSeries: String, phase: Int = 0,
+                                       progress: IsiXTaskProgress? = nil) async throws -> IsiXSegmentationReadResult {
+        try require(.databaseRead)
+        try require(.dicomSEG)
+        guard Self.isValidUID(seriesInstanceUID), Self.isValidUID(ontoSeries) else {
+            throw IsiXPluginError.invalidValue("Not a series instance UID.")
+        }
+        guard phase >= 0 else { throw IsiXPluginError.phaseOutOfRange(phase) }
+        return try await host.readSegmentationResult(seriesInstanceUID: seriesInstanceUID, ontoSeries: ontoSeries,
+                                                     phase: phase, progress: progress)
     }
 
     /// Writes the images as a new series of secondary capture DICOM files of

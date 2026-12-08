@@ -41,11 +41,20 @@ public final class IsiXPluginContext {
     // MARK: commands
 
     /// Adds a menu command. The host shows it in the menu its placement
-    /// names and calls `handler` on the main actor when the user picks it.
-    /// The Report menu needs the `report` capability.
+    /// names and calls `handler` on the main actor when the user picks it,
+    /// from the menu or with the command's keyboard shortcut.
+    /// The Report menu needs the `report` capability, and a suggested
+    /// shortcut the `command.shortcut` capability. A shortcut needs a key of
+    /// one character that is not a space, or the command is invalid.
     public func register(_ command: IsiXCommand, handler: @escaping @MainActor (IsiXCommandInvocation) throws -> Void) throws {
         try requireActive()
         if command.placement == .report { try requireCapability(.report) }
+        if let shortcut = command.shortcut {
+            try requireCapability(.commandShortcut)
+            guard shortcut.key.count == 1, shortcut.key.allSatisfy({ !$0.isWhitespace && !$0.isNewline }) else {
+                throw IsiXPluginError.invalidCommand(command.id)
+            }
+        }
         guard !command.id.isEmpty, !command.title.trimmingCharacters(in: .whitespaces).isEmpty else {
             throw IsiXPluginError.invalidCommand(command.id)
         }
@@ -109,21 +118,28 @@ public final class IsiXPluginContext {
             || info.capabilities.contains(.databaseWrite) else {
             throw IsiXPluginError.capabilityNotDeclared(.databaseRead)
         }
-        return IsiXDatabase(host: host, capabilities: info.capabilities)
+        return IsiXDatabase(host: host, capabilities: info.capabilities, registry: observations)
     }
 
     // MARK: tasks
 
     /// Runs `operation` outside the main actor. It is cancelled when the
-    /// plugin is deactivated; it should check `Task.isCancelled` or
-    /// `progress.isCancelled` and return.
+    /// plugin is deactivated, or by the user in the application's Activity
+    /// panel, which lists the task by `name` with what `progress` reports;
+    /// it should check `Task.isCancelled` or `progress.isCancelled` and
+    /// return.
     @discardableResult
     public func startTask(named name: String, _ operation: @escaping @Sendable (IsiXTaskProgress) async throws -> Void) throws -> IsiXTask {
         try requireActive()
-        let task = IsiXTask(name: name, progress: IsiXTaskProgress())
+        let task = IsiXTask(name: name, progress: IsiXTaskProgress(allowsIndeterminateReports: info.capabilities.contains(.taskIndeterminate)))
         tasks[ObjectIdentifier(task)] = task
+        // The host is told of the end whatever became of the context in the
+        // meantime: a task cancelled by a deactivation still leaves its list.
+        let host = self.host, info = self.info
+        host.taskDidStart(task, of: info)
         task.start(operation) { [weak self] finished in
             self?.tasks[ObjectIdentifier(finished)] = nil
+            host.taskDidFinish(finished, of: info)
         }
         return task
     }

@@ -82,6 +82,34 @@ public final class IncomingImportGate: NSObject, @unchecked Sendable {
         return stopped
     }
 
+    /// Whether an import is inside now, for what should not begin while one
+    /// is: the answer may be old as soon as it is given.
+    public var isImporting: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return !admitted.isEmpty
+    }
+
+    /// Refuses every import from now on if none is inside, and says whether
+    /// it did: for an exit that cuts no import short. It waits for this to
+    /// answer yes, and no import can begin between the answer and the exit.
+    /// Yes too when the gate is already stopped and empty.
+    public func stopWhenIdle() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard admitted.isEmpty else { return false }
+        stopped = true
+        return true
+    }
+
+    /// Admits imports again, for an exit that stopped the gate ahead of
+    /// quitting and then did not quit.
+    public func reopen() {
+        condition.lock()
+        defer { condition.unlock() }
+        stopped = false
+    }
+
     /// Refuses every import from now on and cancels those under way.
     @objc public func stop() {
         condition.lock()

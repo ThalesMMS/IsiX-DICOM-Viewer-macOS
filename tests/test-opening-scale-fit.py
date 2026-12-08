@@ -566,7 +566,8 @@ with tempfile.TemporaryDirectory(prefix='horos-opening-fit-') as temp:
     include=['-I',str(folder),'-I',str(root/'Horos/Sources')]
     subprocess.run(['xcrun','clang','-c',*include,'-Wno-deprecated-declarations',str(folder/'check.m'),'-o',str(folder/'check.o')],check=True)
     subprocess.run(['xcrun','clang','-c','-fobjc-arc',*include,str(root/'Horos/Sources/HorosObjCException.m'),'-o',str(folder/'HorosObjCException.o')],check=True)
-    modules = isix_modules.module_flags('IsiXPreferences', folder/'modules')
+    modules = isix_modules.module_flags('IsiXImaging', folder/'modules')
+    modules += [flag for flag in isix_modules.module_flags('IsiXPreferences', folder/'modules') if flag not in modules]
     subprocess.run(['xcrun','swiftc','-parse-as-library',*include,*modules,'-import-objc-header',str(folder/'Harness.h'),*swift_sources,
                     str(folder/'check.o'),str(folder/'HorosObjCException.o'),'-framework','Cocoa','-o',str(folder/'check')],check=True)
     subprocess.run([str(folder/'check')],check=True)

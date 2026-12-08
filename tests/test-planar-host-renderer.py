@@ -13,6 +13,10 @@ draws with, at several sizes:
 - an unchanged picture stays presented without another GPU command; changed
   pixels, inversion, viewport or layer redraw it, as do clearing/invalidation;
 - offscreen captures leave the last picture's presentation intact;
+- label masks are laid over the finished picture, after the inversion, in
+  their palette's colours; a palette change uploads the palette alone and a
+  slice change the labels alone; without a mask the picture is unchanged,
+  byte for byte, and a mask of another size refuses its frame;
 - a closed or replaced volume session draws nothing, and a view without one
   (the MPR, orthogonal, endoscopy and preview views) still draws.
 """
@@ -114,6 +118,95 @@ import QuartzCore
             byteTexture.getBytes(buffer.baseAddress!, bytesPerRow:8, from:MTLRegionMake2D(0,0,8,5), mipmapLevel:0)
         }
         guard byteRead == byteValues else { fatalError("byte upload differs") }
+
+        // Label masks over the finished picture: label 0 leaves it, an opaque
+        // label replaces it, a half-transparent one blends over it, after the
+        // inversion; a palette change uploads the palette alone, another slice
+        // its labels alone; 16-bit labels reach the palette's later rows.
+        func maskPlanes(_ labels: [UInt16], wide: Bool = false, slice: Int = 0, revision: Int = 0, width: Int = 8,
+                        entries: [Int: [UInt8]]) -> PlanarMaskPlanes {
+            let bytes = wide ? labels.withUnsafeBytes { Data($0) } : Data(labels.map { UInt8($0) })
+            let rows = (entries.keys.max() ?? 0) / 256 + 1
+            var palette = [UInt8](repeating: 0, count: rows * 1024)
+            for (label, rgba) in entries { palette.replaceSubrange(label * 4 ..< label * 4 + 4, with: rgba) }
+            return PlanarMaskPlanes([PlanarMaskPlane(labels: bytes, bytesPerLabel: wide ? 2 : 1, width: width, height: 5,
+                                                     palette: Data(palette), paletteRows: rows, planeKey: "layer/0/\(slice)",
+                                                     paletteKey: "layer/\(revision)")])
+        }
+        func masked(_ planes: PlanarMaskPlanes) -> NSMutableDictionary {
+            let copy = payload.mutableCopy() as! NSMutableDictionary
+            copy["masks"] = planes
+            return copy
+        }
+        func expect(_ read: Data, over base: Data, _ colour: (Int) -> [UInt8]?, _ what: String) {
+            for pixel in 0..<40 {
+                let i = pixel * 4
+                guard let rgba = colour(pixel) else {
+                    guard read[i..<i+4] == base[i..<i+4] else { fatalError("\(what): pixel \(pixel) without a label changed") }
+                    continue
+                }
+                let alpha = Double(rgba[3]) / 255
+                // BGRA: byte k is the colour's channel 2 - k.
+                for k in 0..<3 {
+                    let blended = Double(rgba[2 - k]) * alpha + Double(base[i + k]) * (1 - alpha)
+                    guard abs(Double(read[i + k]) - blended) <= 1 else {
+                        fatalError("\(what): pixel \(pixel) byte \(k) is \(read[i + k]), not \(blended)")
+                    }
+                }
+                guard read[i + 3] == base[i + 3] else { fatalError("\(what): pixel \(pixel) lost the picture's alpha") }
+            }
+        }
+        let red: [UInt8] = [255, 0, 0, 255], halfBlue: [UInt8] = [0, 0, 255, 128], green: [UInt8] = [0, 255, 0, 255]
+        let labelled: [UInt16] = (0..<40).map { UInt16($0 % 3) }
+        let laid = masked(maskPlanes(labelled, entries: [1: red, 2: halfBlue]))
+        // Label 2 hidden: a new palette, the same labels.
+        let hidden = masked(maskPlanes(labelled, revision: 1, entries: [1: red]))
+        func checkMasks(on maskHost: PlanarHostRenderer) {
+            func picture(_ snapshot: NSDictionary, inverted: Bool = false) -> Data {
+                guard let read = maskHost.render(snapshot: snapshot, session: nil, width: 8, height: 5, inverted: inverted) else {
+                    fatalError("no masked picture: \(maskHost.failureReason ?? "")")
+                }
+                return read
+            }
+            let what = maskHost.backendName
+            let plain = picture(payload), plainInverted = picture(payload, inverted: true)
+            func shown(_ pixel: Int) -> [UInt8]? { [nil, red, halfBlue][pixel % 3] }
+            expect(picture(laid), over: plain, shown, "\(what) mask")
+            expect(picture(laid, inverted: true), over: plainInverted, shown, "\(what) mask over the inverted picture")
+            guard maskHost.maskPlaneUploads == 1, maskHost.maskPaletteUploads == 1 else {
+                fatalError("\(what): one mask uploaded \(maskHost.maskPlaneUploads) planes, \(maskHost.maskPaletteUploads) palettes")
+            }
+            expect(picture(hidden), over: plain, { $0 % 3 == 1 ? red : nil }, "\(what) label 2 hidden")
+            guard maskHost.maskPlaneUploads == 1, maskHost.maskPaletteUploads == 2 else { fatalError("\(what): a palette change uploaded labels") }
+            // The next slice: new labels, the same palette.
+            let nextSlice = masked(maskPlanes(labelled.map { $0 == 0 ? 1 : 0 }, slice: 1, revision: 1, entries: [1: red]))
+            expect(picture(nextSlice), over: plain, { $0 % 3 == 0 ? red : nil }, "\(what) next slice")
+            guard maskHost.maskPlaneUploads == 2, maskHost.maskPaletteUploads == 2 else { fatalError("\(what): a slice change uploaded a palette") }
+            // No mask: the picture as it was, byte for byte, and nothing uploaded.
+            guard picture(payload) == plain, maskHost.maskPlaneUploads == 2, maskHost.maskPaletteUploads == 2 else {
+                fatalError("\(what): a frame without a mask differs or uploaded one")
+            }
+            // 16 bits: label 300 is entry 44 of the palette's second row.
+            let wide = masked(maskPlanes(labelled.map { $0 == 1 ? 300 : 0 }, wide: true, slice: 2, entries: [300: green]))
+            expect(picture(wide), over: plain, { $0 % 3 == 1 ? green : nil }, "\(what) 16-bit labels")
+            // A mask of another size is refused with its frame.
+            guard maskHost.render(snapshot: masked(maskPlanes(Array(labelled.prefix(35)), slice: 3, width: 7, entries: [1: red])),
+                                  session: nil, width: 8, height: 5, inverted: false) == nil else {
+                fatalError("\(what): a mask of another size was drawn")
+            }
+        }
+        checkMasks(on: PlanarHostRenderer())
+        // The same over the Metal 4 pilot's picture, where the device has
+        // Metal 4. The preference is registered, never written.
+        UserDefaults.standard.register(defaults: ["HorosPlanarMetal4Pilot": true])
+        let pilotHost = PlanarHostRenderer()
+        guard pilotHost.render(snapshot: payload, session: nil, width: 8, height: 5, inverted: false) != nil else {
+            fatalError("no picture from the host asked for the pilot")
+        }
+        UserDefaults.standard.register(defaults: ["HorosPlanarMetal4Pilot": false])
+        if pilotHost.backendName == "Metal 4 pilot" { checkMasks(on: pilotHost) }
+        let maskBackends = pilotHost.backendName == "Metal 4 pilot" ? "Metal 3 and Metal 4" : "Metal 3"
+
         // Overlay redraws keep the picture, while presentation changes draw it.
         let layer = CAMetalLayer()
         layer.device = device; layer.pixelFormat = .bgra8Unorm; layer.drawableSize = CGSize(width: 64, height: 48)
@@ -130,6 +223,11 @@ import QuartzCore
         checkDraw(payload, layer, submitted:false)
         checkDraw(payload, layer, inverted:true)
         checkDraw(payload, layer, inverted:true, submitted:false)
+        // A mask laid, a label hidden: each draws once.
+        checkDraw(laid, layer, inverted:true)
+        checkDraw(laid, layer, inverted:true, submitted:false)
+        checkDraw(hidden, layer, inverted:true)
+        checkDraw(hidden, layer, inverted:true, submitted:false)
 
         // Pixel content changes even when the frame identity stays the same.
         let changed = payload.mutableCopy() as! NSMutableDictionary
@@ -181,7 +279,7 @@ import QuartzCore
             print("FAIL: a closed session still draws"); exit(1)
         }
         guard registry.openSessionCount == 0 else { print("FAIL: a session was left open"); exit(1) }
-        print("PASS: \(checked) pixels read back exact, presentation reuse, pixel/inversion/size/layer changes, capture isolation, clearing and sessions")
+        print("PASS: \(checked) pixels read back exact, presentation reuse, pixel/inversion/size/layer changes, capture isolation, label masks over \(maskBackends), clearing and sessions")
     }
 }
 '''

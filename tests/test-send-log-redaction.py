@@ -165,7 +165,7 @@ for case, title in (('store', 'DICOM Network Failure (STORE-SCU)'), ('secureStor
         failures.append('the failure of a send is no longer titled %r' % title)
 if not re.search(r'^\s*let reason: String$', body, re.M) or not re.search(r'^\s*let logReason: String$', body, re.M):
     failures.append('the failure of a send no longer keeps what the user is shown apart from what the log writes')
-if not re.search(r'recorded = StoreSendFailure\(category: \.store, reason: report\.detail\(limit: 5\), '
+if not re.search(r'recorded = StoreSendFailure\(category: \.store, reason: report\.localizedDetail\(limit: 5\), '
                  r'logReason: report\.logDetail\(limit: 5\)\)', scu):
     failures.append('the failure of a send with files missing does not take the detail shown and the detail for the log')
 
@@ -173,12 +173,16 @@ if not re.search(r'recorded = StoreSendFailure\(category: \.store, reason: repor
 transport = (sources / 'ActivitySendTransport.swift').read_text()
 delivery = (sources / 'DatabaseRoutingDelivery.swift').read_text()
 queue = (network / 'RoutingQueue.swift').read_text()
-if 'failure.category.rawValue, failure.reason)' not in transport or 'runCritical(' not in transport:
+# What failed is shown in the user's language; the raw value stays the name of
+# the exception -run: raises, and the log's.
+if 'failure.category.localizedTitle, failure.reason)' not in transport or 'runCritical(' not in transport:
     failures.append('the alert of a send no longer shows what failed and the reason that names the files')
-if 'failure.name, failure.reason, aet, address, port))' not in delivery:
+if 'failure.name, failure.reason, server))' not in delivery or 'aet, address, port)' not in delivery:
     failures.append('the alert of a routed send no longer shows what failed and the reason that names the files')
-if 'RoutingSendFailure(name: failure.category.rawValue, reason: failure.reason, logReason: failure.logReason)' not in delivery:
+if 'RoutingSendFailure(name: failure.category.localizedTitle, reason: failure.reason, logReason: failure.logReason)' not in delivery:
     failures.append('a routed send does not hand the routing queue the reason for the log beside the reason shown')
+if 'NSException(name: NSExceptionName(failure.category.rawValue), reason: failure.reason' not in scu:
+    failures.append('-run: no longer names its exception by the fixed title of what failed')
 routed = re.search(r'public struct RoutingSendFailure: Sendable, Hashable \{.*?\n\}', queue, re.S)
 if not routed or 'public var logReason: String' not in routed.group(0) or 'logReason ?? reason' not in routed.group(0):
     failures.append('the failure of a routed send no longer carries a reason for the log')

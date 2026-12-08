@@ -71,6 +71,10 @@ public struct PreferenceChange: Sendable, Equatable {
     /// are not touched: the mark of a previous study, the polarity of the
     /// document pages in Dark Mode.
     public var viewerRedraw = false
+    /// The viewers find again which of them show a previous exam, and draw
+    /// its marks again: what a study is compared with, or the colours of a
+    /// window alone on screen.
+    public var previousStudyMarks = false
     /// The measurements write their lengths otherwise (unit or decimals).
     public var lengthPresentation = false
     /// The labels' size changed in the Viewers pane, whose field writes the key
@@ -112,6 +116,8 @@ public struct PreferenceChange: Sendable, Equatable {
             || compared.integerChanged(ViewerPreferences.softwareInterpolation)
         viewerRedraw = compared.switchChanged(ViewerPreferences.showPreviousExamLabel)
             || compared.switchChanged(ViewerPreferences.invertsDocumentPagesInDarkMode)
+        previousStudyMarks = compared.integerChanged(ViewerPreferences.previousExamReference)
+            || compared.switchChanged(ViewerPreferences.previousExamColoursLoneWindow)
         lengthPresentation = compared.numberChanged(ViewerPreferences.roiLengthUnit)
             || compared.numberChanged(ViewerPreferences.roiLengthDecimals)
         viewerRefresh = viewerRefresh || lengthPresentation

@@ -974,6 +974,7 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
             // File > Import's command on the selected study.
             DatabaseStudyCommands.addContextualItems(to: menu)
             StudyStates.addContextualItems(to: menu)
+            StudyOpeningCommands.addContextualItem(to: menu)
         }
 
         if isWritable {

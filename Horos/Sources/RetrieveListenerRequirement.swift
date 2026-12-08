@@ -82,15 +82,17 @@ public final class RetrieveListenerRequirement: NSObject {
     /// Whether any node the user has configured would need it, so the query
     /// window can warn about the nodes that are actually affected rather than
     /// whenever the listener happens to be off. A missing `Activated` means
-    /// activated, again following `DICOMNodeService`.
+    /// activated, again following `DICOMNodeService`. A node with Query &
+    /// Retrieve off (`QR`, missing means on) only receives sends or answers the
+    /// worklist: the window never retrieves from it.
     @objc(listenerRequiredForServers:)
     public static func listenerRequired(forServers servers: [[String: Any]]?) -> Bool {
         guard let servers else { return false }
+        func flag(_ value: Any?) -> Bool {
+            (value as? NSNumber)?.boolValue ?? (value as? String).map { ($0 as NSString).boolValue } ?? true
+        }
         return servers.contains { server in
-            let activated = (server["Activated"] as? NSNumber)?.boolValue
-                ?? (server["Activated"] as? String).map { ($0 as NSString).boolValue }
-                ?? true
-            guard activated else { return false }
+            guard flag(server["Activated"]), flag(server["QR"]) else { return false }
             return listenerRequired(forRetrieveMode: retrieveMode(forServer: server),
                                     moveDestination: nil)
         }

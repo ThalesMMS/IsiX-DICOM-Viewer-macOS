@@ -132,7 +132,7 @@ static void fail(int how, const char *what)
 @end
 @implementation Host
 - (id<IsiXDCMTKSCPDatabase>)databaseForCallingAETitle:(NSString *)callingAETitle { return [Database new]; }
-- (IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle { return nil; }
+- (IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle peerAddress:(NSString *)peerAddress { return nil; }
 - (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command { return YES; }
 - (NSUInteger)maximumConcurrentAssociations { return 4; }
 - (BOOL)isListenerAETitle:(NSData *)calledAETitle { return YES; }

@@ -1,0 +1,184 @@
+/* IsiX AI Chat: os textos que o usuário lê. A chave é o texto em inglês, que também está em
+   en.lproj. O que vai para o modelo (prompt de sistema, definições e resultados das ferramentas) não está aqui. */
+
+/* Comandos e janelas do plug-in. */
+"%@ Settings…" = "Configurações do %@…";
+"%@ Settings" = "Configurações do %@";
+"The plugin is not active." = "O plug-in não está ativo.";
+"IsiX local database" = "Banco de dados local do IsiX";
+
+/* Janela do chat: cabeçalho e conversa. */
+"New Chat" = "Novo chat";
+"Start a new conversation" = "Começar uma nova conversa";
+"Results" = "Resultados";
+"Show or hide the results table" = "Mostrar ou ocultar a tabela de resultados";
+"Settings" = "Configurações";
+"LLM endpoint settings" = "Configurações do endpoint do LLM";
+"no model configured" = "nenhum modelo configurado";
+"local database" = "banco de dados local";
+"%@ · %@ · local studies only" = "%@ · %@ · só estudos locais";
+"Show in %@" = "Mostrar no %@";
+"Show the tool call" = "Mostrar a chamada da ferramenta";
+"Retry" = "Tentar novamente";
+"Stop" = "Parar";
+"Stopped." = "Interrompido.";
+"Thinking…" = "Pensando…";
+"Thinking… %ld s" = "Pensando… %ld s";
+"Ask about the studies in your local %@ database. The assistant can search any database column, list results and create albums. It never queries PACS." = "Pergunte sobre os estudos do banco de dados local do %@. O assistente busca em qualquer coluna do banco, lista resultados e cria álbuns. Ele nunca consulta o PACS.";
+"Ask about studies…" = "Pergunte sobre os estudos…";
+"Send (⌘↩)" = "Enviar (⌘↩)";
+
+/* Perguntas de exemplo, enviadas como mensagem do usuário quando clicadas. */
+"List the CT studies from last week" = "Liste os estudos de TC da semana passada";
+"Which studies does patient Silva have?" = "Quais estudos o paciente Silva tem?";
+"How many studies per modality are in the database?" = "Quantos estudos de cada modalidade há no banco de dados?";
+"Create an album “Chest CT 2026” with every chest CT from 2026" = "Crie um álbum “TC de tórax 2026” com todas as TCs de tórax de 2026";
+
+/* Tabela de resultados. */
+"Patient" = "Paciente";
+"Patient ID" = "ID do paciente";
+"Date" = "Data";
+"Mod." = "Mod.";
+"Description" = "Descrição";
+"Images" = "Imagens";
+"Show in %@ Database" = "Mostrar no banco de dados do %@";
+"Open in Viewer" = "Abrir no visualizador";
+"Copy Study UID" = "Copiar UID do estudo";
+"Search results appear here." = "Os resultados das buscas aparecem aqui.";
+"1 study" = "1 estudo";
+"%ld studies" = "%ld estudos";
+"%@ (showing %ld)" = "%@ (mostrando %ld)";
+
+/* O que uma ferramenta está fazendo e o que ela fez, na conversa. */
+"Searching studies…" = "Buscando estudos…";
+"Listing values…" = "Listando valores…";
+"Listing albums…" = "Listando álbuns…";
+"Creating album…" = "Criando álbum…";
+"Adding studies to album…" = "Adicionando estudos ao álbum…";
+"Showing in %@…" = "Mostrando no %@…";
+"Opening in %@…" = "Abrindo no %@…";
+"Running %@…" = "Executando %@…";
+"all studies" = "todos os estudos";
+" OR " = " OU ";
+"Searched %@ → 1 study" = "Busca: %@ → 1 estudo";
+"Searched %@ → %ld studies" = "Busca: %@ → %ld estudos";
+"Listed 1 distinct value of %@" = "1 valor distinto de %@ listado";
+"Listed %ld distinct values of %@" = "%ld valores distintos de %@ listados";
+"Listed 1 album" = "1 álbum listado";
+"Listed %ld albums" = "%ld álbuns listados";
+"Created album “%@” with 1 study" = "Álbum “%@” criado com 1 estudo";
+"Created album “%@” with %ld studies" = "Álbum “%@” criado com %ld estudos";
+"Added 1 study to “%@”" = "1 estudo adicionado a “%@”";
+"Added %ld studies to “%@”" = "%ld estudos adicionados a “%@”";
+"Created smart album “%@” (1 study now)" = "Álbum inteligente “%@” criado (1 estudo agora)";
+"Created smart album “%@” (%ld studies now)" = "Álbum inteligente “%@” criado (%ld estudos agora)";
+"Showed album “%@” in %@" = "Álbum “%@” mostrado no %@";
+"Opened %@ in %@" = "%@ aberto no %@";
+"Revealed %@ in %@" = "%@ mostrado no %@";
+"%@ could not select that study in the database window." = "O %@ não conseguiu selecionar esse estudo na janela do banco de dados.";
+"%@ could not open that study." = "O %@ não conseguiu abrir esse estudo.";
+"%@ could not select that study." = "O %@ não conseguiu selecionar esse estudo.";
+"%@ could not select the album “%@”." = "O %@ não conseguiu selecionar o álbum “%@”.";
+"Stopped after %ld tool rounds without a final answer." = "Interrompido após %ld rodadas de ferramentas sem uma resposta final.";
+
+/* Erros das ferramentas. O modelo os lê em inglês; nomes de ferramentas e de argumentos ficam como estão. */
+"The arguments are not valid JSON: %@" = "Os argumentos não são um JSON válido: %@";
+"Unknown tool '%@'." = "Ferramenta desconhecida: '%@'.";
+"`filters` must be a list of {field, op, value} objects." = "`filters` precisa ser uma lista de objetos {field, op, value}.";
+"Each filter needs a `field`: %@" = "Cada filtro precisa de um `field`: %@";
+"Unknown result_id '%@'. Run search_studies again and use the result_id it returns." = "result_id desconhecido: '%@'. Execute search_studies de novo e use o result_id que ela devolver.";
+"No study with UID %@ in the local database." = "Nenhum estudo com o UID %@ no banco de dados local.";
+"No studies selected: pass result_id from search_studies or study_uids." = "Nenhum estudo selecionado: passe o result_id de search_studies ou study_uids.";
+"None of the selected studies is left: they were all excluded or are no longer in the database." = "Não sobrou nenhum dos estudos selecionados: todos foram deixados de fora ou já não estão no banco de dados.";
+"`%@` is required." = "`%@` é obrigatório.";
+"Cannot list the values of %@: '%@' has no inverse relationship." = "Não é possível listar os valores de %@: '%@' não tem relação inversa.";
+"Album names are limited to 128 characters." = "Os nomes de álbuns têm no máximo 128 caracteres.";
+"An album named '%@' already exists (smart album). Ask the user whether to add the studies to it (add_studies_to_album) or to choose another name." = "Já existe um álbum chamado '%@' (álbum inteligente). Pergunte ao usuário se os estudos devem ser adicionados a ele (add_studies_to_album) ou se ele prefere outro nome.";
+"An album named '%@' already exists (%ld studies). Ask the user whether to add the studies to it (add_studies_to_album) or to choose another name." = "Já existe um álbum chamado '%@' (%ld estudos). Pergunte ao usuário se os estudos devem ser adicionados a ele (add_studies_to_album) ou se ele prefere outro nome.";
+"An album named '%@' already exists. Ask the user for another name." = "Já existe um álbum chamado '%@'. Peça outro nome ao usuário.";
+"Could not save the album: %@" = "Não foi possível salvar o álbum: %@";
+"There is no album named '%@'." = "Não há álbum chamado '%@'.";
+"There is no album named '%@'. Existing albums: %@." = "Não há álbum chamado '%@'. Álbuns existentes: %@.";
+"'%@' is a smart album: its studies come from its filters and cannot be added by hand." = "'%@' é um álbum inteligente: os estudos dele vêm dos filtros e não podem ser adicionados à mão.";
+"A smart album needs at least one filter." = "Um álbum inteligente precisa de pelo menos um filtro.";
+"These filters cannot be stored as a smart album." = "Esses filtros não podem ser guardados como álbum inteligente.";
+"The %@ database window is not available." = "A janela do banco de dados do %@ não está disponível.";
+"%@ did not select the album '%@'." = "O %@ não selecionou o álbum '%@'.";
+"Pass `album` or `study_uid`." = "Passe `album` ou `study_uid`.";
+"%@ cannot open viewers from this window." = "O %@ não pode abrir visualizadores a partir desta janela.";
+"%@ does not let plugins create smart albums. Create a regular album instead." = "O %@ não deixa plug-ins criarem álbuns inteligentes. Crie um álbum comum.";
+"%@ created the album “%@” but did not add its studies: %@" = "O %@ criou o álbum “%@”, mas não adicionou os estudos: %@";
+"The search raised %@ while trying to %@: %@" = "A busca gerou %@ ao tentar %@: %@";
+"use the local database" = "usar o banco de dados local";
+"run search_studies" = "executar search_studies";
+"run distinct_values" = "executar distinct_values";
+"run list_albums" = "executar list_albums";
+"run create_album" = "executar create_album";
+"run add_studies_to_album" = "executar add_studies_to_album";
+"run create_smart_album" = "executar create_smart_album";
+"run show_in_browser" = "executar show_in_browser";
+"run open_in_viewer" = "executar open_in_viewer";
+
+/* Erros dos filtros. O modelo os lê em inglês; nomes de campos e de operadores ficam como estão. */
+"Unknown field '%@'. Valid fields: %@." = "Campo desconhecido: '%@'. Campos válidos: %@.";
+"Operator '%@' cannot be used with %@ field '%@'. Valid operators for %@ fields: %@." = "O operador '%1$@' não pode ser usado com o campo '%3$@', do tipo %2$@. Operadores válidos para campos do tipo %4$@: %5$@.";
+"Invalid value '%@' for field '%@': expected %@." = "Valor inválido '%@' para o campo '%@': espera-se %@.";
+"Invalid value '%ld values' for field '%@': expected %@." = "Valor inválido '%ld valores' para o campo '%@': espera-se %@.";
+"Invalid value '%@' for field '%@': expected one of %@." = "Valor inválido '%@' para o campo '%@': espera-se um destes: %@.";
+"Filter on '%@' with operator '%@' needs a value." = "O filtro em '%@' com o operador '%@' precisa de um valor.";
+"text" = "texto";
+"a number" = "um número";
+"true or false" = "true ou false";
+"two numbers [min, max]" = "dois números [mín, máx]";
+"a date like 2026-01-31, 2026-01, 2026 or 2026-01-31T14:30" = "uma data como 2026-01-31, 2026-01, 2026 ou 2026-01-31T14:30";
+"an unambiguous date: it reads as day/month or month/day, so write it as YYYY-MM-DD" = "uma data sem ambiguidade: ela pode ser lida como dia/mês ou mês/dia, então escreva-a como AAAA-MM-DD";
+"two dates [from, to], both inclusive" = "duas datas [de, até], ambas incluídas";
+
+/* Conexão com o endpoint do LLM. */
+"The LLM endpoint is not configured. Open %@ Settings and fill in the endpoint URL and model." = "O endpoint do LLM não está configurado. Abra as Configurações do %@ e preencha a URL do endpoint e o modelo.";
+"Invalid endpoint URL: %@. Use https:// with a host, e.g. https://llm.example.org/v1, or http:// for a server on this Mac, e.g. http://localhost:8000/v1." = "URL de endpoint inválida: %@. Use https:// com um host, por exemplo https://llm.example.org/v1, ou http:// para um servidor neste Mac, por exemplo http://localhost:8000/v1.";
+"The endpoint %@ uses http://, which would send your messages and the study data unencrypted. Use https://. Only a server on this Mac (localhost, 127.0.0.1 or ::1) may be reached with http://." = "O endpoint %@ usa http://, que enviaria suas mensagens e os dados dos estudos sem criptografia. Use https://. Só um servidor neste Mac (localhost, 127.0.0.1 ou ::1) pode ser acessado por http://.";
+"The LLM endpoint answered HTTP %ld: %@" = "O endpoint do LLM respondeu HTTP %ld: %@";
+"Unexpected response from the LLM endpoint: %@" = "Resposta inesperada do endpoint do LLM: %@";
+"The LLM endpoint did not answer in time (%@). Increase the timeout in Settings or try again." = "O endpoint do LLM não respondeu a tempo (%@). Aumente o tempo limite nas Configurações ou tente novamente.";
+"Cannot reach the LLM endpoint: %@" = "Não foi possível alcançar o endpoint do LLM: %@";
+"Keychain: %@" = "Chaves: %@";
+
+/* Consentimento antes de os dados irem para um endpoint. */
+"Send your messages and study data to %@?" = "Enviar suas mensagens e os dados dos estudos para %@?";
+"%@ sends what you type to the assistant at %@." = "O %@ envia o que você digita ao assistente em %@.";
+"That server runs on this Mac: the data leave this Mac only if the server passes them on." = "Esse servidor roda neste Mac: os dados só saem deste Mac se o servidor os repassar.";
+"The data leave this Mac and go to %@ over an encrypted (HTTPS) connection." = "Os dados saem deste Mac e vão para %@ por uma conexão criptografada (HTTPS).";
+"To answer, the assistant searches your local %@ database and sends what it finds to the same server: patient name, patient ID, birth date and sex; study date, modality, description, accession number, institution, referring physician, comment, number of images and Study Instance UID; the values of the database fields it counts or lists, such as series descriptions; and album names." = "Para responder, o assistente busca no banco de dados local do %@ e envia o que encontra ao mesmo servidor: nome, ID, data de nascimento e sexo do paciente; data, modalidade, descrição, número de acesso, instituição, médico solicitante, comentário, número de imagens e UID da instância do estudo; os valores dos campos do banco que ele conta ou lista, como as descrições das séries; e os nomes dos álbuns.";
+"Whoever runs that server receives these data. Use only a server you run or trust, and follow your institution's rules for patient data. You are asked once for each endpoint; you can withdraw your consent in %@ Settings." = "Quem mantém esse servidor recebe esses dados. Use só um servidor que você mantém ou em que confia, e siga as regras da sua instituição para dados de pacientes. A pergunta é feita uma vez para cada endpoint; você pode retirar seu consentimento nas Configurações do %@.";
+"Allow and Send" = "Permitir e enviar";
+"Don’t Send" = "Não enviar";
+"Nothing was sent. The chat asks again before your next message; Settings can change the endpoint." = "Nada foi enviado. O chat pergunta de novo antes da sua próxima mensagem; o endpoint pode ser trocado nas Configurações.";
+
+/* Janela de configurações. */
+"OpenAI-compatible endpoint" = "Endpoint compatível com OpenAI";
+"Endpoint URL" = "URL do endpoint";
+"Model" = "Modelo";
+"model id" = "id do modelo";
+"Choose" = "Escolher";
+"API key" = "Chave de API";
+"using $%@ from the environment" = "usando $%@ do ambiente";
+"optional" = "opcional";
+"Set temperature" = "Definir a temperatura";
+"Disable model reasoning (enable_thinking = false; Qwen on sglang/vLLM)" = "Desativar o raciocínio do modelo (enable_thinking = false; Qwen no sglang/vLLM)";
+"Request timeout: %ld s" = "Tempo limite da requisição: %ld s";
+"Context window (tokens)" = "Janela de contexto (tokens)";
+"How many tokens the model accepts per request. Older turns are dropped to stay within it. Test Connection fills it in when the server reports it." = "Quantos tokens o modelo aceita por requisição. As mensagens mais antigas saem da conversa para caber nela. Testar conexão a preenche quando o servidor informa o valor.";
+"Your messages, and the patient names, IDs and other columns of the local database the assistant finds, are sent to this endpoint. The chat asks before it first sends anything to an endpoint. Only https:// is accepted, or http:// for a server on this Mac (localhost). Use a server you run or trust. The API key is kept in the keychain." = "Suas mensagens, e os nomes e IDs dos pacientes e as outras colunas do banco de dados local que o assistente encontra, são enviados a este endpoint. O chat pergunta antes de enviar qualquer coisa a um endpoint pela primeira vez. Só se aceita https://, ou http:// para um servidor neste Mac (localhost). Use um servidor que você mantém ou em que confia. A chave de API fica guardada nas Chaves.";
+"No endpoint has your consent yet." = "Nenhum endpoint tem seu consentimento ainda.";
+"You agreed to send data to: %@" = "Você concordou em enviar dados para: %@";
+"Withdraw Consent" = "Retirar consentimento";
+"Consent withdrawn. The chat asks again before it sends anything." = "Consentimento retirado. O chat pergunta de novo antes de enviar qualquer coisa.";
+"Test Connection" = "Testar conexão";
+"Connected. 1 model available." = "Conectado. 1 modelo disponível.";
+"Connected. %ld models available." = "Conectado. %ld modelos disponíveis.";
+"Connected. 1 model available; “%@” is not among them." = "Conectado. 1 modelo disponível; “%@” não está na lista.";
+"Connected. %ld models available; “%@” is not among them." = "Conectado. %ld modelos disponíveis; “%@” não está entre eles.";
+"Context window: %ld tokens." = "Janela de contexto: %ld tokens.";
+"Cancel" = "Cancelar";
+"Save" = "Salvar";

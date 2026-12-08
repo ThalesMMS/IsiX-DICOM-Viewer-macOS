@@ -125,3 +125,43 @@ extension SeriesListDock {
         commandDown ? !preference : preference
     }
 }
+
+// What a build of the list does for its window: the cells are the list's, the
+// marks of the studies are the windows'.
+extension SeriesListDock {
+    /// What a build of the series list does.
+    public enum Build: Sendable, Equatable {
+        /// Nothing: the window is not on screen, or it closes.
+        case nothing
+        /// The list is hidden: no cell is made, and the studies of the
+        /// windows are marked all the same.
+        case marks
+        /// The cells of the list, then the marks.
+        case cellsAndMarks
+    }
+
+    /// What a build does for a window. "Previous", the frame and the colour
+    /// of each window's study are what the windows show of their studies:
+    /// they are given again at every build, whether the list shows or not,
+    /// since a build is how a window learns that the others changed. Whether
+    /// the list shows is asked only of a window that is on screen and stays.
+    ///
+    /// The marks are given once in a build, for every window at a time: not
+    /// once for each view of the window, and not again by the series menu the
+    /// build makes after them, which reads them.
+    public static func build(windowVisible: Bool, windowClosing: Bool, listVisible: () -> Bool) -> Build {
+        guard windowVisible, !windowClosing else { return .nothing }
+        return listVisible() ? .cellsAndMarks : .marks
+    }
+
+    /// A window closed and no longer counts among the windows: those that
+    /// remain build their lists again, and the build of any of them marks
+    /// them all without it. A window off screen builds nothing: whether the
+    /// marks have to be asked for apart, which is when none of the windows
+    /// that remain is on screen (`remainingWindowsVisible`, one answer for
+    /// each), all in the Dock for instance. With no window left there is
+    /// nothing to mark.
+    public static func marksApartAfterClosing(remainingWindowsVisible: some Collection<Bool>) -> Bool {
+        !remainingWindowsVisible.isEmpty && !remainingWindowsVisible.contains(true)
+    }
+}

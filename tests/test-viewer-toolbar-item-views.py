@@ -87,7 +87,9 @@ def neutralise(text):
 blending = (root / 'Horos/Sources/ViewerFusion.swift').read_text()
 assert 'horos_blendingPercentage?.stringValue = "-"' not in blending, \
     'turning fusion off must keep the percentage, not write "-"'
-assert blending.count('viewer.horos_blendingPercentage?.isEnabled = ') == 2, \
+percentage_sets = re.findall(r'viewer\.horos_blendingPercentage\?\.isEnabled = (\w+)', blending)
+slider_sets = re.findall(r'viewer\.horos_blendingSlider\?\.isEnabled = (\w+)', blending)
+assert percentage_sets and percentage_sets == slider_sets, \
     'the percentage must be enabled and dimmed with the fusion slider'
 
 # The Thick Slab item no longer stretches past its frame.

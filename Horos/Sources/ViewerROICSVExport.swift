@@ -83,6 +83,17 @@ import IsiXROI
                                  unit: roi.pixelSpacingX != 0 && roi.pixelSpacingY != 0 ? .centimetre : .pixel,
                                  statistics: nil, points: [])
 
+        if let traced = roi as? VolumePathROI {
+            // Its vertices are in the patient: the pixels are only what one image shows of it.
+            guard let path = traced.path else {
+                NSLog("ROI CSV export: path \"%@\" has no valid patient vertices; not exported", (roi.name ?? "") as NSString)
+                return nil
+            }
+            entry.length = traced.distanceMM / 10.0
+            entry.unit = .centimetre
+            entry.points = path.vertices.map { Export.Point(x: nil, y: nil, patient: [$0.x, $0.y, $0.z]) }
+            return entry
+        }
         if let physical = roi as? HorosVolumeLengthROI {
             // Its ends are in the patient: the pixel pair is only where they project.
             guard let payload = physical.volumeLength, HorosVolumeLengthROI.validPayload(payload),

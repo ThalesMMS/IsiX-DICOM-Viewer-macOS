@@ -13,6 +13,7 @@ import IsiXDatabase
 import IsiXDICOMFile
 import IsiXImaging
 @_spi(IsiXHost) import IsiXPluginKit
+import IsiXSegmentation
 
 /// The local database as plugins of API version 1 reach it: the active local
 /// DicomDatabase, read and changed on its main context. Plugins get copies
@@ -537,5 +538,92 @@ extension IsiXPluginHost: IsiXDatabaseBackend {
 
     func writeDerivedSeries(_ request: IsiXDerivedSeriesRequest) async throws -> [URL] {
         try writeDerivedSeriesNow(request)
+    }
+
+    // MARK: segmentation series
+
+    /// Segmentation Storage and Label Map Segmentation Storage.
+    private static let segmentationClasses: Set<String> = ["1.2.840.10008.5.1.4.1.1.66.4", "1.2.840.10008.5.1.4.1.1.66.7"]
+
+    /// The files of the database's series of this DICOM series, once each.
+    private func files(ofSeries series: [DicomSeries]) -> [URL] {
+        var seen = Set<String>()
+        return series.flatMap { Self.sortedImages((($0.images as NSSet?)?.allObjects ?? []).compactMap { $0 as? DicomImage }) }
+            .compactMap { $0.completePath() }
+            .filter { seen.insert($0).inserted && FileManager.default.fileExists(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+    }
+
+    func segmentations(forSeries seriesInstanceUID: String) async throws -> [IsiXSegmentationSummary] {
+        let source = try fetchSeries(seriesInstanceUID)
+        guard let study = source.lazy.compactMap(\.study).first else { throw IsiXPluginError.notFound("series \(seriesInstanceUID)") }
+        let instances = Set(source.flatMap { (($0.images as NSSet?)?.allObjects ?? []).compactMap { ($0 as? DicomImage)?.sopInstanceUID() } })
+        let candidates = ((study.series as NSSet?)?.allObjects ?? []).compactMap { $0 as? DicomSeries }.filter {
+            Self.segmentationClasses.contains($0.seriesSOPClassUID ?? "") || $0.modality == "SEG"
+        }
+        // Each series once, with the files and the record a summary needs;
+        // the headers are read off the main actor.
+        var byUID: [String: (files: [URL], description: String, date: Date?)] = [:]
+        for series in candidates {
+            guard let uid = Self.seriesUID(series), uid != seriesInstanceUID else { continue }
+            let entry = byUID[uid]
+            byUID[uid] = ((entry?.files ?? []) + files(ofSeries: [series]),
+                          entry?.description ?? (series.seriesDescription ?? series.name ?? ""), entry?.date ?? series.date)
+        }
+        let found = byUID
+        let summaries = try await ViewerMaskLayers.offMain(nil) { isCancelled, _ in
+            found.compactMap { uid, entry -> IsiXSegmentationSummary? in
+                let headers = entry.files.compactMap { isCancelled() ? nil : MaskSegmentationStorage.header(of: $0) }
+                guard let first = headers.first,
+                      headers.contains(where: { $0.referencedSeries.contains(seriesInstanceUID)
+                                                || !$0.referencedInstances.isDisjoint(with: instances) }) else { return nil }
+                let kind: IsiXSegmentationSummary.Kind
+                switch first.kind {
+                case .labelMap: kind = .labelMap
+                case .binary: kind = .binary
+                case .fractional: kind = .fractional
+                case .unknown: return nil
+                }
+                return IsiXSegmentationSummary(seriesInstanceUID: uid, seriesDescription: entry.description, kind: kind,
+                                               segmentCount: headers.map(\.segmentCount).max() ?? 0, date: entry.date)
+            }
+        }
+        return summaries.sorted { ($0.date ?? .distantPast, $0.seriesInstanceUID) < ($1.date ?? .distantPast, $1.seriesInstanceUID) }
+    }
+
+    func readSegmentation(seriesInstanceUID: String, ontoSeries: String, phase: Int,
+                          progress: IsiXTaskProgress?) async throws -> [IsiXMaskLayerDraft] {
+        try await readSegmentation(seriesInstanceUID: seriesInstanceUID, ontoSeries: ontoSeries, phase: phase,
+                                   maximumLayers: MaskLayerStore.maximumLayers, job: MaskJobProgress(progress)).drafts
+    }
+
+    func readSegmentationResult(seriesInstanceUID: String, ontoSeries: String, phase: Int,
+                                progress: IsiXTaskProgress?) async throws -> IsiXSegmentationReadResult {
+        let read = try await readSegmentation(seriesInstanceUID: seriesInstanceUID, ontoSeries: ontoSeries, phase: phase,
+                                              maximumLayers: MaskLayerStore.maximumLayers, job: MaskJobProgress(progress))
+        return IsiXSegmentationReadResult(drafts: read.drafts, isIncomplete: read.incomplete)
+    }
+
+    /// `readSegmentation` as the Masks panel reads a series: with the
+    /// progress and the Cancel of its job, into at most `maximumLayers`
+    /// layers, the room the viewer has left; `incomplete` when segments that
+    /// overlap needed more layers than that and some were left out.
+    func readSegmentation(seriesInstanceUID: String, ontoSeries: String, phase: Int, maximumLayers: Int,
+                          job: MaskJobProgress) async throws -> (drafts: [IsiXMaskLayerDraft], incomplete: Bool) {
+        let series = try fetchSeries(seriesInstanceUID)
+        guard let record = series.first else { throw IsiXPluginError.notFound("series \(seriesInstanceUID)") }
+        let files = files(ofSeries: series)
+        guard !files.isEmpty else { throw IsiXPluginError.notFound("the files of series \(seriesInstanceUID)") }
+        let name = record.seriesDescription ?? record.name ?? ""
+        let target = try ViewerMaskLayers.segmentationTarget(series: ontoSeries, phase: phase)
+        let room = max(1, maximumLayers)
+        let read = try await ViewerMaskLayers.offMain(job: job) { isCancelled, report in
+            try MaskSegmentationStorage.read(files: files, name: name, columns: target.columns, rows: target.rows,
+                                             slices: target.slices, maximumLayers: room, isCancelled: isCancelled,
+                                             report: report)
+        }
+        try ViewerMaskLayers.checkCancellation(job: job)
+        job.report(1)
+        return (try ViewerMaskLayers.drafts(read.layers, phase: phase), read.overlapped)
     }
 }

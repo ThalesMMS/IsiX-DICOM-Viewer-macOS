@@ -36,7 +36,7 @@ literal_percent_labels = {
 for key, value in french.items():
     original = english.get(key, key)
     if key not in literal_percent_labels:
-        assert Counter(residual.FORMAT.findall(original)) == Counter(residual.FORMAT.findall(value)), key
+        assert residual.format_arguments(original) == residual.format_arguments(value), key
     else:
         assert re.findall(r'\d+', original) == re.findall(r'\d+', value), key
     assert Counter(re.findall(r'%\{[^}]+\}@', original)) == Counter(re.findall(r'%\{[^}]+\}@', value)), key
@@ -192,6 +192,8 @@ unchanged_french_or_technical = set([' version ',
  'texture',
  'volume',
  'wado',
+ # The port of a node, in the notice of a failed retrieve: the French word.
+ 'port (node setting)',
  'github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS'])
 for key, value in french.items():
     original = english.get(key, key)

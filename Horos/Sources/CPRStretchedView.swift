@@ -45,6 +45,7 @@
 //
 
 import Cocoa
+import IsiXGeometry
 
 // The file-level static and macro of the former CPRStretchedView.m.
 private let deg2rad: Float = Float(Double.pi / 180.0)
@@ -266,6 +267,12 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
     /// A point in patient space that is mid-height in the curDCM.
     private var _midHeightPoint = N3Vector()
     private var _projectionNormal = N3Vector()
+    /// The path, centerline, normal, mid-height point and spacing of the
+    /// picture shown, from the request that made it.
+    private var _shownPicture: StretchedReformatGeometry? = nil
+    /// The picture a node drag places the node from: the one shown at the
+    /// mouse down, kept until the mouse up or the node's deletion.
+    private var _nodeDragPicture: StretchedReformatGeometry? = nil
 
     private var stanStringAttrib: NSMutableDictionary? = nil {
         didSet { if oldValue !== stanStringAttrib { host?.stanStringAttrib = stanStringAttrib } }
@@ -1143,6 +1150,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         self.centerlinePath = nil
         _midHeightPoint = N3VectorZero
         _projectionNormal = N3VectorZero
+        _shownPicture = nil
 
         i = 0
         while i < (self.curvedVolumeData?.pixelsDeep ?? 0) {
@@ -1179,6 +1187,9 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             self.centerlinePath = self._projectedBezierPath(fromStretchedGeneratorRequest: stretchedRequest)
             _midHeightPoint = stretchedRequest.midHeightPoint
             _projectionNormal = stretchedRequest.projectionNormal
+            _shownPicture = StretchedReformatGeometry(path: stretchedRequest.bezierPath?.core ?? BezierCore(),
+                                                      centerline: self.centerlinePath?.core ?? BezierCore(), projectionNormal: _projectionNormal.vector3,
+                                                      midHeightPoint: _midHeightPoint.vector3, sampleSpacing: Double(volume.pixelSpacingX))
 
             let setArrayPixSelector = #selector(DCMPix.setArray(_:_:))
             i = 0
@@ -1213,6 +1224,13 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
 
             if let roiArray = roiArray {
                 self.curRoiList?.addObjects(from: roiArray as! [Any])
+            }
+
+            // A picture that comes under a still cursor shows or hides the nodes
+            // as a move of the mouse over it would.
+            if let window = self.window, window.contentView?.hitTest(window.mouseLocationOutsideOfEventStream) === self {
+                let viewPoint = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                self._updateDrawAllNodes(forPixVector: N3VectorApplyTransform(N3VectorMakeFromNSPoint(viewPoint), self.viewToPixTransform()))
             }
 
             self.needsDisplay = true
@@ -1263,8 +1281,6 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             var overNode: Bool
             var hoverNodeIndex: Int
             var relativePosition: CGFloat
-            var vector = N3Vector()
-            var distanceFromCenterline: CGFloat
 
             viewPoint = self.convert(theEvent.locationInWindow, from: nil)
 
@@ -1282,18 +1298,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
 
                 self._updateMousePlanePoints(forViewPoint: viewPoint) // this will modify _mousePlanePointsInPix and _displayInfo
 
-                // Without a centerline, no node is near.
-                if let centerlinePath = _centerlinePath {
-                    _ = centerlinePath.relativePositionClosest(to: N3LineMake(pixVector, N3VectorMake(0, 0, 1)), closestVector: &vector)
-                    distanceFromCenterline = N3VectorDistanceToLine(vector, N3LineMake(pixVector, N3VectorMake(0, 0, 1)))
-                } else {
-                    distanceFromCenterline = CGFloat.greatestFiniteMagnitude
-                }
-                if distanceFromCenterline < 20.0 {
-                    self.drawAllNodes = true
-                } else {
-                    self.drawAllNodes = false
-                }
+                self._updateDrawAllNodes(forPixVector: pixVector)
 
                 overNode = false
                 hoverNodeIndex = 0
@@ -1372,10 +1377,8 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         }
         let viewPoint: NSPoint
         let pixVector: N3Vector
-        var vector = N3Vector()
         let pixWidth: CGFloat
         var relativePosition: CGFloat
-        var distanceFromCenterline: CGFloat
         var i: Int
 
         viewPoint = self.convert(event.locationInWindow, from: nil)
@@ -1456,27 +1459,21 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
                 i += 1
             }
 
-            if _isDraggingNode == false {
-                // Without a centerline there is no closest point: the
-                // zero vector made a click near the origin insert a node.
-                if let centerlinePath = _centerlinePath {
-                    relativePosition = centerlinePath.relativePositionClosest(to: N3LineMake(pixVector, N3VectorMake(0, 0, 1)), closestVector: &vector)
-                    distanceFromCenterline = N3VectorDistanceToLine(vector, N3LineMake(pixVector, N3VectorMake(0, 0, 1)))
-                } else {
-                    relativePosition = 0
-                    distanceFromCenterline = CGFloat.greatestFiniteMagnitude
-                }
-                if distanceFromCenterline < 5.0 {
-                    _isDraggingNode = true
-                    _isEditingDraggedNode = true
-                    self._sendWillEditCurvedPath()
-                    _draggedNode = _curvedPath?.insertNode(atRelativePosition: relativePosition) ?? 0
+            // Without a centerline there is no closest point: the zero vector
+            // made a click near the origin insert a node.
+            if _isDraggingNode == false, let closest = self._closestCenterlinePoint(toPixVector: pixVector), closest.distance < 5.0 {
+                _isDraggingNode = true
+                _isEditingDraggedNode = true
+                self._sendWillEditCurvedPath()
+                _draggedNode = _curvedPath?.insertNode(atRelativePosition: closest.relativePosition) ?? 0
 
-                    _isDraggingNode = true
-                    self.needsDisplay = true
-                    self._setNeedsNewRequest()
-                }
+                _isDraggingNode = true
+                self.needsDisplay = true
+                self._setNeedsNewRequest()
             }
+            // The drag of a node places it from the picture shown now, whatever
+            // pictures of the edited path arrive during the drag.
+            _nodeDragPicture = _isDraggingNode && _draggedNode >= 0 ? _shownPicture : nil
 
             if _isDraggingNode == false {
                 var clickCount = 1
@@ -1555,8 +1552,9 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         }
 
         if _isDraggingNode {
-            if _draggedNode >= 0 {
-                _curvedPath?.moveNode(at: _draggedNode, to: self._vector(forPixPoint: NSPointFromN3Vector(pixVector)))
+            // A column the centerline does not cross leaves the node where it is.
+            if _draggedNode >= 0, let point = _nodeDragPicture?.point(atColumn: Double(pixVector.x), row: Double(pixVector.y)) {
+                _curvedPath?.moveNode(at: _draggedNode, to: N3Vector(point))
             }
             self._sendDidUpdateCurvedPath()
             self._setNeedsNewRequest()
@@ -1596,10 +1594,11 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             return
         }
         if _isDraggingNode {
-//          [_draggingCenterlinePath release];
-//          _draggingCenterlinePath = nil;
-//          _draggingMidHeightPoint = N3VectorZero;
-//          _draggingProjectionNormal = N3VectorZero;
+            if _nodeDragPicture != nil {
+                // The picture frames the edited path again once the node is let go.
+                _nodeDragPicture = nil
+                self._setNeedsNewRequest()
+            }
             // The controller takes the edited path before the costs are
             // recomputed from its nodes.
             if _isEditingDraggedNode {
@@ -1637,6 +1636,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             // Delete node
             _curvedPath?.removeNode(at: _draggedNode)
             _draggedNode = -1
+            _nodeDragPicture = nil
             // The controller and the other views learn it now, not on mouse
             // up, as a node deleted in the MPR views.
             self._sendDidUpdateCurvedPath()
@@ -1776,8 +1776,11 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             request.bezierPath = _curvedPath?.bezierPath
             request.projectionMode = _clippingRangeMode
             request.projectionNormal = _curvedPath?.stretchedProjectionNormal() ?? N3Vector()
-            request.midHeightPoint = N3VectorLerp(_curvedPath?.bezierPath?.topBoundingPlane(forNormal: request.projectionNormal).point ?? N3Vector(),
-                                                  _curvedPath?.bezierPath?.bottomBoundingPlane(forNormal: request.projectionNormal).point ?? N3Vector(), 0.5)
+            // While a node is dragged, the pictures keep the mid-height of the one
+            // the drag reads its rows from, so that the node stays under the cursor.
+            request.midHeightPoint = _nodeDragPicture.map { N3Vector($0.midHeightPoint) }
+                ?? N3VectorLerp(_curvedPath?.bezierPath?.topBoundingPlane(forNormal: request.projectionNormal).point ?? N3Vector(),
+                                _curvedPath?.bezierPath?.bottomBoundingPlane(forNormal: request.projectionNormal).point ?? N3Vector(), 0.5)
             //        request.vertical = NO;
 
             if (_lastRequest?.isEqual(request) ?? false) == false {
@@ -2698,31 +2701,28 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         return cMIN(cMAX(closestVector.z, 0.0), 1.0)
     }
 
+    /// The point of the volume that the picture shown has at the pixel; the
+    /// zero vector where its column misses the centerline.
     private func _vector(forPixPoint pixPoint: NSPoint) -> N3Vector {
-        let intersectionPlane: N3Plane
-        let intersections: [Any]?
-        let intersectionVector: N3Vector
-        let vector: N3Vector
-        let relativePosition: CGFloat
-        let mmPerPixel: CGFloat
-        let pixDistance: CGFloat
-        let mmDistance: CGFloat
-        let projectionNormal: N3Vector
+        return _shownPicture?.point(atColumn: Double(pixPoint.x), row: Double(pixPoint.y)).map { N3Vector($0) } ?? N3VectorZero
+    }
 
-        projectionNormal = _projectionNormal
-        mmPerPixel = CGFloat(self.curDCM?.pixelSpacingX ?? 0)
-        intersectionPlane = N3PlaneMake(N3VectorMakeFromNSPoint(pixPoint), N3VectorMake(1.0, 0, 0))
-        intersections = _centerlinePath?.intersections(with: intersectionPlane)
-        if (intersections?.count ?? 0) == 0 {
-            return N3VectorZero
-        }
-        intersectionVector = (intersections![0] as? NSValue)?.n3VectorValue() ?? N3Vector()
-        relativePosition = intersectionVector.z
-        vector = _curvedPath?.bezierPath?.vector(atRelativePosition: relativePosition) ?? N3Vector()
-        pixDistance = pixPoint.y - intersectionVector.y
-        mmDistance = pixDistance * mmPerPixel
+    /// The point of the centerline nearest the pixel along the line of sight:
+    /// its relative position and its distance in pixels; nil without a
+    /// centerline.
+    private func _closestCenterlinePoint(toPixVector pixVector: N3Vector) -> (relativePosition: CGFloat, distance: CGFloat)? {
+        guard let centerlinePath = _centerlinePath else { return nil }
+        let line = N3LineMake(pixVector, N3VectorMake(0, 0, 1))
+        var vector = N3Vector()
+        let relativePosition = centerlinePath.relativePositionClosest(to: line, closestVector: &vector)
+        return (relativePosition, N3VectorDistanceToLine(vector, line))
+    }
 
-        return N3VectorAdd(vector, N3VectorScalarMultiply(projectionNormal, mmDistance))
+    /// The nodes are drawn while one is dragged, under the cursor, even when
+    /// the centerline shown lags it until the picture of the edited path
+    /// arrives; otherwise while the cursor is within 20 pixels of that line.
+    private func _updateDrawAllNodes(forPixVector pixVector: N3Vector) {
+        self.drawAllNodes = _isDraggingNode || (self._closestCenterlinePoint(toPixVector: pixVector)?.distance ?? .greatestFiniteMagnitude) < 20.0
     }
 
     private func _pushBezierPath(_ distance: CGFloat) {

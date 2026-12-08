@@ -29,7 +29,7 @@ assert live.keys() <= zh.keys(), 'Missing current localized source calls'
 for key, value in zh.items():
     original = en.get(key, key)
     if key in en or key in live:  # Static XIB labels may contain literal percentages followed by prose.
-        assert Counter(residual.FORMAT.findall(original)) == Counter(residual.FORMAT.findall(value)), repr(key)
+        assert residual.format_arguments(original) == residual.format_arguments(value), repr(key)
     assert value or not original, f'Empty translation: {key}'
     # Positional and line-break binding formats must also remain intact.
     assert Counter(re.findall(r'%\{value\d+\}@', original)) == Counter(re.findall(r'%\{value\d+\}@', value)), repr(key)

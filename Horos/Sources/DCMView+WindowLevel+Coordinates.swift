@@ -728,16 +728,17 @@ extension DCMView {
                 return
             }
 
-            // The number of the series, in a 2D viewer's own view, on the colour
-            // of the window's study: the same number as on its thumbnail.
+            // The number of the series, in a 2D viewer's own view, on the colour of the study its window stands
+            // for, as its frame and its list have it: the same number as on its thumbnail.
             let viewer2D = self.horos_stringID == nil && self.is2DViewer() ? self.windowController() as? ViewerController : nil
+            let windowStudy = viewer2D.map { SeriesListPresenter.windowStudy(of: $0) } ?? .current
             let seriesNumber = viewer2D?.seriesMenuPresenter.numberOfShownSeries() ?? 0
             let colourBoxSize = AnnotationOverlayLayout.colourBoxSize(scale: sf, drawsBox: seriesNumber > 0)
             var layout = AnnotationOverlayLayout(originX: size.origin.x, originY: size.origin.y, width: size.size.width, height: size.size.height,
                                                  scale: sf, characterWidth: stringSize.width, lineHeight: stringSize.height,
                                                  topLeftInset: self.horosScrollPreviewAnnotationInset(), colourBoxSize: colourBoxSize, edgeReserve: viewer2D == nil ? 0 : WindowFrameRule.annotationReserve)
             if colourBoxSize != 0 {
-                let badge = SeriesListIdentification.badge(number: seriesNumber, study: SeriesListIdentification.study(of: viewer2D))
+                let badge = SeriesListIdentification.badge(number: seriesNumber, study: windowStudy)
                 let boxSize = self.convertToBacking(badge.frameSize)
                 let origin = layout.studyNumberOrigin
                 self.horosDraw(badge, bounds: NSMakeRect(origin.x, origin.y, boxSize.width, boxSize.height))
@@ -790,11 +791,10 @@ extension DCMView {
                                                          labelSize.width, labelSize.height))
             }
 
-            // An older study of the patient than another open viewer: centred at the bottom, above the lower
-            // orientation letter where the layout puts it (in by the frame reserve), and above the lines of the
-            // lower corners where a narrow view brings them under it.
-            if self.horos_stringID == nil && self.is2DViewer() && PreviousStudyMark.isEnabled
-                && PreviousStudyMark.isPrevious(self.windowController() as AnyObject?) {
+            // A window that shows a previous exam of the patient, whether or not it has that study's colours:
+            // centred at the bottom, above the lower orientation letter where the layout puts it (in by the
+            // frame reserve), and above the lines of the lower corners where a narrow view brings them under it.
+            if let viewer2D, PreviousStudyMark.isEnabled, SeriesListPresenter.showsPreviousStudy(in: viewer2D) {
                 let label = PreviousStudyMark.label
                 let labelSize = self.convertToBacking(label.frameSize)
                 let x = size.origin.x + (size.size.width - labelSize.width) / 2

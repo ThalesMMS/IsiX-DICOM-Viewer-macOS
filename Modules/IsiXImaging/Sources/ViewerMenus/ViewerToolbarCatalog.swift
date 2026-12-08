@@ -73,10 +73,11 @@ public struct ViewerToolbarCatalog: Sendable {
     public static let lut12Bit = "LUT12Bit"
     public static let navigator = "Navigator"
     public static let threeDPosition = "3DPosition"
-    public static let cobbAngle = "CobbAngle"
     public static let setPixelValue = "SetPixelValue.pdf"
     public static let growingRegion = "GrowingRegion.png"
     public static let studyNote = "StudyNote"
+    /// The Masks panel of the viewer: its mask layers and their labels.
+    public static let masks = "Masks"
 
     // MARK: - The 3D shortcuts
 
@@ -144,15 +145,19 @@ public struct ViewerToolbarCatalog: Sendable {
 
     /// The items of the viewer offered in Customize Toolbar, in order, before
     /// the plugins': `space` is the toolbar's own space item, and the 12-bit
-    /// display item is offered only on a display that shows 12 bits.
+    /// display item is offered only on a display that shows 12 bits. A
+    /// toolbar saved with an item no longer offered (the former "CobbAngle",
+    /// whose angle is now the Cobb's Angle ROI tool) loses it: the viewer
+    /// makes no item for an identifier it does not know, and AppKit leaves it
+    /// out.
     public static func allowedIdentifiers(space: String, canDisplay12Bit: Bool) -> [String] {
         var identifiers = [flexibleSpace, space, mail, send, print, export, photos, movieExport, metaData, reconstruction]
         identifiers += threeDShortcuts.map(\.identifier)
         identifiers += [
-            blending, syncSeries, propagateSettings, reset, revert, suv, roiManager, flipData, databaseWindow,
+            blending, syncSeries, propagateSettings, reset, revert, suv, roiManager, masks, flipData, databaseWindow,
             tileWindows, windowsTiling, seriesPopup, annotations, play, speed, movie, series, patient, windowLevel,
             thickSlab, subtraction, shutter, orientation, rgbFactors, filters, tools, status, keyImages, report,
-            flipVertical, flipHorizontal, vrPanel, navigator, threeDPosition, cobbAngle, growingRegion,
+            flipVertical, flipHorizontal, vrPanel, navigator, threeDPosition, growingRegion,
             setPixelValue, studyNote,
         ]
         if canDisplay12Bit { identifiers.append(lut12Bit) }

@@ -64,7 +64,17 @@ import AppKit
         if !DatabaseRebuildService.waitForRebuildsBeforeQuitting() { return false }
         ViewerController.closeAllWindows()
 
-        _ = browser.horos_databaseIvar?.save(nil)
+        let shown = browser.horos_databaseIvar
+        _ = shown?.save(nil)
+        // The other local databases the list has rows of, which a search
+        // across the databases added: the list keeps them open, nothing
+        // closes them before the application ends, and only a database that
+        // closes saves by itself.
+        FederatedStudySearch.saveOrigins(of: (browser.horos_outlineViewArray ?? []) + (browser.horos_originalOutlineViewArray ?? []),
+                                         besides: shown)
+        // And those no row is of any longer: the ones the patient history
+        // or a viewer closed just above was the last to hold.
+        FederatedStudySearch.saveOpenDatabases(besides: shown)
 
         if asking && (ThreadsManager.default()?.threadsCount() ?? 0) > 0 {
             let alert = NSAlert()

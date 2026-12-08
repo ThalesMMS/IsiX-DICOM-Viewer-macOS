@@ -98,6 +98,8 @@ import Testing
         }
         #expect(Export.typeName(Export.TypeCode.closedPolygon) == "Closed Polygon")
         #expect(Export.typeName(Export.TypeCode.brush) == "Brush")
+        // The two-line ROI of type 27 is the Cobb's Angle tool.
+        #expect(Export.typeName(Export.TypeCode.dynamicAngle) == "Cobb's Angle")
         #expect(Export.typeName(99) == "Type 99")
     }
 

@@ -93,7 +93,7 @@ TRANSLATED = {
     '2D Pos: X:n/a %@ Y:%0.3f %@', '2D Pos: X:%0.3f %@ Y:n/a %@', '2D Pos: X:n/a %@ Y:n/a %@',
     '2D Pos: X:%0.3f %@ Y:%0.3f %@', '2D Pos: X:%0.3f px Y:%0.3f px', '3D Pos: X:%0.3f mm Y:%0.3f mm Z:%0.3f mm',
     'Length: %@', 'Length: X=%0.3f %@, Y=%0.3f %@', '3D Length: %@',
-    'Angle: %0.2f%@ with: %@', 'Angle: %0.2f%@', 'Angle 2: %0.2f%@', 'Angle: %0.3f%@ / %0.3f%@',
+    'Angle: %0.2f%@', 'Angle 2: %0.2f%@', 'Angle: %0.3f%@ / %0.3f%@',
     # The names the Viewers pane gives the statistics of that label.
     'Area (ROI statistic)', 'Mean (ROI statistic)', 'SDev (ROI statistic)', 'Sum (ROI statistic)',
     'Median (ROI statistic)', 'Min (ROI statistic)', 'Max (ROI statistic)',

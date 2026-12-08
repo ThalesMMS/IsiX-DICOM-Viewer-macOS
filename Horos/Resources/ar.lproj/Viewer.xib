@@ -377,7 +377,7 @@
                                         <action selector="setROITool:" target="-2" id="2004"/>
                                     </connections>
                                 </menuItem>
-                                <menuItem title="زاوية ديناميكية" tag="27" id="2003">
+                                <menuItem title="زاوية كوب" tag="27" id="2003">
                                     <modifierMask key="keyEquivalentModifierMask"/>
                                     <connections>
                                         <action selector="setROITool:" target="-2" id="2005"/>
@@ -1418,7 +1418,7 @@
                                 <menuItem title="فارغ" id="1057"/>
                                 <menuItem title="غير مقروءة" tag="1" id="1056"/>
                                 <menuItem title="تمت مراجعته" tag="2" id="1055"/>
-                                <menuItem title="أملى" tag="3" id="1058"/>
+                                <menuItem title="تم الإملاء" tag="3" id="1058"/>
                                 <menuItem title="تم التحقق من صحتها" tag="4" id="2535"/>
                             </items>
                         </menu>

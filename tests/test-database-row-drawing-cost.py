@@ -251,6 +251,10 @@ value_method = between(cells, '    func objectValue(identifier: String, item: An
 latest = swift_function(outline, 'latestReportImageDate(of item')
 row_source = between(outline, 'extension StudyListRow: @MainActor StudyListRowSource {', '\n}\n')
 list_name = between(federated, '    @MainActor static func listName(', '\n    }\n')
+# The name asks which database the row comes from; that answer is part of it.
+if list_name and 'Self.origin(of: item, besides: shown)' in list_name:
+    origin = between(federated, '    @MainActor static func origin(of item', '\n    }\n')
+    list_name = list_name + origin if origin else None
 if value_method and latest and row_source and list_name and 'studyListCells.objectValue(identifier: identifier, item: item)' in \
         (between(outline, '    @objc(intOutlineView:objectValueForTableColumn:byItem:)', '    @objc(outlineView:objectValueForTableColumn:byItem:)') or ''):
     value_method += latest + row_source + list_name

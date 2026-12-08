@@ -96,8 +96,11 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKListenerCommand) {
 @protocol IsiXDCMTKListenerHost <NSObject>
 /// The database of an association called by `callingAETitle`.
 - (id<IsiXDCMTKSCPDatabase>)databaseForCallingAETitle:(NSString *)callingAETitle;
-/// Where the sub-operations of a C-MOVE to `aeTitle` go.
-- (nullable IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle;
+/// Where the sub-operations of a C-MOVE to `aeTitle` go; `peerAddress`, the
+/// numeric address of the peer that asked (nil when unknown), chooses among
+/// nodes that share the title.
+- (nullable IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle
+                                                     peerAddress:(nullable NSString *)peerAddress;
 /// Whether `command` is answered; one that is not ends the association.
 - (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command;
 /// The associations served at once; past it one is rejected.

@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
-"""The planar Metal renderer reduces a 2D thick slab as the host does.
+"""A 2D thick slab reaches the planar Metal renderer reduced as the host reduces it.
 
 A 2D viewer in thick-slab mean, MIP or MinIP used to be refused by the planar
 snapshot (`pix.stackMode`), so it drew with «Original renderer (Metal paused)».
-The reduction reads the current and remaining slices directly, in the order
-`-[DCMPix computeThickSlab]` reduces them, compiled with safe math. Historical
-revisions used the MPR reslice kernel and a temporary 3D texture.
+The bridge reduces the slab where its slices are, in the order
+`-[DCMPix computeThickSlab]` reduces them and with the reduction it uses
+(IsiXImaging's `ThickSlabReduction.slab`), and hands the result over as the
+frame's pixels: the renderer has no thick-slab stage of its own.
 
 The reference is the application's own `computeThickSlab`, linked from the
 built `DCMPix.o` as `tests/test-thick-slab-cpu-reference.py` does: a 17 x 13
 series of nine slices whose values are not integers, so the mean's rounding
 depends on the order of the sum and on how the count divides it. For mean,
 maximum and minimum, thickness 1 to 6, 9 and 12 (all the slices, and more than
-there are), both directions and every position, the Metal path must give the
-host's floats bit for bit, through `PlanarThickSlab.sliceIndices` (the rule the
-bridge asks), `PlanarFrame.uploadPixels`, the Metal 3 texture and the Metal 4
-pilot's. A slab is centred on the slice shown and pulled back inside the series
+there are), both directions and every position, the slices
+`PlanarThickSlab.sliceIndices` gives (the rule the bridge asks), reduced by
+`ThickSlabReduction.slab` as the bridge reduces them, must be the host's floats
+bit for bit, and so must the frame made of them, through
+`PlanarFrame.uploadPixels`, the Metal 3 texture and the Metal 4 pilot's. A slab
+is centred on the slice shown and pulled back inside the series
 at either end: the rule's slices are compared with that arithmetic written out
 here, they start at the near end of the slab whichever slice is shown, and the
 slabs pulled back from an end are part of the comparison.
 At the high-quality interpolation's 2x and 3x the slab goes up as it is, for
 the fragment's bounded cubic, and an opacity table must be applied to the
-slab, not to the current slice.
+slab, not to the current slice. A snapshot that still carries the keys of the
+renderer's former slab stage (`slabMode`, `slabSlices`, `slabCount`) has its
+pixels uploaded as they are, not reduced a second time.
 
 Also checked in the sources: the bridge refuses only the volume-rendering slab
 (modes 4 and 5); a colour slab is drawn from the host's bytes, which
@@ -31,8 +36,9 @@ the Swift rule, skips a slice without pixels as the host does, reduces the
 slices where they are with the reduction `computeThickSlab` itself uses
 (`ThickSlabReduction`) rather than copying them for the renderer, and keys the
 reduction it keeps between draws by the mode, the slices and the volume's
-generation; the MPR kernel's mean multiplies by the reciprocal, and the planar
-engine asks for safe math.
+generation; the MPR kernel's mean multiplies by the reciprocal, and its
+pipeline cache can compile with safe math; the planar renderer reduces no slab
+itself.
 
 `<git revision>` as an optional argument reads the sources from that revision,
 the negative control.
@@ -130,10 +136,10 @@ if 'accumulated * (1.0f / float(counted))' not in reslicer:
     failures.append('the MPR kernel does not multiply the mean by the reciprocal, as the host does')
 if 'safeMath' not in cache or 'mathMode = .safe' not in cache:
     failures.append('the compute pipeline cache cannot compile with safe math')
-if 'MPRMetalReslicer(device: device, safeMath: true)' not in renderer and not ('planarReduceSlab' in renderer and 'options.mathMode = .safe' in renderer):
-    failures.append('the planar slab does not compile its reduction with safe math')
-if 'struct PlanarSlab' not in renderer or 'PlanarSlabProjection' not in renderer:
-    failures.append('the planar renderer has no thick-slab stage')
+# The frame's pixels are the reduced slab: a second reduction in the renderer would read slices
+# the bridge no longer sends.
+if re.search(r'\b(slabMode|slabSlices|slabCount|PlanarSlab|PlanarSlabProjection|planarReduceSlab)\b', renderer):
+    failures.append('the planar renderer still has a thick-slab stage of its own')
 if failures:
     for failure in failures:
         print('FAIL:', failure)
@@ -230,6 +236,7 @@ import Foundation
 import Metal
 import Accelerate
 import simd
+import IsiXImaging
 
 func expect(_ ok: Bool, _ reason: @autoclosure () -> String) { if !ok { print("FAIL: " + reason()); exit(1) } }
 
@@ -254,13 +261,20 @@ func texture(_ image: MTLTexture) -> [Float] {
         var offset = 12
         var slices = [Data]()
         for _ in 0..<depth { slices.append(file.subdata(in: offset..<offset + plane)); offset += plane }
+        // The slices where the series keeps them: the bridge reduces a slab by reading them there.
+        let stored: [UnsafePointer<Float>] = slices.map { slice in
+            let pointer = UnsafeMutablePointer<Float>.allocate(capacity: w * h)
+            _ = slice.copyBytes(to: UnsafeMutableBufferPointer(start: pointer, count: w * h))
+            return UnsafePointer(pointer)
+        }
+        let workers = ProcessInfo.processInfo.activeProcessorCount
         let metal = try PlanarMetalRenderer(device: device)
         let pilot = PlanarMetal4Renderer.isSupported(device) ? try PlanarMetal4Renderer(device: device) : nil
         var gray = [UInt8]()
         for i in 0..<256 { gray += [UInt8(i), UInt8(i), UInt8(i), 255] }
         let curve = (0..<4096).map { Float(log10(1 + Double($0) / 4095 * 9)) }
         let table = curve.withUnsafeBytes { Data($0) }
-        var cases = 0, pixels = 0, pulledBack = 0, whole = 0, enlarged = 0, tabled = 0, fastDiffers = 0
+        var cases = 0, pixels = 0, pulledBack = 0, whole = 0, enlarged = 0, tabled = 0, stale = 0, fastDiffers = 0
         let fast = try MPRMetalReslicer(device: device)
 
         while offset < file.count {
@@ -283,17 +297,23 @@ func texture(_ image: MTLTexture) -> [Float] {
             expect(indices == (thickness > 1 ? (direction != 0 ? centredSlab.reversed() : centredSlab) : []),
                    "\(label): the rule gives slices \(indices), not \(centredSlab)")
             if thickness > depth { whole += 1 } else if thickness > 1, low != centred { pulledBack += 1 }
-            // The frame's own pixels are the first slice of the slab, the others follow in the host's order.
+            // What the bridge hands over: with more than one slice, the first of them folded with the
+            // others in the host's order by the module's reduction; otherwise the slice shown as it is.
+            let expected = floats(host)
+            let reduced = indices.count > 1
+                ? ThickSlabReduction.slab(of: stored[indices[0]], count: w * h, slices: indices.dropFirst().map { stored[$0] },
+                                          mode: mode, workers: workers) as Data
+                : slices[position]
+            let made = floats(reduced)
+            for index in 0..<expected.count {
+                expect(made[index].bitPattern == expected[index].bitPattern,
+                       "\(label): pixel \(index) of the bridge's reduction is \(made[index]), computeThickSlab's is \(expected[index])")
+            }
             func snapshot(scale: Int = 1, transfer: Bool = false) -> NSMutableDictionary {
-                let value: NSMutableDictionary = ["width": w, "height": h, "pixels": slices[indices.first ?? position], "clut": Data(gray),
+                let value: NSMutableDictionary = ["width": w, "height": h, "pixels": reduced, "clut": Data(gray),
                     "frameIdentity": "slab-\(mode)-\(thickness)-\(direction)-\(position)", "level": 0.0, "widthWindow": 2000.0,
                     "screenToPixel": [0.0, 0.0, Double(w), 0.0, 0.0, Double(h)], "viewSize": [w * scale, h * scale],
                     "softwareScale": scale]
-                if indices.count > 1 {
-                    value["slabMode"] = mode
-                    value["slabSlices"] = indices.dropFirst().reduce(into: Data()) { $0.append(slices[$1]) }
-                    value["slabCount"] = indices.count
-                }
                 if transfer {
                     value["transferFunction"] = table; value["transferLevel"] = 0.0; value["transferWidth"] = 2000.0
                 }
@@ -301,12 +321,11 @@ func texture(_ image: MTLTexture) -> [Float] {
             }
 
             let frame = try PlanarFrame(snapshot())
-            expect((frame.slab == nil) == (indices.count < 2), "\(label): a slab frame for \(max(indices.count, 1)) slices")
             let (uploaded, format, _) = try frame.uploadPixels(device: device)
             expect(format == .r32Float, "\(label): the slab is not uploaded as floats")
-            let expected = floats(host), got = floats(uploaded)
+            let got = floats(uploaded)
             for index in 0..<expected.count {
-                expect(got[index] == expected[index],
+                expect(got[index].bitPattern == expected[index].bitPattern,
                        "\(label): pixel \(index) is \(got[index]), the host's slab is \(expected[index])")
             }
             try metal.update(frame)
@@ -315,15 +334,15 @@ func texture(_ image: MTLTexture) -> [Float] {
                 try pilot.update(frame)
                 expect(texture(pilot.image!) == expected, "\(label): the Metal 4 pilot's texture is not the host's slab")
             }
-            if let slab = frame.slab, slab.projection == .mean {
+            if indices.count > 1, mode == ThickSlabReduction.mean {
                 // For the record: the MPR's fast-math kernel on the same slices.
-                var voxels = slices[indices[0]]; voxels.append(slab.others)
-                try fast.upload(ResliceVolume(width: w, height: h, depth: slab.count, voxels: voxels,
+                let voxels = indices.reduce(into: Data()) { $0.append(slices[$1]) }
+                try fast.upload(ResliceVolume(width: w, height: h, depth: indices.count, voxels: voxels,
                                               voxelToWorld: matrix_identity_float4x4))
-                let reduced = floats(try fast.reslice(ReslicePlane(origin: SIMD3(0, 0, Float(slab.count - 1) * 0.5),
+                let resliced = floats(try fast.reslice(ReslicePlane(origin: SIMD3(0, 0, Float(indices.count - 1) * 0.5),
                     rowStep: SIMD3(1, 0, 0), columnStep: SIMD3(0, 1, 0), width: w, height: h,
-                    thickness: Float(slab.count - 1), sampleStep: 1, projection: .mean, background: 0)))
-                fastDiffers += zip(reduced, expected).filter { $0 != $1 }.count
+                    thickness: Float(indices.count - 1), sampleStep: 1, projection: .mean, background: 0)))
+                fastDiffers += zip(resliced, expected).filter { $0 != $1 }.count
             }
 
             // At the high-quality interpolation the slab, not the current
@@ -342,45 +361,27 @@ func texture(_ image: MTLTexture) -> [Float] {
                 let reference = try PlanarTransferPass.shared(for: device).apply(withTable.transfer!, to: host, count: w * h)
                 expect(bytes == reference, "\(label): the opacity table did not follow the reduction")
                 tabled += 1
+                // The keys of the renderer's former slab stage are ignored: the pixels, already the
+                // slab, go up as they are and are not reduced again with the slices the keys name.
+                if indices.count > 1 {
+                    let old = snapshot()
+                    old["slabMode"] = mode
+                    old["slabSlices"] = indices.dropFirst().reduce(into: Data()) { $0.append(slices[$1]) }
+                    old["slabCount"] = indices.count
+                    let kept = try PlanarFrame(old)
+                    expect(kept.hasSameUpload(as: frame), "\(label): the former slab keys changed the frame's upload")
+                    expect(floats(try kept.uploadPixels(device: device).pixels).map { $0.bitPattern } == expected.map { $0.bitPattern },
+                           "\(label): the slab was reduced again with the former slab keys")
+                    stale += 1
+                }
             }
             cases += 1
             pixels += expected.count
         }
-        // Exceptional stored samples are reduced with the host's vDSP operations,
-        // not interpolated with neighbouring voxels at zero weight.
-        let special: [Float] = [.nan, .infinity, -.infinity, -0.0, 0.0, 1, -3, 8]
-        let next: [Float] = [2, 3, 4, 0.0, -0.0, .nan, .infinity, -.infinity]
-        for projection in [ResliceProjection.mean, .maximum, .minimum] {
-            var expected = [Float](repeating: 0, count: special.count)
-            special.withUnsafeBufferPointer { a in next.withUnsafeBufferPointer { b in
-                expected.withUnsafeMutableBufferPointer { out in
-                    switch projection {
-                    case .maximum: vDSP_vmax(a.baseAddress!,1,b.baseAddress!,1,out.baseAddress!,1,vDSP_Length(special.count))
-                    case .minimum: vDSP_vmin(a.baseAddress!,1,b.baseAddress!,1,out.baseAddress!,1,vDSP_Length(special.count))
-                    case .mean: vDSP_vadd(a.baseAddress!,1,b.baseAddress!,1,out.baseAddress!,1,vDSP_Length(special.count))
-                    }
-                }
-            } }
-            if projection == .mean { var factor: Float = 0.5; expected.withUnsafeMutableBufferPointer { vDSP_vsmul($0.baseAddress!,1,&factor,$0.baseAddress!,1,vDSP_Length(special.count)) } }
-            let first = special.withUnsafeBytes { Data($0) }, other = next.withUnsafeBytes { Data($0) }
-            let result = floats(try PlanarSlabProjection.shared(for: device).project(PlanarSlab(projection: projection, others: other, count: 2), current: first, width: special.count, height: 1))
-            for i in result.indices { expect(result[i].bitPattern == expected[i].bitPattern || (result[i].isNaN && expected[i].isNaN), "exceptional slab \(projection) sample \(i): \(result[i]) vs vDSP \(expected[i])") }
-        }
-        let shared = try PlanarSlabProjection.shared(for: device)
-        DispatchQueue.concurrentPerform(iterations: 8) { job in
-            autoreleasepool {
-                let count = 256 * 128
-                let first = [Float](repeating: Float(job), count: count).withUnsafeBytes { Data($0) }
-                let rest = ([Float](repeating: Float(job + 1), count: count) + [Float](repeating: Float(job + 2), count: count)).withUnsafeBytes { Data($0) }
-                let expected = Float(3 * job + 3) * (Float(1) / 3)
-                let result = try! shared.project(PlanarSlab(projection: .mean, others: rest, count: 3), current: first, width: 256, height: 128)
-                expect(floats(result).allSatisfy { $0 == expected }, "concurrent slab output crossed requests")
-            }
-        }
         expect(cases == 3 * 8 * 2 * depth, "only \(cases) cases were read")
-        expect(pulledBack > 0 && whole == 3 * 2 * depth && enlarged > 0 && tabled > 0,
-               "the comparison missed slabs pulled back from an end, of the whole series, enlarged or tabled")
-        print("PASS: \(cases) slabs, \(pixels) pixels equal to computeThickSlab bit for bit through the Swift rule, the upload, the Metal 3 texture\(pilot == nil ? "" : " and the Metal 4 pilot's"); \(pulledBack) pulled back from an end and \(whole) of the whole series; \(enlarged) high-quality uploads and \(tabled) tabled slabs; the MPR's fast-math mean would differ in \(fastDiffers) pixels")
+        expect(pulledBack > 0 && whole == 3 * 2 * depth && enlarged > 0 && tabled > 0 && stale > 0,
+               "the comparison missed slabs pulled back from an end, of the whole series, enlarged, tabled or with the former keys")
+        print("PASS: \(cases) slabs, \(pixels) pixels equal to computeThickSlab bit for bit through the Swift rule, the bridge's reduction, the upload, the Metal 3 texture\(pilot == nil ? "" : " and the Metal 4 pilot's"); \(pulledBack) pulled back from an end and \(whole) of the whole series; \(enlarged) high-quality uploads, \(tabled) tabled slabs and \(stale) with the former slab keys ignored; the MPR's fast-math mean would differ in \(fastDiffers) pixels")
     }
 }
 '''

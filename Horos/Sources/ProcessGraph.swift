@@ -126,6 +126,11 @@ nonisolated final class ProcessGraph: Sendable {
         ViewerController.areLoadingViewers()
     }
 
+    /// Whether a displayed 2D viewer shows a series of the study `studyInstanceUID`.
+    @MainActor func viewersShow(studyInstanceUID: String) -> Bool {
+        (ViewerController.getDisplayedStudies() as? [DicomStudy] ?? []).contains { $0.studyInstanceUID == studyInstanceUID }
+    }
+
     /// Shows on the Dock that files are arriving, or stops showing it: the
     /// calling thread starts or ends a reception of the application
     /// controller's `ReceivingIndicator`. Any thread.

@@ -1,0 +1,182 @@
+/* Transfer Syntax Finder: os textos da janela, dos alertas e das mensagens.
+   Cada chave existe também em en.lproj, com os mesmos marcadores na mesma ordem. */
+
+/* Comuns. */
+"common.cancel" = "Cancelar";
+
+/* Janela. */
+"window.description" = "Localize arquivos pelo TransferSyntaxUID (0002,0010), agrupados por exame. O UID abaixo é o filtro de entrada (igual ou diferente), não o codec de saída. Arquivos não verificáveis nunca entram no resultado.";
+"window.uidPlaceholder" = "Ex.: 1.2.840.10008.1.2.4.81";
+"window.equalTo" = "é igual a";
+"window.differentFrom" = "é diferente de";
+"window.knownUIDs" = "UIDs conhecidos…";
+"window.scopeAll" = "Todo o banco local";
+"window.scopeSelected" = "Exames selecionados no banco";
+"window.quickScan" = "Busca rápida (1ª imagem de cada série)";
+"window.quickScanHelp" = "Lê só a primeira imagem de cada série. Indica exames prováveis; faça a busca completa antes de comprimir.";
+"window.search" = "Buscar";
+"window.refine" = "Busca completa nos selecionados";
+"window.selectAll" = "Selecionar todos";
+"window.album" = "Criar álbum…";
+"window.albumHelp" = "Cria um álbum no %@ com os exames selecionados nesta lista.";
+"window.reveal" = "Mostrar no Finder";
+"window.exportCSV" = "Exportar CSV…";
+"window.details" = "Detalhes";
+"window.openLog" = "Abrir registro";
+"window.enableCompression" = "Habilitar compressão";
+"window.modeExport" = "Exportar cópias (não altera o banco)";
+"window.modeReplaceWithBackup" = "Substituir no banco (com backup)";
+"window.modeReplaceWithoutBackup" = "Substituir no banco (sem backup)";
+"window.allowLossy" = "Autorizar perdas na exportação";
+"window.compress" = "Comprimir selecionados…";
+"window.noCodecNote" = "O %@ não oferece compressão nem a troca de arquivos do banco a plug-ins: aqui só se busca, cria álbuns, exporta CSV e mostra os arquivos no Finder. Nenhum arquivo do banco é alterado.";
+"window.codecNote" = "Codec e qualidade vêm das preferências de compressão do %@, por modalidade e resolução. A substituição no banco exige pixels decodificados idênticos e preservação dos UIDs. Apenas os arquivos que corresponderam ao filtro serão processados.";
+
+/* Colunas da lista. */
+"column.patient" = "Paciente";
+"column.id" = "ID";
+"column.study" = "Exame";
+"column.date" = "Data";
+"column.modality" = "Modalidade";
+"column.syntaxes" = "Transfer Syntax";
+"column.files" = "Arquivos";
+"column.filesSampled" = "%ld de %ld séries";
+
+/* Linhas de estado. */
+"status.readOnly" = "Busca somente leitura. Nenhum arquivo será alterado ao buscar.";
+"status.noSearch" = "Nenhuma busca realizada.";
+"status.filter" = "Filtro: %@";
+"status.quickSearchStudies" = "%ld exames da busca rápida";
+"status.readingHeaders" = "Lendo cabeçalhos do banco local…";
+"status.sampledResult" = "Resultado indicativo. “Comprimir selecionados…” lê antes todos os arquivos dos exames selecionados.";
+"status.searchStopped" = "Busca interrompida: %@";
+"status.cancelRequested" = "Cancelamento solicitado. A chamada nativa em andamento terminará; nenhum próximo arquivo será iniciado.";
+"status.nothingToCompress" = "Nenhum arquivo corresponde ao filtro nesses exames; nada a comprimir.";
+"status.preparing" = "Preparando cópias de trabalho…";
+"status.operationFinished" = "Operação finalizada. Execute nova busca para atualizar o banco.";
+"status.failed" = "Falha: %@";
+"status.cancelBeforeClosing" = "Use Cancelar antes de fechar esta janela.";
+
+/* Resumo e progresso da busca. */
+"criteria.sampled" = "amostra (1ª imagem de cada série)";
+"report.sample" = "AMOSTRA";
+"report.summary" = "%ld exames · %ld arquivos encontrados · %ld lidos · %ld não verificáveis · %ld referências duplicadas";
+"report.partial" = "BUSCA PARCIAL";
+"report.progress" = "%ld arquivos lidos · %ld exames encontrados · %ld não verificáveis";
+
+/* Alertas. */
+"alert.invalidUID.title" = "UID inválido";
+"alert.invalidUID.message" = "Use um UID numérico DICOM com pontos, até 64 caracteres, sem componentes vazios ou zeros à esquerda.";
+"alert.searchNotStarted" = "Não foi possível iniciar a busca";
+"alert.searchAgain.title" = "Refaça a busca";
+"alert.searchAgain.sinceQuickSearch" = "O banco/filtro mudou desde a busca rápida.";
+"alert.searchAgain.changedOrIncomplete" = "O banco/filtro mudou ou a busca está incompleta.";
+"alert.noStudyUID.title" = "Sem StudyInstanceUID";
+"alert.noStudyUID.message" = "Os exames selecionados não têm StudyInstanceUID no índice do host.";
+"alert.readOnlyDatabase.title" = "Banco somente leitura";
+"alert.readOnlyDatabase.message" = "Utilize a exportação de cópias.";
+"alert.jobProblems.title" = "Operação com ocorrências";
+"alert.jobProblems.first" = "Primeira ocorrência: %@";
+"alert.jobStopped.title" = "Operação interrompida";
+"alert.jobStopped.message" = "Confira a pasta de destino selecionada: ela pode conter registros e backups de arquivos já processados.";
+"alert.noStudies.title" = "Sem exames";
+"alert.noStudies.message" = "Selecione exames com StudyInstanceUID na lista.";
+
+/* Compressão: a pasta e a confirmação. */
+"panel.exportFolder" = "Escolha a pasta para as cópias comprimidas e o registro.";
+"panel.backupFolder" = "Escolha uma pasta FORA do banco para os backups e o registro.";
+"panel.workFolder" = "Escolha uma pasta FORA do banco para o registro e as cópias de trabalho temporárias (sem backup).";
+"panel.useFolder" = "Usar pasta";
+"confirm.export.title" = "Exportar %ld cópias comprimidas?";
+"confirm.replace.title" = "Substituir %ld arquivos no banco?";
+"confirm.replaceWithoutBackup.title" = "Substituir %ld arquivos no banco SEM BACKUP?";
+"confirm.scope" = "Serão processados somente os arquivos encontrados nos %ld exames selecionados (filtro %@). O codec e a qualidade vêm das preferências atuais do host.";
+"confirm.withoutBackupWarning" = "SEM BACKUP: os originais não poderão ser restaurados por este plug-in. Cada arquivo só é substituído após compressão sem perdas com pixels decodificados idênticos e UIDs preservados, mas qualquer defeito que essa verificação não detecte será permanente.";
+"confirm.replaceNotice" = "Feche os viewers desses exames e suspenda importação, envio e limpeza do banco durante a operação.";
+"confirm.replaceStepsWithBackup" = "Backup, conversão em cópia e comparação dos pixels antes de cada substituição.";
+"confirm.replaceSteps" = "Conversão em cópia e comparação dos pixels antes de cada substituição.";
+"confirm.notAtomic" = "A operação NÃO é atômica para o exame inteiro: cancelamento/falha pode deixar parte dos arquivos convertida.";
+"confirm.exportNotice" = "Os originais não serão alterados. A exportação não importa as cópias automaticamente no banco.";
+"confirm.lossyAllowed" = "PERDAS AUTORIZADAS: somente serão publicadas cópias com novo SOPInstanceUID e marcação DICOM de perdas.";
+"confirm.lossyNotAllowed" = "Compressão com perdas não está autorizada.";
+"confirm.export.button" = "Exportar cópias";
+"confirm.replace.button" = "Confirmar substituição";
+"confirm.replaceWithoutBackup.button" = "Substituir sem backup";
+
+/* Progresso e resumo da operação. */
+"job.copying" = "copiando e conferindo originais…";
+"job.decodingSource" = "decodificando origem…";
+"job.compressing" = "comprimindo com as preferências do host…";
+"job.decodingResult" = "decodificando resultado para verificação…";
+"job.publishing" = "publicando…";
+"job.summary" = "%ld publicados · %ld sem alteração · %ld falhas";
+"job.cancelled" = "cancelado";
+"job.folder" = "Registro e backups: %@";
+
+/* Álbuns. */
+"album.title" = "Criar álbum com %ld exames";
+"album.message" = "Álbum comum (não inteligente) no banco local. Os arquivos não são alterados.";
+"album.fromQuickSearch" = "Os exames vêm de uma busca rápida (amostra).";
+"album.create" = "Criar álbum";
+"album.created" = "Álbum “%@” criado com %ld exames.";
+"album.notAdded" = "%ld exames não foram adicionados (removidos do banco ou recusados pelo host).";
+"album.failed" = "Não foi possível criar o álbum";
+
+/* Detalhes do resultado e CSV. */
+"details.title" = "Resultado da busca";
+"details.noReadErrors" = "Nenhum erro de leitura registrado.";
+"details.firstUnreadable" = "Primeiros arquivos não verificáveis:";
+"details.noFileMeta" = "Arquivo sem File Meta Information é desconhecido, não uma confirmação de ausência do UID.";
+"csv.warning" = "O CSV contém identificação de pacientes e caminhos locais. Salve em local protegido.";
+"csv.failed" = "Falha na exportação";
+
+/* Por que um arquivo não pôde ser lido, verificado ou processado. */
+"error.invalidLength" = "Comprimento DICOM inválido.";
+"error.truncatedFile" = "Arquivo DICOM truncado.";
+"error.nonASCIIUID" = "UID não ASCII.";
+"error.noFileMeta" = "Sem File Meta Information: TransferSyntaxUID desconhecido.";
+"error.fileMetaTooLarge" = "File Meta Information excede 1 MiB.";
+"error.invalidMetaVR" = "VR inválido no grupo 0002.";
+"error.invalidReservedBytes" = "Bytes reservados de VR inválidos.";
+"error.invalidMetaLength" = "Comprimento inválido no grupo 0002.";
+"error.invalidMetaUID" = "UID duplicado ou inválido no grupo 0002.";
+"error.malformedUID" = "UID DICOM malformado.";
+"error.noSyntaxTag" = "Tag (0002,0010) não encontrada.";
+"error.notNativePixels" = "O decoder não produziu Pixel Data nativo.";
+"error.tooComplex" = "Estrutura DICOM excessivamente complexa.";
+"error.invalidDatasetVR" = "VR inválido no dataset decodificado.";
+"error.unexpectedDelimiter" = "Delimitador DICOM inesperado.";
+"error.encapsulatedPixels" = "Pixel Data ainda encapsulado.";
+"error.truncatedDataset" = "Dataset decodificado truncado.";
+"error.pixelDataMissingOrDuplicated" = "Pixel Data ausente/duplicado.";
+"error.invalidImageAttribute" = "Atributo de imagem inválido/duplicado.";
+"error.noValidNativePixels" = "Imagem sem Pixel Data nativo válido.";
+"error.sopMismatch" = "SOP UID do dataset não corresponde ao File Meta Information.";
+"error.cancelled" = "Operação cancelada.";
+"error.notRegularFile" = "Não é um arquivo regular local (links simbólicos não são processados).";
+"error.syncOpen" = "Não foi possível abrir arquivo/diretório para sincronização.";
+"error.sync" = "Não foi possível sincronizar arquivo/diretório no disco.";
+"error.changedWhileCopying" = "O arquivo mudou durante a cópia; operação interrompida.";
+"error.replaceBlocked" = "Substituição bloqueada: original mudou, backup difere ou arquivo não pertence ao banco.";
+"error.changedBeforeReplace" = "Original alterado antes da substituição; nada foi substituído.";
+"error.atomicReplaceFailed" = "A substituição atômica falhou (errno %d); original mantido.";
+"error.noLocalPath" = "Caminho local indisponível.";
+"error.changedDuringSearch" = "Arquivo mudou durante a busca.";
+"error.noImageSize" = "Dimensões da imagem indisponíveis.";
+"error.changedSinceSearch" = "Arquivo alterado desde a busca. Execute nova busca.";
+"error.exportOnly" = "Arquivo externo ao banco ou com hard links: somente exportação é permitida.";
+"error.headerChanged" = "Cabeçalho mudou após a busca.";
+"error.decoderChangedIdentity" = "O decoder mudou a identidade do objeto; operação recusada.";
+"error.lossyPreferences" = "Preferências com perdas. Use exportação e autorize perdas explicitamente; o banco não será substituído.";
+"error.wrongCodecFamily" = "O host não produziu a família JPEG configurada; nenhum arquivo foi publicado.";
+"error.imageChanged" = "Identidade/atributos da imagem ou organização dos pixels mudou; saída recusada.";
+"error.pixelsDiffer" = "A verificação sem perdas detectou diferença nos pixels decodificados.";
+"error.encoderChangedUID" = "O encoder mudou SOPInstanceUID na compressão sem perdas; saída recusada.";
+"error.noLossyMarking" = "O host não gerou novo SOPInstanceUID/marcação de perdas. A cópia com perdas não foi publicada.";
+"error.preferencesChanged" = "As preferências mudaram durante a conversão; repita a operação.";
+"error.noCodec" = "Este host não expõe as APIs nativas de compressão.";
+"error.folderInsideDatabase" = "Escolha uma pasta fora do banco, INCOMING e demais diretórios gerenciados pelo host.";
+"error.backupChecksum" = "Checksum do backup inválido.";
+"error.checkLogAndBackup" = "Verifique o registro e o backup: a publicação pode ter ocorrido antes da falha de sincronização.";
+"error.noSelection" = "Nenhum exame selecionado. Não foi feita busca no banco inteiro.";
+"error.notActive" = "O plug-in não está ativo.";

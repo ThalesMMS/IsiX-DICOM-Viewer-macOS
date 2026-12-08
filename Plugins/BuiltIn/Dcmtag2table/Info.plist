@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>Dcmtag2table</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.thalesmms.dcmtag2table</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>dcmtag2table</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Exports the DICOM attributes of the selected studies and series, or of the whole database, to a CSV file with one row per series.</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSPrincipalClass</key>
+	<string>Dcmtag2table.Dcmtag2tablePlugin</string>
+	<key>IsiXPluginAPIVersion</key>
+	<integer>1</integer>
+	<key>IsiXPluginCapabilities</key>
+	<array>
+		<string>database.read</string>
+	</array>
+</dict>
+</plist>

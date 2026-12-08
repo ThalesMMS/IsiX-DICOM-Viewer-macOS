@@ -50,6 +50,12 @@ import Synchronization
 // copied. Cancelling stops the copying; what is already copied is indexed. An
 // import that took less than it was given says so in the log, and in an alert
 // when a file failed.
+//
+// Quitting is the exception: it cancels every thread, those of the batches
+// too, and waits for them only so long. A batch of copies is therefore written
+// down in the database folder before it is indexed (`CopiedFilesJournal`) and
+// struck out once it is: what quitting, or anything else that ends the
+// process, leaves copied and not indexed is indexed at the next launch.
 
 /// How an import ended.
 struct MediaImportOutcome: Sendable {
@@ -110,6 +116,9 @@ private struct MediaImportBatch: Sendable {
     let files: [String]
     /// The file each copy came from: copies have a name of the database's own.
     let sources: [String: String]
+    /// Where the batch is written down until it is indexed; nil for files
+    /// indexed where they are, which the database folder does not hold.
+    let recorded: CopiedFilesJournal.Entry?
 }
 
 /// What the copying thread and the indexing share.
@@ -155,6 +164,14 @@ private struct MediaImportIndexer: @unchecked Sendable {
         // those: the rest of the batch is indexed.
         var acceptedFiles = batch.files
 
+        // Quitting has begun: the batch stays written down and the next
+        // launch indexes it. Begun now, its indexing would be cancelled part
+        // way, and would read files while the process exits.
+        if batch.recorded != nil, IncomingImportGate.shared.isStopped {
+            NSLog("(copyFilesThread): quitting; %lu copied file(s) are left for the next launch to index", UInt(batch.files.count))
+            return
+        }
+
         #if !OSIRIX_LIGHT
         thread.status = NSLocalizedString("Validating the files...", comment: "")
         if MediaScanRules.validatesBeforeIndexing(preference: ingest.processGraph.preferences[DatabasePreferences.validateFilesBeforeImporting],
@@ -177,7 +194,10 @@ private struct MediaImportIndexer: @unchecked Sendable {
         }
         #endif
 
-        guard !acceptedFiles.isEmpty else { return }
+        guard !acceptedFiles.isEmpty else {
+            strikeOut(batch, ran: true)
+            return
+        }
 
         thread.status = NSLocalizedString("Indexing the files...", comment: "")
 
@@ -185,11 +205,14 @@ private struct MediaImportIndexer: @unchecked Sendable {
         tally.counts.withLock { $0.copied += acceptedFiles.count }
 
         let shown = destination.value()
+        var ran = false
         let indexed = ingest.indexOnOwnContext(acceptedFiles, preset: request.preset, of: database) { worker, objectIDs in
+            ran = true
             if let album = shown.album {
                 add(objectIDs, toAlbum: album, in: worker)
             }
         } ?? []
+        strikeOut(batch, ran: ran)
 
         let selecting = tally.counts.withLock { counts in
             counts.indexed += indexed.count
@@ -200,6 +223,20 @@ private struct MediaImportIndexer: @unchecked Sendable {
 
         if selecting, let browser = shown.browser, let image = indexed.first as? NSManagedObjectID {
             onMainRunLoop { browser.selectStudy(withObjectID: image) }
+        }
+    }
+
+    /// Strikes the batch out of what the next launch indexes, once its
+    /// indexing ran to the end on this thread. One that raised does not come
+    /// here, and one that quitting cancelled stopped before some of its files:
+    /// both stay written down.
+    private func strikeOut(_ batch: MediaImportBatch, ran: Bool) {
+        guard let recorded = batch.recorded else { return }
+        if CopiedFilesJournal.isIndexed(ran: ran, cancelled: Thread.current.isCancelled) {
+            ingest.copiedFilesJournal(of: database)?.clear(recorded)
+        } else {
+            NSLog("(copyFilesThread): the indexing of %lu copied file(s) was cut short; the next launch indexes what is left",
+                  UInt(batch.files.count))
         }
     }
 
@@ -255,6 +292,8 @@ struct MediaImportJob: @unchecked Sendable {
 
             let copyFiles = request.copyFiles
             let mountedVolume = request.mountedVolume
+            let journal = copyFiles ? ingest.copiedFilesJournal(of: database) : nil
+            let presetName = request.preset.name
             var failedCopies = 0
             var firstFailure: String?
             var deliveredBatches = 0
@@ -368,7 +407,10 @@ struct MediaImportJob: @unchecked Sendable {
 
                         if !copiedFiles.isEmpty {
                             deliveredBatches += 1
-                            lane.deliver(MediaImportBatch(files: copiedFiles, sources: sourceOfCopy))
+                            // Written down before anything can cut the import
+                            // short between the copy and the index.
+                            let recorded = journal?.record(copiedFiles, preset: presetName)
+                            lane.deliver(MediaImportBatch(files: copiedFiles, sources: sourceOfCopy, recorded: recorded))
                         }
 
                         if Thread.current.isCancelled {

@@ -46,7 +46,7 @@ import IsiXPreferences
 // and offered in Customize Toolbar, their enablement, the toolbar set on the
 // window, the detached toolbar panel and the floating thumbnails lists shown
 // for the front viewer, the Tools item (the tool palette and the mouse button
-// radios), the Shutter item, the Cobb angle and the 12-bit display item. The
+// radios), the Shutter item and the 12-bit display item. The
 // identifiers, the lists and what each item needs to be enabled are
 // IsiXImaging's ViewerToolbarCatalog; this makes the AppKit side.
 //
@@ -331,9 +331,6 @@ private let maxScreens = 10
                    target: nil, action: #selector(DCMView.flipHorizontal(_:)))
         case Catalog.lut12Bit where AppController.canDisplay12Bit():
             control(NSLocalizedString("Display", comment: ""), palette: NSLocalizedString("Display type", comment: ""), toolTip: NSLocalizedString("Display type", comment: ""), view: viewer.horos_display12bitToolbarItemView)
-        case Catalog.cobbAngle:
-            button(NSLocalizedString("Cobb", comment: ""), toolTip: NSLocalizedString("Cobb's Angle", comment: ""), image: NSImage.toolbarImageNamed("CobbAngle.tif"),
-                   target: nil, action: #selector(ViewerController.switchCobbAngle(_:)))
         case Catalog.threeDPosition:
             button(NSLocalizedString("3D Pos", comment: ""), toolTip: nil, image: NSImage.toolbarImageNamed("OrientationWidget.tif"),
                    target: nil, action: #selector(ViewerController.threeDPanel(_:)))
@@ -347,6 +344,12 @@ private let maxScreens = 10
         case Catalog.navigator:
             button(NSLocalizedString("Navigator", comment: ""), toolTip: nil, image: NSImage.toolbarImageNamed(Catalog.navigator),
                    target: nil, action: #selector(ViewerController.navigator(_:)))
+        case Catalog.masks:
+            // The panel of this viewer, found by the toolbar that holds the item.
+            let masks = NSLocalizedString("Masks", comment: "The mask layers of a 2D viewer: title of their panel and of the toolbar item that opens it")
+            button(masks, toolTip: NSLocalizedString("Show and change the masks laid over this series", comment: "Tooltip of the Masks toolbar item of the 2D viewer"),
+                   image: NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: masks),
+                   target: ViewerMasksCommands.shared, action: ViewerMasksCommands.showPanelAction)
         default:
             if let shortcut = Catalog.threeDShortcut(itemIdent) {
                 newItem.label = NSLocalizedString(shortcut.label, comment: "Toolbar shortcut to a 3D viewer")
@@ -591,16 +594,6 @@ private let maxScreens = 10
         }
 
         viewer.setSyncButtonBehavior(viewer)
-    }
-
-    /// Shows or hides the Cobb angle; showing it shows every ROI's information.
-    func switchCobbAngle() {
-        let shown = !preferences[ViewerPreferences.displayCobbAngle]
-        preferences.set(shown, for: ViewerPreferences.displayCobbAngle)
-
-        if preferences[ViewerPreferences.roiTextIfSelected] && shown {
-            preferences.set(false, for: ViewerPreferences.roiTextIfSelected) // To display the Cobbs value -> show all ROIs information
-        }
     }
 
     /// The 12-bit toolbar item: its first cell turns the 12-bit LUT on.

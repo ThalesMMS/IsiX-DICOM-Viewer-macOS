@@ -33,15 +33,29 @@ public struct RefusedPluginNotice: Sendable {
         public let path: String
         public let version: String?
         public let reason: String
+        /// Whether the bundle was refused because another one with its
+        /// identifier was loaded.
+        public let isDuplicate: Bool
 
-        public init(path: String, version: String?, reason: String) {
+        public init(path: String, version: String?, reason: String, isDuplicate: Bool = false) {
             self.path = path
             self.version = version
             self.reason = reason
+            self.isDuplicate = isDuplicate
         }
 
         /// The bundle's file name, as the plugins list names it.
         public var name: String { (path as NSString).lastPathComponent }
+
+        /// How the notice names the bundle: its file name and, in
+        /// parentheses, the version it declares, `noVersion` when it declares
+        /// none. A copy refused for another one is named by where it is, the
+        /// home folder as a tilde: the two may have one file name and one
+        /// version, and what tells them apart is the folder to remove it from.
+        public func noticeName(noVersion: String) -> String {
+            if isDuplicate { return (path as NSString).abbreviatingWithTildeInPath }
+            return "\(name) (\(version ?? noVersion))"
+        }
     }
 
     /// The file that keeps the refusals of the last launch.
@@ -110,7 +124,9 @@ public extension RefusedPluginNotice {
 
 public extension PluginInspection {
     /// The architectures of the executable when none of them is the one this
-    /// process runs as; nil when the architecture is not what stops it.
+    /// process runs as; nil when the architecture is not what stops it. Code
+    /// for Apple silicon refused under Rosetta is not foreign: this Mac loads
+    /// it once the application runs natively.
     var foreignArchitectures: [String]? {
         for diagnostic in diagnostics {
             if case .architectureMismatch(let found, _) = diagnostic { return found }

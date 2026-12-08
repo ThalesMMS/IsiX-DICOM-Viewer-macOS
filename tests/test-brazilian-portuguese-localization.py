@@ -60,6 +60,8 @@ ui_same = {
     # Words Brazilian Portuguese writes as English does, the keys of the keyboard,
     # and the design-time items of a menu.
     'Menu', 'Host', 'Host:', 'Linear', 'Slab:', '%d pixels', 'option return',
+    # The DIMSE status of a failed retrieve, as the print script's « o status %d ».
+    'status 0x%@', 'status 0x%@ %@',
     'Item', 'Item 1', 'Item 3', 'Volume: XXX cm3\nA\nB\nC\nD',
     # The names of an attribute, of an algorithm, of a file format, of a film
     # destination of a DICOM print and of two applications.
@@ -73,7 +75,7 @@ for key, translated in pt.items():
     if key in literal_percent:
         assert original.count('%') == translated.count('%'), key
     else:
-        assert Counter(fmt.findall(original)) == Counter(fmt.findall(translated)), f'Formats: {key!r}'
+        assert residual.format_arguments(original) == residual.format_arguments(translated), f'Formats: {key!r}'
     assert Counter(c for c in original if c in '\n\r\t') == Counter(c for c in translated if c in '\n\r\t'), f'Escapes: {key!r}'
     if translated == original:
         assert residual.is_residual(key, original) or key in ui_same, f'Untranslated: {key!r}'

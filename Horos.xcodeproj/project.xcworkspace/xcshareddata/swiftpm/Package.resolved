@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ThalesMMS/DICOM-Swift.git",
       "state" : {
-        "revision" : "1fc34e5a20ad9bc09cdbe2a4e6ba5da09b95567b",
-        "version" : "4.0.0"
+        "revision" : "795b9e0998b0583ecc26a6dde10011a051621374",
+        "version" : "4.1.1"
       }
     },
     {

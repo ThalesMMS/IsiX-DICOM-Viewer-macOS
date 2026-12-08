@@ -273,7 +273,7 @@ extension ProcessGraph {
     nonisolated(unsafe) static var requested: [String] = []
     nonisolated(unsafe) static var markerDuring: [String] = []
     struct Outcome {
-        enum State { case loaded, incompatible, failed }
+        enum State { case loaded, incompatible, duplicate, failed }
         var state: State
         var reason: String
     }

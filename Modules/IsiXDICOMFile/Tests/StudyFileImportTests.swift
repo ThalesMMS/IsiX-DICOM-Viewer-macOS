@@ -160,4 +160,64 @@ import Testing
         #expect(Rules.imageRefusal(width: 65536, height: 1) != nil)
         #expect(Rules.imageRefusal(width: 0, height: 10) != nil)
     }
+
+    // MARK: - A new study
+
+    @Test func aNewStudyNeedsAPatientNameAndID() {
+        var typed = Rules.NewStudy(patientName: "", patientID: "", studyDate: created, studyDescription: "")
+        #expect(!typed.isComplete)
+        typed.patientName = "Doe^Jane"
+        #expect(!typed.isComplete, "no ID")
+        typed.patientID = "   \n"
+        #expect(!typed.isComplete, "an ID of spaces is none")
+        typed.patientID = "F-001"
+        #expect(typed.isComplete)
+        typed.patientName = " \t "
+        #expect(!typed.isComplete, "a name of spaces is none")
+        #expect(typed.values(studyInstanceUID: "1.2.3", timeZone: utc) == nil)
+        typed.patientName = "Doe^Jane"
+        #expect(typed.values(studyInstanceUID: "", timeZone: utc) == nil, "no UID, no study")
+    }
+
+    @Test func aNewStudyCarriesWhatWasTypedItsUIDAndItsDate() throws {
+        let typed = Rules.NewStudy(patientName: "  Doe^Jane ", patientID: "F-001\n", studyDate: created,
+                                   studyDescription: " Film scans ")
+        let values = try #require(typed.values(studyInstanceUID: "1.2.826.0.1.3680043.2.1125.9", timeZone: utc))
+        #expect(values.identifiesStudy)
+        #expect(values[.patientName] == "Doe^Jane")
+        #expect(values[.patientID] == "F-001")
+        #expect(values[.studyInstanceUID] == "1.2.826.0.1.3680043.2.1125.9")
+        #expect(values[.studyDate] == "20261108")
+        #expect(values[.studyTime] == "090807")
+        #expect(values[.studyDescription] == "Film scans")
+        for field in [Rules.StudyField.patientBirthDate, .patientSex, .studyID, .accessionNumber, .referringPhysicianName] {
+            #expect(values[field] == "", "\(field) is not typed")
+        }
+
+        // The objects of a new study carry it whole, with the empty type 2 values.
+        let v = self.values(Rules.attributes(of: .image, study: values, series: series, instanceNumber: 1,
+                                             documentTitle: "", created: created, timeZone: utc))
+        #expect(v[0x0010_0010] == "Doe^Jane" && v[0x0010_0020] == "F-001")
+        #expect(v[0x0020_000d] == "1.2.826.0.1.3680043.2.1125.9")
+        #expect(v[0x0008_0020] == "20261108" && v[0x0008_1030] == "Film scans")
+        #expect(v[0x0010_0030] == "" && v[0x0008_0050] == "")
+    }
+
+    @Test func aNewStudyDayIsTheOneTypedInTheTimeZone() throws {
+        // 2026-11-08 09:08:07 UTC is still the 7th in Honolulu, ten hours behind.
+        let typed = Rules.NewStudy(patientName: "A", patientID: "1", studyDate: created, studyDescription: "")
+        let honolulu = try #require(TimeZone(identifier: "Pacific/Honolulu"))
+        let values = try #require(typed.values(studyInstanceUID: "1.2", timeZone: honolulu))
+        #expect(values[.studyDate] == "20261107")
+        #expect(values[.studyTime] == "230807")
+    }
+
+    @Test func aNewStudyWritesEachValueAsOneValueOfItsLength() {
+        #expect(Rules.NewStudy.cleaned("Smith\\John") == "Smith/John", "a backslash would make two values")
+        #expect(Rules.NewStudy.cleaned("two\nlines") == "two lines")
+        let long = String(repeating: "x", count: 80)
+        #expect(Rules.NewStudy.cleaned(long).count == Rules.NewStudy.maximumLength)
+        #expect(Rules.NewStudy.cleaned(String(repeating: "y", count: 63) + "   z") == String(repeating: "y", count: 63),
+                "no space left at the end of the cut")
+    }
 }

@@ -121,6 +121,12 @@ import UniformTypeIdentifiers
 
         record.points = points
         record.patientPoints = patientPoints
+        if roi is VolumePathROI {
+            // The format has no record for a path through the volume, and its
+            // points on one image are not the path.
+            NSLog("ROI interchange: path \"%@\" is a path through the volume, which the format does not hold; not exported", (roi.name ?? "") as NSString)
+            return nil
+        }
         if let physical = roi as? HorosVolumeLengthROI {
             // A Length without its patient endpoints has nothing to export: the
             // pixel pair is only a preview of them.

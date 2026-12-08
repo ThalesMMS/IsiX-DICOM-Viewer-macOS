@@ -38,7 +38,17 @@ checks = [
     ('class' in swift and 'HorosFederatedSearch' in swift, 'Swift federated search is the new component'),
     ('@objc(federatedStudiesMatchingPredicate:excludingDatabasePath:applyingUser:)' in plugins,
      'the browser publishes the aggregate query'),
-    ('BrowserController.federatedStudies(matching: filterPredicate' in study_list, 'a UI search asks the chosen databases'),
+    ('FederatedStudySearch(source: .process).found(matching: filterPredicate' in study_list, 'a UI search asks the chosen databases'),
+    # A database opened for a path is kept by nobody else, and its studies
+    # lose their context with it: the search hands the databases over with
+    # the studies, and the list holds those of the rows it has.
+    ('origins.append(reading)' in federated and 'origins: &searchedOrigins' in study_list
+     and 'private var federatedOrigins: [DicomDatabase] = []' in study_list
+     and 'federatedOrigins = FederatedListOrigins.kept(rows: held' in study_list
+     and 'withExtendedLifetime(previousOrigins)' in study_list,
+     'the study list keeps open the databases of the rows a search added, until a refresh lists none of them'),
+    ('database.assignedName == nil, let name = FederatedSearch.name(ofSourceAtPath: sourcePath, in: listed)' in federated,
+     'a database the search is the first to open takes the name the Sources list shows'),
     ('FederatedSearch.displayName(name as? String,' in federated and 'FederatedStudySearch.listName(' in cells,
      'the study list shows origin for a foreign hit'),
     ('FederatedStudySearch(source:' in plugins and 'DicomDatabase(atPath: sourcePath)' in federated,

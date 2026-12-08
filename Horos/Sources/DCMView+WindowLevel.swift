@@ -471,7 +471,7 @@ extension DCMView {
 
             self.prepareToRelease()
 
-            self.computeColor()
+            // No marking of the viewers here: a view may hear of the closing before its viewer, which still counts then (ViewerWindowBorder.windowClosed).
         }
     }
 

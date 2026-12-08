@@ -46,11 +46,6 @@ import simd
 // The file-level static of the former MPRController.m.
 private let deg2rad: Float = Float(Double.pi / 180.0)
 
-/// An ivar of the former class that was assigned, not retained.
-private struct Unretained<T: AnyObject> {
-    unowned(unsafe) var object: T?
-}
-
 /// +[NSArray arrayWithObject:] and +[NSMutableArray arrayWithObject:], which
 /// raise for nil as the former code did (inside its @try).
 private func arrayWithObject(_ object: Any?) -> NSArray {
@@ -152,7 +147,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     private var pressInPlane = false // A press in a plane under way: see planePressBegan().
     private weak var pressEntry: AnyObject?
 
-    /// viewer2D and fusedViewer2D: assigned, not retained.
+    /// viewer2D and fusedViewer2D: assigned, not retained; each viewer clears its field as it is released (UnretainedViewers).
     private unowned(unsafe) var viewer2D: ViewerController? = nil
     private unowned(unsafe) var fusedViewer2D: ViewerController? = nil
     /// hiddenVRController: made and retained by the initializer, a reference
@@ -163,10 +158,10 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     /// filesList, pixList and volumeData: assigned, not retained; the viewer
     /// that opened the MPR owns them.
-    private var filesListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
-    nonisolated(unsafe) private var pixListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
-    private unowned(unsafe) var _originalPix: DCMPix? = nil
-    private var volumeDataStorage = [Unretained<NSData>](repeating: Unretained(object: nil), count: Int(MAX4D))
+    var filesListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
+    nonisolated(unsafe) var pixListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
+    unowned(unsafe) var _originalPix: DCMPix? = nil
+    var volumeDataStorage = [Unretained<NSData>](repeating: Unretained(object: nil), count: Int(MAX4D))
     private var avoidReentry = false
 
     // Instance variables that only older copies of the headers of the former
@@ -567,8 +562,6 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     public static func angleBetweenVector(_ a: UnsafeMutablePointer<Float>!, andPlane orientation: UnsafeMutablePointer<Float>!) -> Double {
         var sc = [Double](repeating: 0, count: 2)
 
-//
-
         sc[0] = Double(a[0] * orientation[0] + a[1] * orientation[1] + a[2] * orientation[2])
         sc[1] = Double(a[0] * orientation[3] + a[1] * orientation[4] + a[2] * orientation[5])
 
@@ -609,6 +602,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
         self.isInitializing = true
         self.viewer2D = viewer
+        UnretainedViewers.note(self, keeps: viewer) { $0.viewer2D = nil; $0.forgetViewerSeries() }
         self.keptViewerGraph = viewer?.sessionGraph
         self.capturePlaneStateLocation()
 
@@ -660,6 +654,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         volumeDataStorage[0].object = volume
 
         fusedViewer2D = fusedViewer
+        UnretainedViewers.note(self, keeps: fusedViewer) { $0.fusedViewer2D = nil; $0.forgetFusedSeries() }
         fileListOfOlderSDK = files
         blendingControllerOfOlderSDK = fusedViewer
         blendingOfOlderSDK = fusedViewer != nil
@@ -1616,7 +1611,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         for case let r as ROI in roiListCopy {
             viewer2D?.delete(r.parent)
         }
-
+        s?.planeROIs.removeAll() // All of the view's ROIs: those of its other planes do not come back either.
         s?.curRoiList?.removeAllObjects()
 
         s?.setIndex(s?.curImage ?? 0)
@@ -3110,8 +3105,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
             self.preferenceStore.set(self.displayMousePosition, for: ReconstructionPreferences.mprDisplaysMousePosition)
 
-            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(updateViewsAccordingToFrame(_:)), object: nil)
-            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(delayedFullLODRendering(_:)), object: nil)
+            // Every request, whatever it was made with: a scroll asks for the full resolution with its plane, and that one, left pending, kept this controller alive after its window and its viewer.
+            NSObject.cancelPreviousPerformRequests(withTarget: self)
 
             NotificationCenter.default.removeObserver(self)
             PatientCrosshairController.shared.clear(owner: self)
@@ -3129,6 +3124,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             hiddenVRView = nil
             // The window can outlive this controller and still draw its planes: they let go of both now.
             for view in [mprView1, mprView2, mprView3] { view?.detachFromWindowController() }
+            // Once closed, the window no longer holds the viewer to its series, which it may free while this controller lives.
+            forgetViewerSeries()
+            forgetFusedSeries()
 
             ob?.content = nil // To allow the dealloc of MPRController ! otherwise memory leak
 

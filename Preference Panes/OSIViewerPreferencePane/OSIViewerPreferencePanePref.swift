@@ -110,9 +110,19 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
     }
 
     private func finishInitOnMainActor() {
-        instantiatePaneNib(named: "OSIViewerPreferencePanePref", topLevelObjects: &_tlos)
+        // The rows built in code are laid out from left to right beside those
+        // of the nib. In a language written from right to left the mirror has
+        // to move them too: the nib is loaded without it, the rows are built,
+        // and then every window is mirrored with what it holds by now.
+        instantiatePaneNib(named: "OSIViewerPreferencePanePref", mirrors: false, topLevelObjects: &_tlos)
 
         if self is OSIViewerROIPreferencePanePref { addROIStatisticsChecks() }
+
+        if PaneMirror.isNeeded() {
+            for case let window as NSWindow in _tlos ?? [] {
+                if let content = window.contentView { PaneMirror.mirror(contentsOf: content) }
+            }
+        }
 
         if let contentView = paneWindow?.contentView {
             self.mainView = contentView
@@ -130,6 +140,9 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
 
     /// Put the compact label setting beside the statistics it overrides.
     /// Build the controls here so that every localized copy of the pane gets them.
+    /// The frames are those of a language written from left to right, and each
+    /// control is held to the left side as the rows of the nib are: the caller
+    /// mirrors the pane after this, which moves them and the side they hold to.
     private func addROIStatisticsChecks() {
         let backgroundPath = "values." + ROILabelContrast.backgroundKey
         guard let content = paneWindow?.contentView,
@@ -166,6 +179,7 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         compact.sizeToFit()
         compact.setFrameOrigin(NSPoint(x: 12, y: rowY + rowSpacing + 4))
         compact.bind(.value, to: defaults, withKeyPath: compactPath, options: nil)
+        compact.autoresizingMask = [.maxXMargin]
         inner.addSubview(compact)
 
         // The compact mode can be switched on from the ROI menu and forgotten:
@@ -183,11 +197,13 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
                             width: min(note.frame.width, max(0, inner.bounds.width - noteX - 12)), height: note.frame.height)
         note.bind(.hidden, to: defaults, withKeyPath: compactPath,
                   options: [.valueTransformerName: NSValueTransformerName.negateBooleanTransformerName])
+        note.autoresizingMask = [.maxXMargin]
         inner.addSubview(note)
 
         let label = NSTextField(labelWithString: NSLocalizedString("Statistics shown:", comment: "Viewers pane: the checks of the statistics ROI labels show"))
         label.sizeToFit()
         label.setFrameOrigin(NSPoint(x: 12, y: rowY + 4))
+        label.autoresizingMask = [.maxXMargin]
         inner.addSubview(label)
         var x = label.frame.maxX + 10
         for statistic in ROILabelPresentation.statisticKinds {
@@ -198,6 +214,7 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
                        withKeyPath: "values." + ROILabelPresentation.defaultsKey(forStatistic: statistic), options: nil)
             check.bind(.enabled, to: defaults, withKeyPath: compactPath,
                        options: [.valueTransformerName: NSValueTransformerName.negateBooleanTransformerName])
+            check.autoresizingMask = [.maxXMargin]
             inner.addSubview(check)
             x = check.frame.maxX + 12
         }

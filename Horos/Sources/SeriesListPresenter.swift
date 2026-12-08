@@ -82,11 +82,6 @@ import IsiXPreferences
     static func displayedViewers() -> [ViewerController] {
         ViewerController.getDisplayed2DViewers()?.compactMap { $0 as? ViewerController } ?? []
     }
-
-    /// The image views of the viewer, as it lists them.
-    func imageViews() -> [DCMView] {
-        viewer.imageViews()?.compactMap { $0 as? DCMView } ?? []
-    }
 }
 
 extension ViewerController {
@@ -697,31 +692,50 @@ extension SeriesListPresenter {
         return SeriesListModel(studies: studies, countedCells: countedCells, windowStudy: Self.windowStudy(of: viewer))
     }
 
-    /// Which of the patient's open studies the window of `viewer` shows, by
-    /// the rule that colours the frame of its active view: the fill of the
-    /// series the viewer shows in its list, their highlight in its series
-    /// menu and that frame have the colour of one study. Where no frame is
-    /// drawn, one window with the study it was opened with, the study is the
-    /// one the window's "Previous" mark says.
+    /// Which of the patient's studies the colours of the window of `viewer`
+    /// stand for, as WindowFrameRule (IsiXImaging) rules it over the window's
+    /// "Previous" mark, the windows on screen, the study the window was opened
+    /// with and whether a window alone on screen is given the colours of a
+    /// previous exam. Every colour of the window's study asks here, so they
+    /// are those of one study: the frame of its active view, the fill of the
+    /// series the viewer shows in its list and their highlight in its series
+    /// menu, and the number of a series it shows, on the thumbnail and on the
+    /// image.
     static func windowStudy(of viewer: ViewerController) -> SeriesIdentity.Study {
         let marked = SeriesListIdentification.study(of: viewer)
         guard let graph = viewer.sessionGraph else { return marked }
-        let frame = WindowFrameRule.frame(severalOnScreen: graph.registry.severalViewersAreOnScreen, isActive: true, study: marked,
-                                          studies: graph.windowStudies)
-        if case .study(let study) = frame { return study }
-        return marked
+        return WindowFrameRule.study(severalOnScreen: graph.registry.severalViewersAreOnScreen, marked: marked, studies: graph.windowStudies,
+                                     coloursLoneWindow: PreviousStudyMark.coloursLoneWindow)
+    }
+
+    /// Whether the window of `viewer` shows a previous exam of its patient:
+    /// what "Previous" on its image says, by the same rule over the same
+    /// mark. A window alone on screen says it with the label alone unless it
+    /// is given the colours too.
+    static func showsPreviousStudy(in viewer: ViewerController) -> Bool {
+        let marked = SeriesListIdentification.study(of: viewer)
+        guard let graph = viewer.sessionGraph else { return marked == .previous }
+        return WindowFrameRule.showsPreviousStudy(severalOnScreen: graph.registry.severalViewersAreOnScreen, marked: marked,
+                                                  studies: graph.windowStudies)
     }
 
     /// Builds the series menu's first item and, when the list shows, the list:
     /// its cells from the model of the patient's studies, the comparatives
-    /// button, then the views' colours and the series menu. While the window
-    /// is not visible, checkBuilt() does it later: a faster opening.
+    /// button, then the marks of the windows, once, and the series menu. While
+    /// the window is not visible, checkBuilt() does it later: a faster opening.
+    ///
+    /// A hidden list makes no cell, and the windows are marked all the same
+    /// (SeriesListDock.build, IsiXImaging): "Previous", the frame and the
+    /// colours of the studies are the windows', and a build is how this one
+    /// learns that another opened, closed, came forward or changed its study.
     ///
     /// With `selectionOnly`, the cells of a list that shows the same series
     /// only take their new colours and frames.
     func build(showSelected: Bool, selectionOnly: Bool = false) {
-        if viewer.window?.isVisible != true { return }
-        if viewer.horos_windowWillClose { return }
+        let steps = SeriesListDock.build(windowVisible: viewer.window?.isVisible == true, windowClosing: viewer.horos_windowWillClose) {
+            isListVisible()
+        }
+        if steps == .nothing { return }
 
         // The series menu builds all its items later, when needed.
         viewer.horos_needsToBuildSeriesPopupMenu = true
@@ -741,7 +755,8 @@ extension SeriesListPresenter {
         viewer.horos_seriesPopupMenu?.menu?.addItem(menuItem)
         viewer.horos_seriesPopupContextualMenu?.title = viewer.currentSeries()?.name ?? NSLocalizedString("Unnamed", comment: "")
 
-        if isListVisible() == false {
+        if steps == .marks {
+            ViewerStudyColouring.markDisplayedViewers(asking: viewer)
             return
         }
 
@@ -762,9 +777,10 @@ extension SeriesListPresenter {
 
         if outcome.noStudy { return }
 
-        for view in imageViews() {
-            view.computeColor()
-        }
+        // One marking for the build, as a hidden list has: it marks every
+        // window, whatever the number of this one's views. It comes before
+        // the series menu, which reads the marks and gives none.
+        ViewerStudyColouring.markDisplayedViewers(asking: viewer)
 
         viewer.buildSeriesPopup()
 

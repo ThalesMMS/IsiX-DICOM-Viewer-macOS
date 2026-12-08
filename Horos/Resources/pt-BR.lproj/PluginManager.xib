@@ -192,7 +192,7 @@
                                         <button verticalHuggingPriority="750" id="dNG-hG-PSZ">
                                             <rect key="frame" x="667" y="10" width="199" height="32"/>
                                             <autoresizingMask key="autoresizingMask" flexibleMinX="YES" flexibleMaxY="YES"/>
-                                            <buttonCell key="cell" type="push" title="Desinstalar plugin selecionado" bezelStyle="rounded" alignment="center" borderStyle="border" inset="2" id="e71-Z0-1iS">
+                                            <buttonCell key="cell" type="push" title="Desinstalar plug-in selecionado" bezelStyle="rounded" alignment="center" borderStyle="border" inset="2" id="e71-Z0-1iS">
                                                 <behavior key="behavior" pushIn="YES" lightByBackground="YES" lightByGray="YES"/>
                                                 <font key="font" metaFont="system"/>
                                             </buttonCell>
@@ -203,7 +203,7 @@
                                         <textField hidden="YES" horizontalHuggingPriority="251" verticalHuggingPriority="750" id="8vS-5X-10a">
                                             <rect key="frame" x="9" y="53" width="430" height="21"/>
                                             <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMaxY="YES"/>
-                                            <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="left" title="Plugins não são carregados em modo protegido" id="6iv-KU-g57">
+                                            <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="left" title="Plug-ins não são carregados em modo protegido" id="6iv-KU-g57">
                                                 <font key="font" metaFont="system" size="17"/>
                                                 <color key="textColor" red="1" green="0.0" blue="0.0" alpha="1" colorSpace="calibratedRGB"/>
                                                 <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>

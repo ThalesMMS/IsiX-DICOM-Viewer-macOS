@@ -112,7 +112,20 @@ emit("silent", report("C-MOVE", 0xb000, nil, 1, 1, 0, 0).summary)
 // A status the network layer cannot name gives the number back; saying it twice
 // is not saying more.
 emit("unnamed", report("C-GET", 0xc000, "Unknown Status: 0xc000", 2, 4, 0, 4).summary)
+
+// The notice's sentences, from the catalogs of the user's language; the
+// operation and the status the peer named stay as DICOM names them.
+emit("partialNotice", partial.localizedSummary)
+emit("cancelNotice", RetrieveCompletion.localizedCancellationSummary(operation: "C-MOVE", received: 1, expected: 6, confirmed: true))
 '''
+
+# Two of the notice's sentences in Brazilian Portuguese, as the app's catalog
+# has them.
+PORTUGUESE = (
+    ('%@ incomplete: %lu of %lu sub-operations arrived, %lu failed, %lu with warnings, %lu not attempted (%@)',
+     '%@ incompleto: suboperações recebidas: %lu de %lu; com falha: %lu; com avisos: %lu; não tentadas: %lu (%@)'),
+    ('%@ cancelled: %lu of %lu instances received.', '%@ cancelado: instâncias recebidas: %lu de %lu.'),
+)
 
 results = {}
 if not completion.exists():
@@ -138,6 +151,19 @@ else:
                 for line in run.stdout.splitlines():
                     key, _, value = line.partition('\t')
                     results[key] = value
+                # Read in another language, with the catalogs next to the tool
+                # as the app's are in its bundle.
+                (Path(directory) / 'en.lproj').mkdir()
+                (Path(directory) / 'en.lproj/Localizable.strings').write_text('\n', encoding='utf-8')
+                (Path(directory) / 'pt-BR.lproj').mkdir()
+                (Path(directory) / 'pt-BR.lproj/Localizable.strings').write_text(
+                    ''.join('"%s" = "%s";\n' % pair for pair in PORTUGUESE), encoding='utf-8')
+                translated = subprocess.run([str(binary), '-AppleLanguages', '(pt-BR)'], capture_output=True, text=True)
+                if translated.returncode != 0:
+                    failures.append('the driver failed in another language: %s' % translated.stderr[-800:])
+                for line in translated.stdout.splitlines():
+                    key, _, value = line.partition('\t')
+                    results['pt-BR ' + key] = value
 
 if results:
     expected = {
@@ -172,6 +198,15 @@ if results:
         'unnamed': 'C-GET incomplete: 2 of 10 sub-operations arrived, 4 failed, '
                    '0 with warnings, 4 not attempted (status 0xc000)',
     }
+    expected.update({
+        # Without a catalog of the language the notice says the log's English.
+        'partialNotice': expected['partialSummary'], 'cancelNotice': expected['cancelConfirmed'],
+        # In Portuguese the notice is in the user's language and the log stays in English.
+        'pt-BR partialNotice': 'C-MOVE incompleto: suboperações recebidas: 4 de 6; com falha: 2; com avisos: 0; '
+                               'não tentadas: 0 (status 0xb000 Warning: SubOperationsCompleteOneOrMoreFailures)',
+        'pt-BR cancelNotice': 'C-MOVE cancelado: instâncias recebidas: 1 de 6.',
+        'pt-BR partialSummary': expected['partialSummary'], 'pt-BR cancelConfirmed': expected['cancelConfirmed'],
+    })
     for key, want in expected.items():
         got = results.get(key)
         if got != want:
@@ -194,6 +229,8 @@ else:
         failures.append('nothing decides whether the move brought back everything')
     if 'Move Failed' not in move or 'completion.summary' not in move:
         failures.append('an incomplete move is not reported to the user with what it lost')
+    if 'NSLocalizedString("Move Failed", comment: ""), "\\(completion.localizedSummary)' not in move:
+        failures.append('the notice of an incomplete move is not in the language of the user')
     # 0xB000 is a warning; branching on the status is what missed it.
     if 'DICOM_WARNING_STATUS' in move or '0xb000' in move.lower():
         failures.append('the move still decides by status, which reads 0xB000 as an arrival')
@@ -212,6 +249,28 @@ else:
         failures.append('the C-GET report has drifted away from the C-MOVE one')
     if 'Get Failed' not in get:
         failures.append('an incomplete retrieval is not reported to the user at all')
+    if 'NSLocalizedString("Get Failed", comment: ""), "\\(completion.localizedSummary)' not in get:
+        failures.append('the notice of an incomplete C-GET is not in the language of the user')
+for retrieve in (move, get):
+    if any('localizedSummary' in line for line in retrieve.splitlines() if 'NSLog(' in line or 'receiveFailedError' in line):
+        failures.append('the log of a retrieve is in the language of the user')
+
+# --- an operation without an answer is not an answer --------------------------
+# An aborted association or a time that ran out leaves zero counters: recorded,
+# they read as a request the node answered, and the rounds that recover
+# omissions asked the same node again at once, with a notice each time.
+for name, retrieve in (('C-MOVE', move), ('C-GET', get)):
+    if retrieve and ('if result.condition == nil {\n            inventory?.record(operation: "%s"' % name) not in retrieve:
+        failures.append('the %s that ended on a condition is recorded as answered by the node' % name)
+network = (root / 'Horos/Sources/DCMTKQueryNode+Network.swift').read_text(encoding='utf-8')
+aborted = network.find('failure.conditionKind == .peerAbortedAssociation {')
+if aborted < 0 or 'if service == .moveStudyRoot || service.isGet { succeed = false }' not in network[aborted:aborted + 600]:
+    failures.append('a C-MOVE or C-GET the peer aborted still returns as delivered, and is asked again')
+retrieve_flow = (root / 'Horos/Sources/DCMTKQueryNode+Retrieve.swift').read_text(encoding='utf-8')
+if 'requestUnanswered = try retrieveDIMSE(' not in retrieve_flow or '&& !requestUnanswered {' not in retrieve_flow:
+    failures.append('the recovery rounds still ask a node that left a request without an answer')
+if 'return pass.unanswered' not in retrieve_flow:
+    failures.append('the STUDY or SERIES level does not say that a request went unanswered')
 
 for failure in failures:
     print('FAIL: %s' % failure)

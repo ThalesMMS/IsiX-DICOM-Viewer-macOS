@@ -37,14 +37,13 @@
 //
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
-import Accelerate
 import Foundation
 
 // The reslice of a 2D viewer's stack along its rows (X) or its columns (Y):
-// the dimensions and spacings of the new slices, their orientation, and the
-// pixel loops that gather them from the stack. The viewer reads its DCMPix,
-// allocates the new volume and applies the answers; nothing here knows DCMPix
-// or the viewer.
+// the dimensions and spacings of the new slices, their orientation and the
+// place of their rows, and the pixel loops that gather them from the stack.
+// The viewer reads its DCMPix, allocates the new volume and applies the
+// answers; nothing here knows DCMPix or the viewer.
 
 /// What a reslice of a stack makes.
 public struct SeriesReslicePlan: Equatable, Sendable {
@@ -54,20 +53,24 @@ public struct SeriesReslicePlan: Equatable, Sendable {
     /// The width of the new slices (even).
     public let width: Int
     /// The height of the new slices (even): one row per slice of the stack,
-    /// or more when the rows are scaled to square pixels.
+    /// or more when the rows are resampled to square pixels.
     public let height: Int
     public let spacingX: Double
     public let spacingY: Double
-    /// The rows gathered from the stack are scaled to `height` rows.
+    /// The rows gathered from the stack are resampled to `height` rows,
+    /// `spacingY` apart.
     public let square: Bool
     /// A small stack would have been squared, but the scaled slices would
     /// not have had more rows than the stack has slices.
     public let squareAbandoned: Bool
+    /// The stack's interval between slices, with its sign: positive when the
+    /// slices follow their normal.
+    public let sliceInterval: Double
 
     /// The reslice of `count` slices of `width`×`height` pixels along their
     /// rows (direction 0) or their columns (any other direction). A stack of
     /// fewer than 100 slices of at most 256×256 is squared: its rows are
-    /// scaled to the slice interval, unless that would not add rows.
+    /// resampled to the slice interval, unless that would not add rows.
     public init(direction: Int, sliceCount count: Int, width: Int, height: Int,
                 spacingX: Double, spacingY: Double, sliceInterval: Double) {
         var square = count < 100 && height <= 256 && width <= 256
@@ -101,6 +104,7 @@ public struct SeriesReslicePlan: Equatable, Sendable {
         self.spacingY = ySpace
         self.square = square
         squareAbandoned = abandoned
+        self.sliceInterval = sliceInterval
     }
 
     /// The ratio of the new slices' pixels.
@@ -112,6 +116,51 @@ public struct SeriesReslicePlan: Equatable, Sendable {
         return (count / 2) * 2 - 1
     }
 
+    // MARK: Where the new rows lie
+
+    // The rows gathered from a stack run from its last slice gathered to its
+    // first: gathered row g is slice count - 1 - g. Without squaring, each new
+    // row is a gathered row, |sliceInterval| apart. Squared, the new rows are
+    // `spacingY` apart and centred on the stack: their middle is the middle of
+    // the slices, and the first and last rows lie less than half a slice past
+    // the first and last slices, within them. Each new row is sampled where it
+    // lies, between the two slices around it, and its slice declares that
+    // place: its first row lies `firstRowOffset` from the reference slice.
+
+    /// The sign the new slices' columns take along the stack's normal
+    /// (`SeriesReslice.orientation`): they run from the last slice gathered to
+    /// the first, against the normal when the slices follow it (a positive
+    /// interval), along it when they go the other way.
+    public var orientationSign: Double { sliceInterval < 0 ? -1 : 1 }
+
+    /// How many of a stack's `count` slices the reslice gathers: all of them
+    /// when its rows are squared, as the squared rows span the whole stack;
+    /// an even number otherwise, one row each.
+    public func gatheredSliceCount(of count: Int) -> Int {
+        square ? count : count / 2 * 2
+    }
+
+    /// Where the squared rows are sampled, for `count` gathered slices: new
+    /// row r at gathered row `first + r × step`. Nil when the rows are not
+    /// squared: new row r is then gathered row r.
+    public func rowSampling(gathered count: Int) -> SeriesResliceRowSampling? {
+        guard square, count > 0 else { return nil }
+        let step = spacingY / abs(sliceInterval)
+        // The middle of the new rows, first + (height - 1) × step / 2, on the
+        // middle of the gathered rows, (count - 1) / 2.
+        let first = Double(count - 1).addingProduct(-Double(height - 1), step) / 2
+        return SeriesResliceRowSampling(first: first, step: step)
+    }
+
+    /// How far the first row of the new slices lies from slice `reference` of
+    /// the stack, in mm along the new slices' columns, for `count` gathered
+    /// slices: where `convertPix…` of the reference's row or column puts the
+    /// new slice's origin, this distance further.
+    public func firstRowOffset(gathered count: Int, referenceSlice reference: Int) -> Double {
+        let first = rowSampling(gathered: count)?.first ?? 0
+        return (first - Double(count - 1 - reference)) * abs(sliceInterval)
+    }
+
     /// A double converted to a C long as arm64 does: saturated, NaN to 0.
     static func cLong(_ value: Double) -> Int {
         if value.isNaN { return 0 }
@@ -119,6 +168,16 @@ public struct SeriesReslicePlan: Equatable, Sendable {
         if value <= -9223372036854775808.0 { return Int.min }
         return Int(value)
     }
+}
+
+/// Where the squared rows of a reslice are sampled among the rows gathered
+/// from the stack: new row r at gathered row `first + r × step`.
+public struct SeriesResliceRowSampling: Equatable, Sendable {
+    /// The gathered row (with its fraction) new row 0 is sampled at.
+    public let first: Double
+    /// Gathered rows from one new row to the next: the new rows' spacing over
+    /// the slices'.
+    public let step: Double
 }
 
 public enum SeriesReslice {
@@ -175,11 +234,39 @@ public enum SeriesReslice {
         }
     }
 
-    /// The first `rows` rows of `buffer` (`width` floats each) scaled in place
-    /// to `newRows` rows, in high quality.
-    public static func scaleRows(_ buffer: UnsafeMutablePointer<Float>, rows: Int, newRows: Int, width: Int) {
-        var source = vImage_Buffer(data: buffer, height: vImagePixelCount(rows), width: vImagePixelCount(width), rowBytes: width * 4)
-        var destination = vImage_Buffer(data: buffer, height: vImagePixelCount(newRows), width: vImagePixelCount(width), rowBytes: width * 4)
-        vImageScale_PlanarF(&source, &destination, nil, vImage_Flags(kvImageHighQualityResampling))
+    /// The `newRows` rows of `destination` (`width` floats each) sampled from
+    /// the `rows` rows of `source`: new row r at row `first + r × step` of the
+    /// source, linearly between the two rows around it; a new row past the
+    /// first or last row takes that row. A row sampled exactly on a source row
+    /// is a copy of it.
+    public static func resampleRows(_ source: UnsafePointer<Float>, rows: Int, into destination: UnsafeMutablePointer<Float>,
+                                    newRows: Int, width: Int, first: Double, step: Double) {
+        guard rows > 0, width > 0 else { return }
+        let last = Double(rows - 1)
+        for r in 0..<max(newRows, 0) {
+            var position = first.addingProduct(Double(r), step)
+            if !(position >= 0) { position = 0 }
+            if position > last { position = last }
+            var row = Int(position)
+            var fraction = Float(position - Double(row))
+            if row >= rows - 1 {
+                row = rows - 1
+                fraction = 0
+            }
+            let below = source + row * width
+            let target = destination + r * width
+            if fraction == 0 {
+                target.update(from: below, count: width)
+            } else {
+                let above = below + width
+                for x in 0..<width { target[x] = below[x].addingProduct(fraction, above[x] - below[x]) }
+            }
+        }
+    }
+
+    /// `origin` (three values) moved `distance` mm along the columns of
+    /// `orientation` (nine cosines).
+    public static func origin(_ origin: [Double], movedBy distance: Double, alongColumnsOf orientation: [Double]) -> [Double] {
+        (0..<3).map { origin[$0].addingProduct(distance, orientation[3 + $0]) }
     }
 }

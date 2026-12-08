@@ -200,7 +200,7 @@
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="켬:" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="6" transparent="YES" inset="2" id="604">
+                                            <buttonCell type="radio" title="지정일:" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="6" transparent="YES" inset="2" id="604">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>

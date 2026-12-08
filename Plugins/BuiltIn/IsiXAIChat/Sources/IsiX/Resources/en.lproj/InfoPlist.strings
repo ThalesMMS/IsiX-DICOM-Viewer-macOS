@@ -1,0 +1,2 @@
+/* The line the application's plugin manager shows under the plugin's name. */
+"CFBundleGetInfoString" = "A chat with an AI agent, on an OpenAI-compatible endpoint you choose, that finds and lists studies of the local database and makes albums of them.";

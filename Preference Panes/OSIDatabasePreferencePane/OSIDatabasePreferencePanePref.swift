@@ -40,6 +40,7 @@
 import Cocoa
 import PreferencePanes
 import IsiXDICOMFile
+import IsiXDatabase
 import IsiXPreferences
 
 /// The Database preference pane.
@@ -130,12 +131,79 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
         mainViewDidLoad()
 
         NSUserDefaultsController.shared.addObserver(self, forKeyPath: "values.dbFontSize", options: .new, context: nil)
+        NSUserDefaultsController.shared.addObserver(self, forKeyPath: Self.studyNameIconKeyPath, options: .new, context: nil)
     }
 
     deinit {
         NSLog("dealloc OSIDatabasePreferencePanePref")
 
         NSUserDefaultsController.shared.removeObserver(self, forKeyPath: "values.dbFontSize")
+        NSUserDefaultsController.shared.removeObserver(self, forKeyPath: Self.studyNameIconKeyPath)
+    }
+
+    /// The default the menu of the icon before a study's name is bound to.
+    private nonisolated static let studyNameIconKeyPath = "values." + DatabasePreferences.studyNameIcon.name
+
+    /// The menu of the icon before a study's name, made by the pane.
+    private var studyNameIconMenu: NSPopUpButton?
+
+    /// Adds the choice of the icon before a study's name in the study list
+    /// under the study-list options of the Database Display box, which the
+    /// nib does not have: the label in the box's column of labels, the menu
+    /// after it, both sized from their text so that every language fits. The
+    /// box is found by the option above, the same in every localized nib.
+    private func addStudyNameIconChoice() {
+        let root: NSView? = mainView
+        guard studyNameIconMenu == nil, let root,
+              let above = Self.subview(of: root, boundTo: "values.clearSearchAndTimeIntervalWhenSelectingAlbum"),
+              let box = above.superview else { return }
+        let smallFont = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .small))
+
+        let label = NSTextField(labelWithString: NSLocalizedString("Icon before the name:", comment: "Settings › Database: label of the menu that chooses what the icon before a study's name in the study list shows"))
+        label.controlSize = .small
+        label.font = smallFont
+        label.alignment = .right
+        label.lineBreakMode = .byClipping
+
+        let menu = NSPopUpButton(frame: .zero, pullsDown: false)
+        menu.controlSize = .small
+        menu.font = smallFont
+        (menu.cell as? NSPopUpButtonCell)?.lineBreakMode = .byTruncatingTail
+        let choices: [(StudyListRowStyle.IconMode, String)] = [
+            (.recency, NSLocalizedString("Recently acquired or received", comment: "Settings › Database: the icon before a study's name shows how recently it was acquired or received")),
+            (.notOpened, NSLocalizedString("Studies not opened", comment: "Settings › Database: the icon before a study's name marks the studies not opened yet")),
+            (.none, NSLocalizedString("None", comment: "")),
+        ]
+        for (mode, title) in choices {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.tag = mode.rawValue
+            menu.menu?.addItem(item)
+        }
+        menu.bind(.selectedTag, to: NSUserDefaultsController.shared, withKeyPath: Self.studyNameIconKeyPath, options: nil)
+        menu.setAccessibilityTitleUIElement(label)
+
+        // The nib's rows: labels 143 points wide at x 4, right-aligned, their
+        // menus 3 points after them, each label 5 points above its menu.
+        let labelWidth = max(143, ceil(label.fittingSize.width))
+        label.frame = NSRect(x: 4, y: 6, width: labelWidth, height: 14)
+        let menuX = label.frame.maxX + 3
+        menu.sizeToFit()
+        let menuWidth = min(ceil(menu.frame.width), max(0, box.bounds.width - menuX - 4))
+        menu.frame = NSRect(x: menuX, y: 1, width: menuWidth, height: 22)
+        for view in [label, menu] as [NSView] {
+            view.autoresizingMask = [.maxXMargin, .minYMargin]
+            box.addSubview(view)
+        }
+        studyNameIconMenu = menu
+    }
+
+    /// The first view under `view` whose value is bound to `keyPath`.
+    private static func subview(of view: NSView, boundTo keyPath: String) -> NSView? {
+        for subview in view.subviews {
+            if subview.infoForBinding(.value)?[.observedKeyPath] as? String == keyPath { return subview }
+            if let found = self.subview(of: subview, boundTo: keyPath) { return found }
+        }
+        return nil
     }
 
     /// The pane's window. `mainView` is declared nonnull, but a pane whose nib
@@ -157,6 +225,9 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
                         browser.refreshMatrix(browser)
                         browser.window?.display()
                     }
+                } else if keyPath == Self.studyNameIconKeyPath {
+                    // The list draws the icon of the choice from its next redraw.
+                    BrowserController.currentBrowser()?.horos_databaseOutline?.needsDisplay = true
                 }
             }
         }
@@ -351,6 +422,8 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
         newUsePatientBirthDateForUID = UserDefaults.standard.bool(forKey: "UsePatientBirthDateForUID")
         newUsePatientNameForUID = UserDefaults.standard.bool(forKey: "UsePatientNameForUID")
         newUsePatientIDForUID = UserDefaults.standard.bool(forKey: "UsePatientIDForUID")
+
+        addStudyNameIconChoice()
     }
 
     public override func didSelect() {

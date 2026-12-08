@@ -140,6 +140,22 @@ assert move_flow.count('!unsendableUIDs.contains(uid)') == 1 and 'if get {' in m
     'IMAGE level still asks for unsendable instances'
 assert move_flow.count('!RetrieveThreadGroup.anyCancelled(threads) || currentRetrieveInventory()?.nothingLeftToAsk == true') == 1, \
     'an IMAGE level refusal of only unsendable instances still falls back to the STUDY level'
+# The series asked after the one that failed are what leaves nothing to ask: the
+# worker of the IMAGE level cancels its own thread to report the failure, and a
+# request asked on a cancelled thread is given up before the node answers it.
+# Which requests follow a failure is the rule of ImageLevelRetrievePass in
+# IsiXDICOMNetwork, tested there; here, that the worker asks it after each
+# request and reports once, after its loop.
+worker = move_flow[move_flow.index('ActivityThread.startUnlisted(name: "IMAGE level retrieve")'):
+                   move_flow.index('RetrieveThreadGroup.wait(for: threads')]
+loop = worker[worker.index('for (request, report) in zip(requests, reports) {'):worker.index('if pass.failed {')]
+assert 'var pass = ImageLevelRetrievePass()' in worker and 'if !pass.asksNext { break }' in loop, \
+    'the worker of the IMAGE level does not ask its pass whether the next series is asked'
+assert loop.index('let answeredBefore = currentRetrieveInventory()?.answeredOperationCount') < loop.index('setupNetwork(') \
+    and 'ImageLevelRetrievePass.Answer(succeeded: succeeded, answered: answered)' in loop, \
+    'a request the node answered with a failure is not told from one no association carried'
+assert 'Thread.current.cancel()' not in loop and worker.count('Thread.current.cancel()') == 1, \
+    'the worker of the IMAGE level cancels its thread before its last request: the following series are given up'
 import sys
 sys.path.insert(0, str(root / 'tests'))
 from sources import class_text  # noqa: E402

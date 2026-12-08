@@ -124,7 +124,11 @@ public final class MenuShortcutPref: NSPreferencePane, NSTableViewDataSource, NS
 
     private func reloadCommands() {
         assignments = MenuShortcutCatalog.assignments(from: PreferencesSource.process.preferences)
-        commands = MenuShortcutCatalog.assignableCommands(pluginDescriptors: loadedPluginDescriptors())
+        // The commands of the 2D viewer, the reconstructions, the titles of the former plugins, then the
+        // commands of the plugins of the current API.
+        commands = MenuShortcutCatalog.viewerCommands()
+            + MenuShortcutCatalog.assignableCommands(pluginDescriptors: loadedPluginDescriptors())
+            + IsiXPluginHost.shared.shortcutCommands()
     }
 
     private func loadedPluginDescriptors() -> [[String: Any]] {
@@ -151,11 +155,17 @@ public final class MenuShortcutPref: NSPreferencePane, NSTableViewDataSource, NS
     }
 
     private func groupLabel(_ group: String?) -> String {
-        group == "plugin" ? NSLocalizedString("Plugin", comment: "Shortcut command group") : NSLocalizedString("Reconstruction", comment: "Shortcut command group")
+        switch group {
+        case "plugin": return NSLocalizedString("Plugin", comment: "Shortcut command group")
+        case "viewer": return NSLocalizedString("2D Viewer", comment: "")
+        default: return NSLocalizedString("Reconstruction", comment: "Shortcut command group")
+        }
     }
 
     private func conflictMessage(_ clash: [String: Any]) -> String {
-        let title = clash["title"] as? String ?? clash["key"] as? String ?? ""
+        // A command of the list is named as its row names it; anything else as the conflict does.
+        let listed = (clash["commandID"] as? String).flatMap { id in commands.first { commandID($0) == id } }.map { commandTitle($0) }
+        let title = listed ?? clash["title"] as? String ?? clash["key"] as? String ?? ""
         switch clash["kind"] as? String {
         case "menu":
             return String(format: NSLocalizedString("Conflicts with existing command: %@", comment: "Shortcut conflict"), title)

@@ -75,7 +75,7 @@ import IsiXImaging
         var frames: [Frame] = []
         for movie in 0..<max(Int(viewer.horos_maxMovieIndex), 0) {
             guard let frame = frame(of: viewer, movie: movie, plan: plan, direction: direction, reference: reference,
-                                    worker: worker) else { return nil }
+                                    referenceIndex: referenceIndex, worker: worker) else { return nil }
             frames.append(frame)
         }
         // Only once every time point is made: one that cannot be leaves the
@@ -86,12 +86,17 @@ import IsiXImaging
 
     /// Time point `movie` resliced.
     private static func frame(of viewer: ViewerController, movie: Int, plan: SeriesReslicePlan, direction: Int,
-                              reference: DCMPix, worker: SeriesResliceWorker) -> Frame? {
+                              reference: DCMPix, referenceIndex: Int, worker: SeriesResliceWorker) -> Frame? {
         let source = viewer.horos_pixArray(movie)
         let sign = 1.0
-        // The new slices take an even number of the stack's slices.
-        let count = Int(Int32(truncatingIfNeeded: source.count) / 2 * 2)
+        // The new slices take every slice of the stack when their rows are
+        // squared, an even number of them otherwise.
+        let count = plan.gatheredSliceCount(of: source.count)
         guard let firstPix = source.first, count > 0 else { return nil }
+        // Each new slice's first row lies this far from the reference's row
+        // or column, along its columns: where the rows gathered from the
+        // stack place it.
+        let firstRowOffset = plan.firstRowOffset(gathered: count, referenceSlice: referenceIndex)
         let gathered = source.prefix(count).compactMap { $0.fImage.map { UnsafePointer($0) } }
         guard gathered.count == count else { return nil }
 
@@ -135,9 +140,11 @@ import IsiXImaging
             if let firstFile { files.append(firstFile) }
 
             // X: the rows of the stack's slices, Y: their columns; the new
-            // slices' columns run along the stack's normal.
+            // slices' columns run along the stack's normal, from its last
+            // slice gathered to its first.
             reference.orientationDouble(&orientation)
-            orientation = SeriesReslice.orientation(direction: direction == 0 ? 0 : 1, reference: orientation, sign: sign)
+            orientation = SeriesReslice.orientation(direction: direction == 0 ? 0 : 1, reference: orientation,
+                                                    sign: plan.orientationSign)
             curPix.setOrientationDouble(&orientation)	// Normal vector is recomputed in this procedure
 
             curPix.pixelSpacingX = plan.spacingX
@@ -148,6 +155,12 @@ import IsiXImaging
                 reference.convertDoubleX(0, pixY: Double(i), toDICOMCoords: &origin, pixelCenter: false)
             } else {
                 reference.convertDoubleX(Double(i), pixY: 0, toDICOMCoords: &origin, pixelCenter: false)
+            }
+            if firstRowOffset != 0 {
+                // Along the columns as the new slice keeps them.
+                var placed = [Double](repeating: 0, count: 9)
+                curPix.orientationDouble(&placed)
+                origin = SeriesReslice.origin(origin, movedBy: firstRowOffset, alongColumnsOf: placed)
             }
             curPix.setOriginDouble(&origin)
             curPix.computeSliceLocation()
@@ -162,7 +175,7 @@ import IsiXImaging
         if direction == 0 {
             job = .rows(of: gathered, sourceWidth: firstPix.pwidth, plan: plan, sign: sign, into: destinations)
         } else {
-            // The columns are read backwards from the last of the even slices.
+            // The columns are read backwards from the last slice gathered.
             job = .columns(from: gathered[sign > 0 ? count - 1 : 0], count: count,
                            sliceFloatCount: Int(Int32(truncatingIfNeeded: firstPix.pwidth &* firstPix.pheight)),
                            rowFloats: Int(Int32(truncatingIfNeeded: firstPix.pwidth &* 4) / 4),

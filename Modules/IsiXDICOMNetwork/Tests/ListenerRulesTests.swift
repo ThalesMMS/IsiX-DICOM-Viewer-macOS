@@ -91,10 +91,85 @@ struct ListenerRulesTests {
     @Test func aMoveDestinationIsAnAETitleThenAName() {
         let titles: [Any?] = ["PACS", NSNull(), "WORKSTATION"]
         let names: [Any?] = ["Main", "WORKSTATION", "Other"]
-        #expect(MoveDestinationRule.index(of: "WORKSTATION", aeTitles: titles, names: names) == 2)
-        #expect(MoveDestinationRule.index(of: "Other", aeTitles: titles, names: names) == 2)
-        #expect(MoveDestinationRule.index(of: "pacs", aeTitles: titles, names: names) == nil)
-        #expect(MoveDestinationRule.index(of: "NOWHERE", aeTitles: titles, names: names) == nil)
+        let addresses: [String?] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
+        // A title one node has, and a node found by its name: the address of
+        // the peer that asked changes nothing, and no name is resolved.
+        func choice(_ title: String) -> MoveDestinationRule.Choice? {
+            MoveDestinationRule.choice(of: title, aeTitles: titles, names: names, addresses: addresses, peerAddress: "192.0.2.1") { name in
+                Issue.record("\(name) was resolved for a title that is not ambiguous")
+                return []
+            }
+        }
+        #expect(choice("WORKSTATION") == MoveDestinationRule.Choice(index: 2, nodesWithTitle: 1, isAtPeerAddress: false))
+        #expect(choice("Other") == MoveDestinationRule.Choice(index: 2, nodesWithTitle: 0, isAtPeerAddress: false))
+        #expect(choice("pacs") == nil)
+        #expect(choice("NOWHERE") == nil)
+        #expect(choice("WORKSTATION")?.isAmbiguous == false)
+        #expect(MoveDestinationRule.ambiguityLogLine(title: "WORKSTATION", choice: MoveDestinationRule.Choice(index: 2, nodesWithTitle: 1, isAtPeerAddress: false),
+                                                     peerAddress: "192.0.2.1", nodeName: "Other", host: "192.0.2.3", port: 104) == nil)
+    }
+
+    @Test func aTitleSeveralNodesHaveGoesToTheNodeAtThePeersAddress() {
+        let titles: [Any?] = ["MAC", "PACS", "MAC", "MAC"]
+        let names: [Any?] = ["Mac B", "Archive", "Mac D", "Mac E"]
+        let addresses: [String?] = ["192.0.2.2", "192.0.2.9", "mac-d.local", "2001:db8::4"]
+        let resolved = ["mac-d.local": ["fe80::1%en0", "192.0.2.3"]]
+        var asked: [String] = []
+        func choice(_ peer: String?) -> MoveDestinationRule.Choice? {
+            MoveDestinationRule.choice(of: "MAC", aeTitles: titles, names: names, addresses: addresses, peerAddress: peer) { name in
+                asked.append(name)
+                return resolved[name] ?? []
+            }
+        }
+        // An IPv4 peer as a listener on IPv6 and IPv4 reads it, and a node
+        // written as a host name that resolves to it.
+        #expect(choice("::ffff:192.0.2.3") == MoveDestinationRule.Choice(index: 2, nodesWithTitle: 3, isAtPeerAddress: true))
+        #expect(asked == ["mac-d.local"])
+        // A node written as a numeric address, IPv4 and IPv6.
+        #expect(choice("192.0.2.2") == MoveDestinationRule.Choice(index: 0, nodesWithTitle: 3, isAtPeerAddress: true))
+        #expect(choice("2001:DB8:0:0:0:0:0:4") == MoveDestinationRule.Choice(index: 3, nodesWithTitle: 3, isAtPeerAddress: true))
+        // No node with the title at the peer's address, or no address of the
+        // peer: the first of them, as before. The node with another title at
+        // the peer's address is not a candidate.
+        let first = MoveDestinationRule.Choice(index: 0, nodesWithTitle: 3, isAtPeerAddress: false)
+        #expect(choice("198.51.100.7") == first)
+        #expect(choice("192.0.2.9") == first)
+        #expect(choice(nil) == first)
+        #expect(choice("") == first)
+        #expect(first.isAmbiguous)
+    }
+
+    @Test func anAddressIsComparedByItsNumbers() {
+        #expect(HostAddresses.numeric("192.0.2.3") == [192, 0, 2, 3])
+        #expect(HostAddresses.numeric("::ffff:192.0.2.3") == [192, 0, 2, 3])
+        #expect(HostAddresses.numeric("::FFFF:C000:203") == [192, 0, 2, 3])
+        #expect(HostAddresses.numeric(" [fe80::1%en0] ") == HostAddresses.numeric("FE80:0:0:0:0:0:0:1"))
+        #expect(HostAddresses.numeric("fe80::1")?.count == 16)
+        #expect(HostAddresses.numeric("::1") != HostAddresses.numeric("127.0.0.1"))
+        #expect(HostAddresses.numeric("mac-d.local") == nil)
+        #expect(HostAddresses.numeric("") == nil)
+        let loopback = HostAddresses.numericAddresses(of: "localhost") { _ in ["127.0.0.1", "::1", "not an address"] }
+        #expect(loopback == [[127, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]])
+        #expect(HostAddresses.numericAddresses(of: "::ffff:127.0.0.1") { _ in [] } == [[127, 0, 0, 1]])
+        let blank = HostAddresses.numericAddresses(of: "  ") { name in
+            Issue.record("a blank host was resolved: \(name)")
+            return []
+        }
+        #expect(blank.isEmpty)
+        // The system gives a numeric host back as it is, without a name service.
+        #expect(HostAddresses.resolve("127.0.0.1").contains("127.0.0.1"))
+    }
+
+    @Test func theLogSaysWhichNodeAnAmbiguousTitleWentTo() {
+        let atPeer = MoveDestinationRule.Choice(index: 2, nodesWithTitle: 3, isAtPeerAddress: true)
+        #expect(MoveDestinationRule.ambiguityLogLine(title: "MAC", choice: atPeer, peerAddress: "::ffff:192.0.2.3",
+                                                     nodeName: "Mac D", host: "mac-d.local", port: 11112)
+                == "DICOM listener: C-MOVE destination \"MAC\" is the AE title of 3 nodes; the peer that asked is at ::ffff:192.0.2.3; "
+                + "sent to the node at that address: \"Mac D\" mac-d.local:11112")
+        let first = MoveDestinationRule.Choice(index: 0, nodesWithTitle: 2, isAtPeerAddress: false)
+        #expect(MoveDestinationRule.ambiguityLogLine(title: "MAC", choice: first, peerAddress: nil, nodeName: nil, host: "192.0.2.2", port: 104)
+                == "DICOM listener: C-MOVE destination \"MAC\" is the AE title of 2 nodes; the peer that asked is at an unknown address; "
+                + "no node with that title is at that address, sent to the first: \"\" 192.0.2.2:104")
     }
 
     @Test func theNetworkLogNamesThePartiesAndBoundsTheValues() {

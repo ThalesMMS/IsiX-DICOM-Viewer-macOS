@@ -89,9 +89,40 @@ let filter = T2FitMapFilter()
 precondition(filter.prepareFilter(nil) == 0)
 precondition(filter.filterImage("T2 Fit Map") == T2FitMap.ErrorCode.emptySeries.rawValue)
 precondition(filter.lastReason.contains("viewer") || filter.lastReason.contains("phantom"))
+precondition(filter.lastCode == T2FitMap.ErrorCode.emptySeries.rawValue)
+
+// A viewer whose series has no map: the filter keeps the code and the reason. A viewer that can
+// tell the user why is asked to, once, with what it answered, and the filter answers 0, so that
+// the host does not add the alert of a failed plugin; one that cannot leaves the code to the host.
+class SilentViewer: NSObject, T2FitMapViewerProcessing {
+    func t2FitMapProcessCurrentSeries() -> NSDictionary {
+        ["code": NSNumber(value: T2FitMap.ErrorCode.tooFewEchoes.rawValue), "reason": "T2 Fit Map needs at least two echoes.", "t2Milliseconds": [Float]()]
+    }
+}
+final class Telling: NSObject {
+    var told: [(Int, String)] = []
+    @objc(explainCode:reason:) func explain(code: NSNumber, reason: String) { told.append((code.intValue, reason)) }
+}
+final class MappingViewer: SilentViewer {
+    override func t2FitMapProcessCurrentSeries() -> NSDictionary { ["code": NSNumber(value: 0), "reason": "", "t2Milliseconds": [Float(1), 2]] }
+}
+let ordinary = T2FitMapFilter()
+precondition(ordinary.refusalNotice == nil, "a notice is found where the application is not")
+let telling = Telling()
+ordinary.refusalNotice = telling
+precondition(ordinary.prepareFilter(SilentViewer()) == 0)
+precondition(ordinary.filterImage("T2 Fit Map") == 0, "a refusal that was explained is left to the alert of a failed plugin")
+precondition(telling.told.count == 1 && telling.told[0].0 == T2FitMap.ErrorCode.tooFewEchoes.rawValue && telling.told[0].1.contains("two echoes"))
+precondition(ordinary.lastCode == T2FitMap.ErrorCode.tooFewEchoes.rawValue && ordinary.lastReason.contains("two echoes") && ordinary.lastMap.isEmpty)
+ordinary.refusalNotice = nil
+precondition(ordinary.filterImage("T2 Fit Map") == T2FitMap.ErrorCode.tooFewEchoes.rawValue, "without a notice the code is no longer handed to the host")
+ordinary.refusalNotice = telling
+precondition(ordinary.prepareFilter(MappingViewer()) == 0)
+precondition(ordinary.filterImage("T2 Fit Map") == 0 && telling.told.count == 1 && ordinary.lastCode == 0 && ordinary.lastMap == [1, 2], "a series that was mapped is explained")
 
 filter.prepare(signals: frames, echoTimesMilliseconds: tes, width: width, height: height)
 precondition(filter.filterImage("T2 Fit Map") == 0)
+precondition(filter.lastCode == 0)
 precondition(filter.lastMap.count == width * height)
 close(Double(filter.lastMap[0]), 40, 0.2)
 close(Double(filter.lastMap[7]), 80, 0.2)

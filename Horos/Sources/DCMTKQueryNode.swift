@@ -179,6 +179,9 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     var lastQueryStatus: UInt16?
     /// The status of the first C-FIND of a hierarchical walk the peer refused.
     var listingRefusalStatus: UInt16?
+    /// What the last verification of this node stopped on; nil when it was
+    /// not asked for, or the node answered.
+    var verificationEvidence: NodeVerificationEvidence?
     /// Set on the node a retrieve lists a study's instances with, before its
     /// transfer: a C-FIND the peer refuses is then logged and not told. The
     /// retrieve says what it makes of the listing once it has ended; told
@@ -196,6 +199,17 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     /// instances when that is known (-1 otherwise).
     @objc var lastRetrieveIncomplete = false
     @objc var lastRetrieveMissing: Int = -1
+    /// Whether a C-MOVE or C-GET of the retrieve under way already had a
+    /// notice of its failure. The retrieve is then not told incomplete as
+    /// well: one notice for one failure, the one that says why.
+    var retrieveFailureTold = false
+    /// What the retrieve by C-GET under way knows of the Storage contexts of
+    /// its node; nil outside one, where each C-GET is asked for itself.
+    var getRetrieveRefusal: GetRetrieveRefusal?
+    /// What the retrieve of several studies this node's retrieve is part of
+    /// knows of the nodes that refused every form; nil outside one. Set by
+    /// that retrieve for the time of the node's own.
+    var getBatchRefusal: GetBatchRefusal?
     @objc var retrievePlan: RetrievePlan?
     /// The retrieve thread replaces the inventory while the main thread paints
     /// it and the refresh queue reconciles it: a reader takes its own reference

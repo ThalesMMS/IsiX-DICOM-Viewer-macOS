@@ -129,6 +129,13 @@ public enum DatabasePreferences {
     public static let dicomImageScreenCaptureHeight = PreferenceKey<Int>("DicomImageScreenCaptureHeight", registered: "1024")
     public static let dicomImageScreenCaptureWidth = PreferenceKey<Int>("DicomImageScreenCaptureWidth", registered: "1024")
     public static let displaySamePatientWithColorBackground = PreferenceKey<Bool>("displaySamePatientWithColorBackground", registered: "1")
+    /// What the icon before a study's name in the study list shows: 0 how recently the study was acquired
+    /// or received, 1 whether it was not opened yet, 2 nothing (IsiXDatabase's StudyListRowStyle.IconMode).
+    public static let studyNameIcon = PreferenceKey<Int>("studyListNameIcon", registered: "0")
+    /// When the application first ran with the mark of the studies not opened, in seconds since the reference
+    /// date; written once, by the launch. A study added before it and never opened counts as opened (IsiXDatabase's
+    /// StudyOpening), so that the studies already in a database are not all shown as new.
+    public static let notOpenedCountingStart = PreferenceKey<Double>("studyListNotOpenedCountingStart")
     public static let dontDeleteStudiesWithComments = PreferenceKey<Bool>("dontDeleteStudiesWithComments", registered: "1")
     /// NSDrawerOpenState.
     public static let drawerState = PreferenceKey<Int>("drawerState", registered: "2")
@@ -260,7 +267,7 @@ public enum DatabasePreferences {
         databaseRefreshInterval, databaseDateFormat, databaseBirthDateFormat, defaultDatabaseLocation,
         defaultDatabaseLocationURL, defaultCharacterSetWhenAbsent, defaultFolderSizeForDB, deletesListenerFiles,
         dicomImageScreenCaptureHeight, dicomImageScreenCaptureWidth, displaySamePatientWithColorBackground,
-        dontDeleteStudiesWithComments, drawerState, ejectsMedia, hidesPatientName, keepStudiesOfSamePatientTogether,
+        studyNameIcon, notOpenedCountingStart, dontDeleteStudiesWithComments, drawerState, ejectsMedia, hidesPatientName, keepStudiesOfSamePatientTogether,
         keepStudiesOfSamePatientTogetherAndGrouped, logRetentionDays, maxNumberOfFilesForCheckIncoming,
         maxNumberOfRecentStudies, mountAction, noLocalizer, localizerNames, onlyDICOM, recomputePatientUID,
         replaceAnonymize, reportsMode, reportsPlugin, clearsSearchWhenSelectingAlbum, savedCommentsAndStatusInDICOMFiles, scanDiskBeyondDICOMDIR,

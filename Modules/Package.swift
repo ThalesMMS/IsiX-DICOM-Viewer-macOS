@@ -72,8 +72,12 @@ let package = Package(
         .testTarget(name: "IsiXDatabaseTests", dependencies: ["IsiXDatabase", "IsiXContracts", "IsiXPreferences"], path: "IsiXDatabase/Tests"),
         .target(name: "IsiXDICOMNetwork", dependencies: ["IsiXLogging", "IsiXContracts", "IsiXPreferences"], path: "IsiXDICOMNetwork/Sources"),
         .testTarget(name: "IsiXDICOMNetworkTests", dependencies: ["IsiXDICOMNetwork", "IsiXContracts", "IsiXPreferences"], path: "IsiXDICOMNetwork/Tests"),
-        .target(name: "IsiXSegmentation", path: "IsiXSegmentation/Sources"),
-        .testTarget(name: "IsiXSegmentationTests", dependencies: ["IsiXSegmentation"], path: "IsiXSegmentation/Tests"),
+        // Optimized in every configuration, as IsiXGeometry: a reformatted
+        // view samples the planes of its mask layers on every move, a few
+        // hundred thousand voxels each, and region growing visits volumes.
+        .target(name: "IsiXSegmentation", dependencies: ["IsiXROI"], path: "IsiXSegmentation/Sources",
+                swiftSettings: [.unsafeFlags(["-O"])]),
+        .testTarget(name: "IsiXSegmentationTests", dependencies: ["IsiXSegmentation", "IsiXROI"], path: "IsiXSegmentation/Tests"),
         .target(name: "IsiXVolumeRendering", dependencies: ["IsiXLogging"], path: "IsiXVolumeRendering/Sources"),
         .testTarget(name: "IsiXVolumeRenderingTests", dependencies: ["IsiXVolumeRendering"], path: "IsiXVolumeRendering/Tests"),
         .target(name: "IsiXHTTPServer", path: "IsiXHTTPServer/Sources"),

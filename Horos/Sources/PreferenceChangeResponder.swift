@@ -136,6 +136,9 @@ final class PreferenceChangeResponder {
             }
             processGraph.currentBrowser?.horos_imageView?.needsDisplay = true
         }
+        if change.previousStudyMarks {
+            ViewerStudyColouring.previousStudySettingsChanged(among: viewers.displayedViewers)
+        }
         if change.lengthPresentation {
             NotificationCenter.default.post(name: Notification.Name(LengthPresentation.changedNotification), object: nil)
         }

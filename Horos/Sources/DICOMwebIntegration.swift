@@ -208,6 +208,16 @@ public final class DICOMwebSendReport: NSObject {
         return text
     }
 
+    /// The summary in English, for the log, which is read in one language
+    /// whatever the user's.
+    @objc public var logSummary: String {
+        var text = String(format: "%ld of %ld instances stored.", sentCount, results.count)
+        if warningCount > 0 { text += " " + String(format: "%ld with warnings.", warningCount) }
+        if failedCount > 0 { text += " " + String(format: "%ld not stored.", failedCount) }
+        if cancelled { text += " The send was cancelled." }
+        return text
+    }
+
     /// The summary, then why the first instance not stored was not: the
     /// activity panel's status line, which has no room for more.
     @objc public var statusLine: String {

@@ -79,6 +79,7 @@ public enum SelectedFieldAnonymization {
         "1.2.840.10008.5.1.4.1.1.104.2", // EncapsulatedCDAStorage
         "1.2.840.10008.5.1.4.1.1.77.1.4", // VLPhotographicImageStorage
         "1.2.840.10008.5.1.4.1.1.66.4", // SegmentationStorage
+        "1.2.840.10008.5.1.4.1.1.66.7", // LabelMapSegmentationStorage
         "1.2.840.10008.5.1.4.1.1.66", // RawDataStorage
         "1.2.840.10008.5.1.4.1.1.88.50", // MammographyCADSR
         "1.2.840.10008.5.1.4.1.1.77.1.1.1", // VideoEndoscopicImageStorage

@@ -182,7 +182,15 @@ public enum T2FitMap {
 public final class T2FitMapFilter: NSObject {
     @objc public private(set) var lastReason = ""
     @objc public private(set) var lastMap: [Float] = []
+    /// The code of the last run: 0 when the series was mapped, otherwise one
+    /// of T2FitMap's errors, also when the user was told why and the
+    /// run answered 0.
+    @objc public private(set) var lastCode = 0
     @objc public var viewerController: AnyObject?
+    /// What tells the user why a series of a viewer has no map: the class the
+    /// application has under this name, which the filter does not know
+    /// otherwise, answering +explainCode:reason:. Nil where there is none.
+    @objc public var refusalNotice: AnyObject? = NSClassFromString("IsiXT2FitMapRefusalNotice")
 
     private var prepared: (signals: [[Float]], tes: [Double], width: Int, height: Int)?
 
@@ -206,6 +214,11 @@ public final class T2FitMapFilter: NSObject {
         prepared = (signals, echoTimesMilliseconds, width, height)
     }
 
+    /// Maps the prepared frames, or the series of the viewer. A series of a
+    /// viewer that cannot be mapped is explained by `refusalNotice`, when
+    /// there is one, in an alert of its own, and 0 is answered so that the host does not
+    /// add its generic one, which gives a number and no reason; `lastCode`
+    /// and `lastReason` then say why.
     @objc public func filterImage(_ menuName: String?) -> Int {
         if let series = prepared {
             let result = T2FitMap.fitSeries(signals: series.signals,
@@ -214,6 +227,7 @@ public final class T2FitMapFilter: NSObject {
                                             height: series.height)
             lastReason = result.reason
             lastMap = result.t2Milliseconds
+            lastCode = result.code
             return result.code
         }
         let selector = #selector(T2FitMapViewerProcessing.t2FitMapProcessCurrentSeries)
@@ -221,11 +235,18 @@ public final class T2FitMapFilter: NSObject {
            let outcome = viewer.perform(selector)?.takeUnretainedValue() as? NSDictionary {
             lastReason = outcome["reason"] as? String ?? ""
             lastMap = outcome["t2Milliseconds"] as? [Float] ?? []
-            return (outcome["code"] as? NSNumber)?.intValue ?? T2FitMap.ErrorCode.emptySeries.rawValue
+            lastCode = (outcome["code"] as? NSNumber)?.intValue ?? T2FitMap.ErrorCode.emptySeries.rawValue
+            let explain = NSSelectorFromString("explainCode:reason:")
+            if lastCode != 0, let notice = refusalNotice, notice.responds(to: explain) {
+                _ = notice.perform(explain, with: NSNumber(value: lastCode), with: lastReason as NSString)
+                return 0
+            }
+            return lastCode
         }
         lastReason = "T2 Fit Map needs an open multi-echo 2D viewer series, or prepared phantom frames."
         lastMap = []
-        return T2FitMap.ErrorCode.emptySeries.rawValue
+        lastCode = T2FitMap.ErrorCode.emptySeries.rawValue
+        return lastCode
     }
 }
 

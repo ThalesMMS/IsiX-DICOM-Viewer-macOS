@@ -76,6 +76,17 @@ public final class FederatedSearch: NSObject {
         return result
     }
 
+    /// The name the Sources list shows the source at `path` under, among
+    /// `sources` as `sources(fromLocalDatabasePaths:...)` answers them: its
+    /// description or, without one, the name of its folder. Nil for a path
+    /// that is no source.
+    public static func name(ofSourceAtPath path: String?, in sources: [[String: Any]]) -> String? {
+        guard let path else { return nil }
+        let source = sources.first { string($0["path"]) == path } ?? sources.first { pathsEqual(string($0["path"]), path) }
+        guard let name = source.flatMap({ string($0["name"]) }), !name.isEmpty else { return nil }
+        return name
+    }
+
     @objc public static func includedPaths(
         fromLocalDatabasePaths paths: [[String: Any]]?,
         defaultPath: String?,

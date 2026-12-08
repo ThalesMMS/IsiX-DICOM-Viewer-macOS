@@ -39,6 +39,7 @@
 
 import AppKit
 import CoreData
+import IsiXDatabase
 import IsiXImaging
 import IsiXPreferences
 
@@ -60,10 +61,13 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
     /// outlet after this object is made.
     private let recentStudiesMenu: MenuSource
 
-    /// The studies opened last, the latest first, and the album each was
-    /// opened from.
-    private var recentStudies: [NSManagedObjectID] = []
-    private var recentStudiesAlbums: [NSManagedObjectID: String] = [:]
+    /// The studies opened last, the latest first, of every database, and the
+    /// album each was opened from. The menu shows those of the database the
+    /// database window shows.
+    private var recentStudies = RecentStudies()
+    /// Tells when the database window shows another database, whose recent
+    /// studies the menu then shows.
+    private var shownDatabaseObservation: NSKeyValueObservation? = nil
 
     /// Made by the process graph, the one set of menus of the process.
     init(recentStudiesMenu: @escaping MenuSource, processGraph: ProcessGraph) {
@@ -310,21 +314,47 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
     // MARK: - Recent Studies
 
     /// Puts the study first in Recent Studies, with the album the database
-    /// window shows, and keeps the number of studies the preferences allow.
+    /// window shows, and keeps the number of studies the preferences allow,
+    /// those of the databases not shown counted with the others.
+    ///
+    /// The study is kept with its own database, which is not always the one
+    /// shown: a search across the local databases lends their rows to the
+    /// list. Such a study is in the menu when its database is shown.
     func addRecentStudy(_ studyID: NSManagedObjectID) {
-        recentStudies.removeAll { $0 == studyID }
-        recentStudies.insert(studyID, at: 0)
+        let shown = processGraph.browserDatabase?.baseDirPath
+        guard let own = database(ofStudy: studyID)?.baseDirPath else { return }
 
-        if let selectedAlbumName = processGraph.currentBrowser?.selectedAlbumName {
-            recentStudiesAlbums[studyID] = selectedAlbumName
-        }
-
+        // The album selected in the window is one of the database it shows.
+        let album: String? = own == shown ? processGraph.currentBrowser?.selectedAlbumName : nil
         // The preference is compared as an unsigned count, as the former code did.
-        if UInt(recentStudies.count) > UInt(bitPattern: processGraph.preferences[DatabasePreferences.maxNumberOfRecentStudies]) {
-            recentStudies.removeLast()
-        }
+        recentStudies.add(study: studyID.uriRepresentation().absoluteString, database: own, album: album,
+                          limit: UInt(bitPattern: processGraph.preferences[DatabasePreferences.maxNumberOfRecentStudies]))
 
+        followShownDatabase()
         buildRecentStudiesMenu()
+    }
+
+    /// The database a study's row belongs to: the open one whose store the
+    /// ID names. An ID of no open database is taken for a row of the database
+    /// shown, where it leaves the list unless that database finds it.
+    private func database(ofStudy studyID: NSManagedObjectID) -> DicomDatabase? {
+        let shown = processGraph.browserDatabase
+        guard let coordinator = studyID.persistentStore?.persistentStoreCoordinator else { return shown }
+        if shown?.managedObjectContext?.persistentStoreCoordinator === coordinator { return shown }
+        let open = DicomDatabase.allDatabases()?.compactMap { $0 as? DicomDatabase } ?? []
+        return open.first { $0.managedObjectContext?.persistentStoreCoordinator === coordinator } ?? shown
+    }
+
+    /// Rebuilds the menu each time the database window shows another
+    /// database, from the first recent study on: the studies of the database
+    /// left are hidden, those of the database shown come back.
+    private func followShownDatabase() {
+        guard shownDatabaseObservation == nil, let browser = processGraph.currentBrowser else { return }
+        // The browser tells of its database on the main thread, where it switches.
+        shownDatabaseObservation = browser.observe(\.database) { [weak self] _, _ in
+            guard let self else { return }
+            assumeMainActor(self) { $0.buildRecentStudiesMenu() }
+        }
     }
 
     /// Opens the study of a Recent Studies item, in its album, alone.
@@ -333,10 +363,11 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
 
         ViewerController.closeAllWindows()
 
-        let study = processGraph.browserDatabase?.object(withID: item?.representedObject) as? DicomStudy
+        let database = processGraph.browserDatabase
+        let study = database?.object(withID: item?.representedObject) as? DicomStudy
         if let study, study.isDeleted == false {
             let browser = processGraph.currentBrowser
-            if let studyID = item?.representedObject as? NSManagedObjectID, let albumName = recentStudiesAlbums[studyID] {
+            if let albumName = recentStudies.album(ofStudy: study.objectID.uriRepresentation().absoluteString, in: database?.baseDirPath) {
                 browser?.selectAlbum(withName: albumName)
             }
             _ = browser?.selectThisStudy(study)
@@ -344,19 +375,17 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
         }
     }
 
-    /// The Recent Studies menu, from the studies the database still has; the
-    /// others leave the list.
+    /// The Recent Studies menu: the recent studies of the database shown that
+    /// it still has, found again by the URI of their rows. Those it no longer
+    /// has leave the list; those of the other databases stay in it, out of
+    /// the menu until their database is shown.
     func buildRecentStudiesMenu() {
         let menu = recentStudiesMenu()
         menu?.removeAllItems()
 
-        var gone: Set<NSManagedObjectID> = []
         let database = processGraph.browserDatabase
-        for studyID in recentStudies {
-            guard let study = database?.object(withID: studyID) as? DicomStudy else {
-                gone.insert(studyID)
-                continue
-            }
+        let studies: [DicomStudy] = recentStudies.shown(in: database?.baseDirPath) { database?.object(withID: $0.study) as? DicomStudy }
+        for study in studies {
             var components: [String] = []
             if let name = study.name, !name.isEmpty { components.append(name) }
             if let date = study.date { components.append(UserDefaults.dateTimeFormatter().string(from: date)) }
@@ -368,11 +397,9 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
             let menuItem = NSMenuItem(title: title.string, action: #selector(ApplicationMenus.loadRecentStudy(_:)), keyEquivalent: "")
             menuItem.attributedTitle = title
             menuItem.target = self
-            menuItem.representedObject = studyID
+            menuItem.representedObject = study.objectID
             menu?.addItem(menuItem)
         }
-
-        recentStudies.removeAll { gone.contains($0) }
     }
 
     /// Recent Studies: an item whose study is gone is off and disabled, one

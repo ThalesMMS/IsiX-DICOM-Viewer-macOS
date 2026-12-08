@@ -164,10 +164,9 @@ final class DICOMwebRetrieveSession: @unchecked Sendable {
             }
             if thread.status != status { thread.status = status }
             // The importer scans the incoming folder on a timer: while a viewer
-            // waits for this study, nudge it, at most twice a second, as a C-STORE does.
-            if RetrieveViewing.shared.importNudgeWanted(studyUID: study, at: Date.timeIntervalSinceReferenceDate) {
-                ingest.requestImport()
-            }
+            // waits for this study or shows it, nudge it, at most twice a second,
+            // as a C-STORE does.
+            ingest.instanceQueued(ofStudy: study)
             return nil
         }
         let requestFailure = queue.perform(request, with: client, stagingDirectory: staging, handler: handler)

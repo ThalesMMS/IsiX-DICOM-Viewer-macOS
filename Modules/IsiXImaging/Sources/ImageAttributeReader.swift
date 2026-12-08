@@ -86,6 +86,11 @@ public struct ImageAttributeReader {
     /// The object carries a radiopharmaceutical, so the decay-corrected dose
     /// has to be computed again from what was read.
     public internal(set) var needsTotalDoseCorrection = false
+    /// The last Rescale Type the object stated says its values have no unit.
+    var statesUnspecifiedRescaleType = false
+    /// An item read so far names the unit of the values: a Rescale Type other
+    /// than US, or the Dose Units of a dose grid.
+    var namesUnit = false
 
     public init(attributes: ImageAttributes, context: ImageAttributeReadingContext) {
         self.attributes = attributes
@@ -128,6 +133,10 @@ public struct ImageAttributeReader {
         attributes.acquisition.frameOfReferenceUID = nil
         readPlane(from: dataset)
         try readPixelDescription(from: dataset)
+        // The object's own unit, or none: the one the image held before this
+        // reading is not this object's. The nested items read below replace
+        // it only where they state one.
+        if !namesUnit { attributes.rescale.rescaleType = "" }
 
         try readSharedFunctionalGroups(from: dataset)
         try readPerFrameFunctionalGroups(from: dataset)
@@ -137,6 +146,7 @@ public struct ImageAttributeReader {
         try readSUVParameters(from: dataset)
         try readDetectorGeometry(from: dataset)
         readPhilipsFactor(from: dataset)
+        settleRescaleType(of: dataset)
 
         attributes.geometry.computeNormal()
         attributes.geometry.computeSliceLocation(width: attributes.pixels.width, height: attributes.pixels.height)
@@ -391,15 +401,42 @@ public struct ImageAttributeReader {
         }
     }
 
-    /// A Rescale Type other than US names the unit of the rescaled values;
-    /// the misspelt "houndsfield unit" some writers use is Hounsfield.
+    /// A Rescale Type other than US names the unit of the rescaled values.
+    /// US, unspecified, names none: it is remembered until another item
+    /// states a unit, and `settleRescaleType` then leaves the image without one.
+    ///
+    /// This is also called for the nested items of an enhanced object - pixel
+    /// measures, the plane position, the frame's VOI LUT - and most of them
+    /// carry no Rescale Type. Taking its absence as an empty one erased the
+    /// unit the shared Pixel Value Transformation item had stated, and every
+    /// frame lost it. Only a value that is there, and not empty, replaces it.
     mutating func readRescaleType(from item: DICOMAttributeSource) throws {
         let value = item.attributeValue(withName: "RescaleType")
-        if try !ParsedValue.isEqual(value, toString: "US") {
-            var type = value as? String ?? ""
-            if type.lowercased() == "houndsfield unit" { type = "HU" }
-            attributes.rescale.rescaleType = type
+        if try ParsedValue.isEqual(value, toString: PixelValueUnit.unspecified) {
+            statesUnspecifiedRescaleType = true
+            return
         }
+        let type = PixelValueUnit.named(value as? String ?? "")
+        guard !type.isEmpty else { return }
+        attributes.rescale.rescaleType = type
+        statesUnspecifiedRescaleType = false
+        namesUnit = true
+    }
+
+    /// The unit of the image's values, settled once every group is read: the
+    /// one the object states, none for an object that says they are
+    /// unspecified, and for an object that states no Rescale Type the unit
+    /// its kind implies (see `PixelValueUnit.settled`). The rescale type is
+    /// never left nil, so nothing that writes it finds a missing text.
+    mutating func settleRescaleType(of dataset: DICOMAttributeSource) {
+        let multiEnergy = (dataset.attributeValue(forKey: "0018,9361") as? String)?.trimmingCharacters(in: .whitespaces).uppercased()
+        let description = PixelValueUnit.Description(
+            sopClassUID: attributes.acquisition.sopClassUID,
+            imageType: attributes.acquisition.imageType,
+            statesRescale: dataset.attributeValue(withName: "RescaleIntercept") != nil && dataset.attributeValue(withName: "RescaleSlope") != nil,
+            isMultiEnergy: multiEnergy == "YES")
+        let stated = statesUnspecifiedRescaleType ? PixelValueUnit.unspecified : attributes.rescale.rescaleType
+        attributes.rescale.rescaleType = PixelValueUnit.settled(stated: stated, of: description)
     }
 
     /// A dose grid (RT Dose, PS 3.3 C.8.8.3) stores integers: the dose of a
@@ -414,6 +451,8 @@ public struct ImageAttributeReader {
         attributes.rescale.intercept = 0
         let units = (item.attributeValue(withName: "DoseUnits") as? String)?.trimmingCharacters(in: .whitespaces).uppercased()
         attributes.rescale.rescaleType = units == "GY" ? "Gy" : ""
+        statesUnspecifiedRescaleType = false
+        namesUnit = true
     }
 
     /// A difference between the file's size and the database's is logged, and

@@ -26,6 +26,14 @@ public final class DistributionChannel: NSObject {
     @objc public static var supportsExternalPlugins: Bool { !isAppStore }
     @objc public static var supportsGitHubUpdates: Bool { !isAppStore }
 
+    /// The Distributed Objects port other applications reach the browser
+    /// through registers the Mach name "OsiriX", the one the former SDK's
+    /// clients ask for. The store package is sandboxed, and the sandbox refuses
+    /// a Mach name outside the application's group: the attempt only left a
+    /// refusal in the system log at every launch. Only the direct channel
+    /// opens the port.
+    static var opensDistributedObjectsPort: Bool { !isAppStore }
+
     /// Writes in `preferences` the distribution the application was built
     /// for, and turns off what the App Store build does not offer.
     static func configurePreferences(in preferences: any PreferenceStore = PreferencesSource.process.preferences) {
@@ -37,12 +45,15 @@ public final class DistributionChannel: NSObject {
         #endif
     }
 
+    /// Takes out of `menu`, at any depth, what the App Store build does not
+    /// offer: the update checks. The Plugins menu stays: it holds the commands
+    /// of the plugins inside the package and the item that opens their list,
+    /// where nothing is installed or removed.
     @MainActor static func configureMenu(_ menu: NSMenu?) {
         #if MACAPPSTORE
         guard let menu else { return }
         for item in menu.items {
-            if item.action == NSSelectorFromString("checkForUpdates:") ||
-                item.submenu?.items.contains(where: { $0.target is PluginManagerController }) == true {
+            if item.action == NSSelectorFromString("checkForUpdates:") {
                 menu.removeItem(item)
             } else {
                 configureMenu(item.submenu)

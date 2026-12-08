@@ -99,9 +99,12 @@ struct DatabaseRoutingDelivery: RoutingDelivery {
         // tells the files by their place in the send; the alert names them.
         NSLog("**** Autorouting error reported for %@@%@:%@ - %@", aet, address, port, failure.logReason)
         guard showsErrors else { return }
-        showAlert(String(format: "%@\r\r%@\r%@\r\rServer:%@-%@:%@",
+        let server = String(format: NSLocalizedString("Server: %@ at %@, port %@",
+                                                      comment: "autorouting alert: the node a send failed to, by its AE title, address and port"),
+                            aet, address, port)
+        showAlert(String(format: "%@\r\r%@\r%@\r\r%@",
                          NSLocalizedString("Autorouting DICOM StoreSCU operation failed.\rI will try again in 30 secs.", comment: ""),
-                         failure.name, failure.reason, aet, address, port))
+                         failure.name, failure.reason, server))
     }
 
     /// Whether an autorouting alert is open.
@@ -167,7 +170,8 @@ struct RoutingStoreTransport: DICOMSendTransport {
             let failure = storeSCU.sendReportingFailure()
             if thread.isCancelled { return .cancelled }
             guard let failure else { return .sent }
-            failures.record(RoutingSendFailure(name: failure.category.rawValue, reason: failure.reason, logReason: failure.logReason))
+            // The name is the alert's: what failed, in the user's language.
+            failures.record(RoutingSendFailure(name: failure.category.localizedTitle, reason: failure.reason, logReason: failure.logReason))
             thread.status = NSLocalizedString("Sending failed. Will re-try later...", comment: "")
             return .failed
         }

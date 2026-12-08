@@ -50,6 +50,8 @@ emit("complete", report.isComplete ? "yes" : "no")
 emit("failedPaths", report.failedPaths.joined(separator: ","))
 emit("summary", report.summary)
 emit("detail", report.detail(limit: 10).replacingOccurrences(of: "\n", with: " | "))
+// What the alert of the send says, from the catalogs of the user's language.
+emit("shown", report.localizedDetail(limit: 10).replacingOccurrences(of: "\n", with: " | "))
 emit("bounded", report.detail(limit: 1).replacingOccurrences(of: "\n", with: " | "))
 
 // A transmission that failed is not about one file: nothing after it is worth
@@ -92,6 +94,23 @@ else:
             for line in run.stdout.splitlines():
                 key, _, value = line.partition('\t')
                 results[key] = value
+            # Read in another language, with the catalogs next to the tool as
+            # the app's are in its bundle: the alert's detail in Portuguese,
+            # the log's in English.
+            (Path(directory) / 'en.lproj').mkdir()
+            (Path(directory) / 'en.lproj/Localizable.strings').write_text('\n', encoding='utf-8')
+            (Path(directory) / 'pt-BR.lproj').mkdir()
+            (Path(directory) / 'pt-BR.lproj/Localizable.strings').write_text(''.join('"%s" = "%s";\n' % pair for pair in (
+                ('%ld of %ld sent; %ld failed — %@.', 'Enviados: %ld de %ld; com falha: %ld — %@.'),
+                ('%ld the node refused the C-STORE', 'C-STORE recusado pelo nó: %ld'),
+                ('%@: the node answered the C-STORE with %@.', '%@: o nó respondeu ao C-STORE com %@.'),
+            )), encoding='utf-8')
+            translated = subprocess.run([str(binary), '-AppleLanguages', '(pt-BR)'], capture_output=True, text=True)
+            if translated.returncode != 0:
+                failures.append('the report driver failed in another language: %s' % translated.stderr[-800:])
+            for line in translated.stdout.splitlines():
+                key, _, value = line.partition('\t')
+                results['pt-BR ' + key] = value
 
 if results:
     expected = {
@@ -128,6 +147,17 @@ if results:
         failures.append('the negotiation failure does not say a C-ECHO proves nothing about it')
     if '/db/' in detail:
         failures.append('the detail prints whole database paths: %r' % detail)
+    # Without a catalog of the language the alert says the log's English;
+    # with one, each sentence the catalog has in its language.
+    if results.get('shown') != detail:
+        failures.append('without a catalog the alert of a send does not say the detail: %r' % results.get('shown'))
+    shown = results.get('pt-BR shown', '')
+    for fragment in ('Enviados: 1 de 4; com falha: 3 — ', 'C-STORE recusado pelo nó: 1',
+                     '2.dcm: o nó respondeu ao C-STORE com status 0xa700 (Refused: OutOfResources).'):
+        if fragment not in shown:
+            failures.append('the alert of a send does not say %r in the language of the user: %r' % (fragment, shown))
+    if results.get('pt-BR detail') != detail:
+        failures.append('the detail of the log is said in the language of the user: %r' % results.get('pt-BR detail'))
     if 'and 2 more' not in results.get('bounded', ''):
         failures.append('the detail is not bounded: %r' % results.get('bounded'))
     if 'the transmission failed — DUL peer aborted' not in results.get('transport.detail', ''):
@@ -168,7 +198,7 @@ else:
 code = '\n'.join(re.sub(r'//.*$', '', line) for line in scu.splitlines())
 if re.search(r'reason:\s*"Unsuccessful Store Encountered', code):
     failures.append('the failure still tells the user to open Console.app')
-if not re.search(r'recorded = StoreSendFailure\(category: \.store, reason: report\.detail\(limit: 5\)[,)]', code):
+if not re.search(r'recorded = StoreSendFailure\(category: \.store, reason: report\.localizedDetail\(limit: 5\)[,)]', code):
     failures.append('the exception the user sees does not carry the per-file detail')
 if 'NSException(name: NSExceptionName(failure.category.rawValue), reason: failure.reason' not in code:
     failures.append('the send no longer raises its failure to the caller')

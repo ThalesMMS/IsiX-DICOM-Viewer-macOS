@@ -57,7 +57,7 @@ require = retrieve[retrieve.index('private func requireListener('):]
 if 'if !DCMTKQueryRetrieveSCP.store() && destination == nil { throw ListenerNotActivated() }' not in require[:400]:
     failures.append('the STUDY level does not refuse a C-MOVE without a listener')
 study = retrieve[retrieve.index('// The STUDY or SERIES level.'):]
-if retrieve.count('try requireListener(') != 1 or not (study.index('if get {') < study.index('} else {') < study.index('try requireListener(')):
+if retrieve.count('try requireListener(') != 1 or 'if !get && !requests.isEmpty { try requireListener(destination: destination) }' not in study:
     failures.append('the STUDY level refuses a C-GET for want of a listener')
 
 code = r'''
@@ -106,6 +106,12 @@ checkServers([["Description": "plain"]], true, "a node with no retrieveMode")
 checkServers([["Description": "off", "Activated": "0"]], false, "a deactivated C-MOVE node")
 checkServers([["Description": "off", "Activated": 0]], false, "a deactivated node, number")
 checkServers([["Description": "on", "Activated": 1, "retrieveMode": 0]], true, "an activated C-MOVE node")
+// Send-only and worklist nodes have Query & Retrieve off: never a source.
+checkServers([["Description": "send", "QR": 0]], false, "a send-only node, number")
+checkServers([["Description": "mwl", "QR": "0", "retrieveMode": 0]], false, "a worklist node, string")
+checkServers([["Description": "send", "QR": false],
+              ["Description": "move", "QR": true, "retrieveMode": 0]], true, "a C-MOVE source among send-only ones")
+checkServers([["Description": "qr", "QR": "1"]], true, "Q&R on as a string")
 // One affected node among several is enough, and none is not.
 checkServers([["Description": "wado", "retrieveMode": 2],
               ["Description": "wado2", "retrieveMode": 2]], false, "only WADO nodes")

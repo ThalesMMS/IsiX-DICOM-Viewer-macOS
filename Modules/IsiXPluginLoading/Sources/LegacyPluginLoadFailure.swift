@@ -99,11 +99,12 @@ public struct LegacyPluginLoadFailure: Sendable, Equatable {
 
     /// The reason the plugin manager shows for a version 1 plugin that did
     /// not load: `description`, the error's own, alone says only that the
-    /// bundle could not be loaded.
-    public func version1Reason(description: String) -> String {
+    /// bundle could not be loaded. `newerKitFormat` is the sentence, in the
+    /// user's language, for a plugin made with a newer SDK than the
+    /// application has; its one `%@` takes what dyld missed, in dyld's words.
+    public func version1Reason(description: String, newerKitFormat: String) -> String {
         if missesKitSymbol {
-            return "The plugin was made with a newer plugin SDK than this application has. Update the application, "
-                + "or obtain a version of the plugin made for this one. (\(dyldMessage ?? description))"
+            return String(format: newerKitFormat, (dyldMessage ?? description) as NSString)
         }
         guard let detail = linkDetail else { return description }
         return description + " " + detail

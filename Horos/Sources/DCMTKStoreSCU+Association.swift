@@ -53,6 +53,11 @@ final class StoreAssociation {
     /// DCMTK's TLS layers of the sends are made and destroyed one at a time,
     /// with the Keychain's identities exported for them.
     private static let secureTransportLock = NSLock()
+    /// What the translators are told of the reasons a send gives its alert.
+    /// Each failure is said in the user's language for the alert and as
+    /// before, in English, for the log; the DCMTK condition and the names of
+    /// its steps stay as DCMTK writes them.
+    private static let reasonComment = "why a DICOM send failed, in the alert of the send"
 
     init(store: DCMTKStoreSCU) {
         self.store = store
@@ -106,12 +111,17 @@ final class StoreAssociation {
             let description = refused.conditionDescription
             let condition = refused.conditionKind == .associationRejected
                 ? "Association Rejected \(description)" : "Association Request Failed \(description)"
-            throw StoreSendFailure(category: .store,
-                                   reason: NetworkDiagnosis.explainFailure(toHost: store.hostname ?? "", port: Int(store.port), condition: condition))
+            // The diagnosis in the user's language for the alert, and in
+            // English for the log, from one probe of the connection.
+            let diagnosis = NetworkDiagnosis.diagnoseFailure(toHost: store.hostname ?? "", port: Int(store.port), condition: condition)
+            throw StoreSendFailure(category: .store, reason: diagnosis.localizedSentence, logReason: diagnosis.sentence)
         }
         if made.acceptedPresentationContextCount == 0 {
             storeSCUDiagnostic("No Acceptable Presentation Contexts")
-            throw StoreSendFailure(category: .store, reason: "No acceptable presentation contexts")
+            throw StoreSendFailure(category: .store,
+                                   reason: NSLocalizedString("The node accepted no presentation context for the files of the send.",
+                                                             comment: Self.reasonComment),
+                                   logReason: "No acceptable presentation contexts")
         }
         return made
     }
@@ -158,9 +168,21 @@ final class StoreAssociation {
         }
         let description = error.conditionDescription
         switch operation {
-        case "ASC_setTransportLayer": return StoreSendFailure(category: category, reason: "ASC_setTransportLayer - \(description)")
-        case "addPresentationContext": return StoreSendFailure(category: category, reason: "addStoragePresentationContexts \(description)")
-        default: return StoreSendFailure(category: category, reason: "\(operation) \(description)")
+        case "ASC_setTransportLayer":
+            return StoreSendFailure(category: category,
+                                    reason: String(format: NSLocalizedString("The secure transport layer of the association could not be set up (ASC_setTransportLayer): %@",
+                                                                             comment: reasonComment), description),
+                                    logReason: "ASC_setTransportLayer - \(description)")
+        case "addPresentationContext":
+            return StoreSendFailure(category: category,
+                                    reason: String(format: NSLocalizedString("The presentation contexts of the send could not be proposed (addStoragePresentationContexts): %@",
+                                                                             comment: reasonComment), description),
+                                    logReason: "addStoragePresentationContexts \(description)")
+        default:
+            return StoreSendFailure(category: category,
+                                    reason: String(format: NSLocalizedString("The association could not be set up (%@): %@", comment: reasonComment),
+                                                   operation, description),
+                                    logReason: "\(operation) \(description)")
         }
     }
 
@@ -173,7 +195,10 @@ final class StoreAssociation {
             if let failed = association.releaseAssociation() {
                 storeSCUDiagnostic("Association Release Failed:")
                 FileHandle.standardError.write(Data("\(failed.conditionDescription)\n".utf8))
-                throw StoreSendFailure(category: .store, reason: "Association Release Failed \(failed.conditionDescription)")
+                throw StoreSendFailure(category: .store,
+                                       reason: String(format: NSLocalizedString("The association could not be released: %@", comment: Self.reasonComment),
+                                                      failed.conditionDescription),
+                                       logReason: "Association Release Failed \(failed.conditionDescription)")
             }
             return
         }
@@ -181,7 +206,9 @@ final class StoreAssociation {
         case .peerRequestedRelease:
             storeSCUDiagnostic("Protocol Error: peer requested release (Aborting)")
             let failure = StoreSendFailure(category: .store,
-                                           reason: "Protocol Error: peer requested release (Aborting) \(condition.conditionDescription)")
+                                           reason: String(format: NSLocalizedString("Protocol error: the node asked to release the association during the send, so it was aborted: %@",
+                                                                                    comment: Self.reasonComment), condition.conditionDescription),
+                                           logReason: "Protocol Error: peer requested release (Aborting) \(condition.conditionDescription)")
             abort(association)
             throw failure
         case .peerAbortedAssociation:
@@ -189,7 +216,10 @@ final class StoreAssociation {
         default:
             storeSCUDiagnostic("SCU Failed:")
             FileHandle.standardError.write(Data("\(condition.conditionDescription)\n".utf8))
-            let failure = StoreSendFailure(category: .store, reason: "SCU Failed \(condition.conditionDescription)")
+            let failure = StoreSendFailure(category: .store,
+                                           reason: String(format: NSLocalizedString("The send failed: %@", comment: Self.reasonComment),
+                                                          condition.conditionDescription),
+                                           logReason: "SCU Failed \(condition.conditionDescription)")
             abort(association)
             throw failure
         }
@@ -209,7 +239,10 @@ final class StoreAssociation {
         func destroy() {
             if let failed = association?.invalidate() {
                 let operation = (failed as NSError).userInfo[IsiXDCMTKOperationKey] as? String ?? "ASC_destroyAssociation"
-                failure = StoreSendFailure(category: .store, reason: "\(operation) \(failed.conditionDescription)")
+                failure = StoreSendFailure(category: .store,
+                                           reason: String(format: NSLocalizedString("The association could not be closed (%@): %@", comment: Self.reasonComment),
+                                                          operation, failed.conditionDescription),
+                                           logReason: "\(operation) \(failed.conditionDescription)")
             }
             association = nil
         }

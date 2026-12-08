@@ -92,7 +92,7 @@ if len(re.findall(r'setupNetwork\(service: \.(?:get|move)StudyRoot,[^\n]*quietly
 for signature, what in (('private func getSCU(', 'C-GET'), ('private func moveSCU(', 'C-MOVE')):
     if 'showErrorMessageValue && !quietly' not in body(signature, node):
         failures.append('a quiet %s still posts its failure notice' % what)
-if 'if quietly {' not in body('private func associate(', node):
+if 'if quietly && !failure.refusedInEveryForm {' not in body('private func associate(', node):
     failures.append('a quiet attempt still posts the notice of the association that failed')
 
 for failure in failures:

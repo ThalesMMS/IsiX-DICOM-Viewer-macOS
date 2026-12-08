@@ -173,6 +173,12 @@ public final class CPRMPRDCMView: DCMView {
     private var dontReenterCrossReferenceLines = false
 
     private var dontCheckRoiChange = false
+    /// The ROIs off the screen, each with the plane it was drawn on: they come back with it.
+    let planeROIs = ReconstructionPlaneROIs()
+    /// The volume and the 4D time the plane cuts, which those ROIs belong to.
+    private var planeVolume: ReconstructionPlaneROIs.Volume {
+        return ReconstructionPlaneROIs.Volume(of: windowControllerIvar?.originalPix, time: Int(windowControllerIvar?.curMovieIndex ?? 0))
+    }
 
     // The former -dealloc only released camera, curvedPath and displayInfo,
     // which Swift releases, as it releases _ROIManager: there is no deinit.
@@ -350,6 +356,7 @@ public final class CPRMPRDCMView: DCMView {
     /// Sent by the CPRController as its window closes, before it lets itself and
     /// the hidden VRView go: the window can still have the view drawn after that.
     func detachFromWindowController() {
+        planeROIs.removeAll()
         windowControllerIvar = nil
         _delegate = nil
         _vrView = nil
@@ -615,21 +622,11 @@ public final class CPRMPRDCMView: DCMView {
                             HorosMPRArePlanesParallel(o.baseAddress! + 6, p.baseAddress! + 6)
                         }
                     }
-                    if previousOriginInPlane == false || parallel == false {
-                        cameraMoved = true
-                    } else {
-                        cameraMoved = false
-                    }
+                    cameraMoved = previousOriginInPlane == false || parallel == false
 
                     if cameraMoved == true {
-                        var i = Int32(truncatingIfNeeded: (self.curRoiList?.count ?? 0) - 1)
-                        while i >= 0 {
-                            let r = self.curRoiList.object(at: Int(i)) as? ROI
-                            if r?.type != .t2DPoint {
-                                self.curRoiList.removeObject(at: Int(i))
-                            }
-                            i -= 1
-                        }
+                        // The ROIs leave the screen with their plane, kept to come back with it; the mirrored points stay.
+                        planeROIs.keep(from: self, pix: _pix, cosines: previousOrientation, volume: planeVolume)
                     }
                 }
 
@@ -693,7 +690,7 @@ public final class CPRMPRDCMView: DCMView {
                             r.pixelSpacingX = _pix?.pixelSpacingX ?? 0
                             r.pixelSpacingY = _pix?.pixelSpacingY ?? 0
                         } else {
-                            r.setOriginAndSpacing(resolution, resolution, DCMPix.originCorrected(accordingToOrientation: _pix), false)
+                            r.setOriginAndSpacing(resolution, resolution, DCMPix.originCorrected(accordingToOrientation: _pix), false, false)
                         }
                     }
 
@@ -701,6 +698,9 @@ public final class CPRMPRDCMView: DCMView {
                     previousOrigin[0] = currentCamera?.position?.x ?? 0
                     previousOrigin[1] = currentCamera?.position?.y ?? 0
                     previousOrigin[2] = currentCamera?.position?.z ?? 0
+
+                    // The ROIs kept for this plane come back to it, whether it was scrolled to or turned to.
+                    planeROIs.restore(to: self, pix: _pix, cosines: previousOrientation, volume: planeVolume)
 
                     self.detect2DPointInThisSlice()
 

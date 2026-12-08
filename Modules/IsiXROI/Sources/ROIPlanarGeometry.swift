@@ -318,6 +318,13 @@ public final class ROIPlanarGeometry: NSObject {
         return angle
     }
 
+    /// The other angle two lines make, beside the acute one `acuteAngle`
+    /// gives: the two add up to 180°, as the angles on either side of a line
+    /// do. The Cobb's Angle label shows both.
+    public static func supplementaryAngle(of angle: Float) -> Float {
+        180 - angle
+    }
+
     // MARK: Distances to a line
 
     /// The distance between two points, as a `float`.

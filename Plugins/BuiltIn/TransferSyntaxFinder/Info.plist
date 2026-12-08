@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>IsiXTransferSyntaxFinder</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.thalesmms.IsiXTransferSyntaxFinder</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Transfer Syntax Finder</string>
+	<key>CFBundleDisplayName</key>
+	<string>Transfer Syntax Finder</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Finds the studies of the database whose files have a given transfer syntax, and makes albums of them.</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSPrincipalClass</key>
+	<string>IsiXTransferSyntaxFinder.TSFIsiXPlugin</string>
+	<key>IsiXPluginAPIVersion</key>
+	<integer>1</integer>
+	<key>IsiXPluginCapabilities</key>
+	<array>
+		<string>database.read</string>
+		<string>database.write</string>
+	</array>
+</dict>
+</plist>

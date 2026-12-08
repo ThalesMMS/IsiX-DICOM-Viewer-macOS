@@ -220,6 +220,85 @@ struct DatabaseIngest: DICOMIngesting {
         return objectIDs
     }
 
+    // MARK: Copies not indexed yet
+
+    /// Where the imports that copy into `database` write down the batches
+    /// they copied and have not indexed yet. Nil for a database with no
+    /// folder of its own.
+    func copiedFilesJournal(of database: DicomDatabase) -> CopiedFilesJournal? {
+        guard let folder = database.baseDirPath, !folder.isEmpty, let data = database.dataDirPath(), !data.isEmpty else { return nil }
+        return CopiedFilesJournal(databaseFolder: folder, dataFolder: data)
+    }
+
+    /// The options a batch written down under `name` is indexed with: those of
+    /// the copies, which are the only imports that write one down. A copy
+    /// between sources writes its batches down as its last one, which marks
+    /// nothing as imported.
+    private func copyPreset(named name: String) -> IngestPreset {
+        let copies: [IngestPreset] = [.mediaCopyDICOM, .mediaCopyAnything, .dragAndDropDICOM, .dragAndDropAnything, .sourceCopy]
+        return copies.first { $0.name == name } ?? .mediaCopyDICOM
+    }
+
+    /// The complete paths of the files the index of `worker` has, on its
+    /// queue. Nil when they cannot be read.
+    private func indexedPaths(of worker: DicomDatabase, dataFolder: String) -> Set<String>? {
+        var paths: Set<String>?
+        worker.performBlockAndWait {
+            guard let context = worker.managedObjectContext else { return }
+            paths = try? UnindexedFileRules.indexedPaths(in: context, dataFolder: dataFolder,
+                                                         folderSize: Int(BrowserController.defaultFolderSizeForDB()))
+        }
+        return paths
+    }
+
+    /// Indexes, where they are, the files a run that ended had copied into
+    /// the data folder of `database` and not indexed: quitting cancels the
+    /// indexing of a copy and waits for it only so long, and a crash asks
+    /// nobody. On the thread of a pass, which holds the lock of the incoming
+    /// import. Returns how many files it gave the index.
+    ///
+    /// Nothing is read unless a batch is written down. The files the index
+    /// already has are left out: a run can end after saving the index and
+    /// before striking the batch out, and importing such a file again would
+    /// treat it as a second copy of its own image. A batch is struck out once
+    /// its indexing ran to the end. It is tried once in a run: one whose
+    /// indexing raises, which goes on to the caller, or that quitting cuts
+    /// short again, stays written down for the next launch and is not tried
+    /// at every pass.
+    @discardableResult
+    func indexCopiesLeftByEarlierRuns(in database: DicomDatabase) -> Int {
+        guard let journal = copiedFilesJournal(of: database) else { return 0 }
+        let entries = journal.entriesLeftByEarlierRuns()
+        guard !entries.isEmpty else { return 0 }
+        let given: Int? = whileAdmitted {
+            guard let worker = database.privateQueueIndependentDatabase() as? DicomDatabase,
+                  let indexed = indexedPaths(of: worker, dataFolder: journal.dataFolder) else { return 0 }
+            var given = 0
+            for entry in entries {
+                if Thread.current.isCancelled { break }
+                guard let batch = journal.read(entry) else {
+                    journal.clear(entry)
+                    continue
+                }
+                let files = CopiedFilesJournal.toIndex(batch, indexed: indexed)
+                journal.adopt(entry)
+                if !files.isEmpty {
+                    NSLog("---- import: indexing %lu file(s) an earlier run copied and did not index", UInt(files.count))
+                    let preset = copyPreset(named: batch.preset)
+                    worker.performBlockAndWait {
+                        _ = indexReturningIDs(files, preset: preset, in: worker)
+                    }
+                    given += files.count
+                }
+                if CopiedFilesJournal.isIndexed(ran: true, cancelled: Thread.current.isCancelled) {
+                    journal.clear(entry)
+                }
+            }
+            return given
+        }
+        return given ?? 0
+    }
+
     // MARK: Publishing and waiting for the answer
 
     /// What became of one published file, once the import that took it ended.
@@ -295,6 +374,28 @@ struct DatabaseIngest: DICOMIngesting {
         database?.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
     }
 
+    /// An instance of the study `studyUID` was queued for import. The importer
+    /// looks at the queue on a timer; when somebody is looking at that study it
+    /// is asked now, at most twice a second: an item of the query window that
+    /// waits for it, or a viewer that shows it, whoever asked for the retrieve.
+    /// A study nobody looks at waits for the timer, as before. Any thread.
+    func instanceQueued(ofStudy studyUID: String) {
+        guard !studyUID.isEmpty else { return }
+        let now = Date.timeIntervalSinceReferenceDate
+        if RetrieveViewing.shared.importNudgeWanted(studyUID: studyUID, at: now) {
+            requestImport()
+            return
+        }
+        guard processGraph.preferences[NetworkPreferences.progressiveRetrieveViewing],
+              RetrieveViewing.shared.shownStudyCheckWanted(studyUID: studyUID, at: now) else { return }
+        let ingest = self
+        onMainRunLoop {
+            if ingest.processGraph.viewersShow(studyInstanceUID: studyUID) {
+                ingest.requestImport()
+            }
+        }
+    }
+
     func importQueueNow() -> Int {
         importQueueNow(in: DicomDatabase.activeLocal())
     }
@@ -329,8 +430,19 @@ struct DatabaseIngest: DICOMIngesting {
         let main = (database.isMainDatabase() ? database : database.mainDatabase as? DicomDatabase) ?? database
         let pass = DatabaseIngestPass(database: main, ingest: self)
         let scheduler = scheduler
+        let ingest = self
         onMainRunLoop {
             if pass.yieldsToViewers() {
+                // Put off, not dropped: the files it was asked for are in the
+                // queue, and the next request may be the timer's, many seconds
+                // away. One retry per database, until no viewer is loading.
+                if passesYieldedToViewers.yield(pass.ingestIdentifier) {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        passesYieldedToViewers.askAgain(pass.ingestIdentifier)
+                        ingest.schedulePass(over: pass.database)
+                    }
+                }
                 return
             }
             Task { await scheduler.request(pass) }
@@ -345,7 +457,9 @@ struct DatabaseIngest: DICOMIngesting {
             let lock = database.importFilesFromIncomingDirLock
             lock?.lock()
             if let exception = HorosObjCException.caught({
-                var importCount = 0
+                // First, what an earlier run copied and did not index: a
+                // launch finds it at the first pass over the database.
+                var importCount = indexCopiesLeftByEarlierRuns(in: database)
                 if database.hasFilesToImport() {
                     let thread = Thread.current
                     thread.enterOperation()
@@ -355,7 +469,7 @@ struct DatabaseIngest: DICOMIngesting {
                     worker?.performBlockAndWait {
                         imported = worker?.importFiles(fromIncomingDir: NSNumber(value: true)) ?? 0
                     }
-                    importCount = imported
+                    importCount += imported
                     thread.exitOperation()
                     thread.status = NSLocalizedString("Finishing...", comment: "")
                     thread.progress = -1
@@ -415,6 +529,9 @@ struct DatabaseIngest: DICOMIngesting {
         Task { await scheduler.stop() }
     }
 }
+
+/// The passes that gave way to a viewer loading its series and are asked again.
+@MainActor private var passesYieldedToViewers = YieldedPasses()
 
 /// One database's passes, as the scheduler asks for them.
 ///

@@ -55,10 +55,6 @@
 #define URL_HOROS_COMMUNITY        URL_HOROS_BUG_REPORT_PAGE
 #define URL_VENDOR                 URL_HOROS_VIEWER
 
-// The Horos Project keeps the plugin catalog and takes plugin submissions.
-#define URL_HOROS_PROJECT          @"http://www.horosproject.org"
-#define URL_EMAIL                  @"horos@horosproject.org"
-
 #define URL_VENDOR_NOTICE          URL_HOROS_VIEWER
 #define URL_VENDOR_USER_MANUAL     URL_HOROS_VIEWER
 
@@ -69,8 +65,6 @@
 
 #define URL_HOROS_VERSION          @"https://raw.githubusercontent.com/ThalesMMS/horos/horos/updates/stable.plist"
 
-#define URL_HOROS_PLUGINS          URL_HOROS_PROJECT@"/horos-content/plugins/index.html"
-
 ////////////////////////////////////////////////////////////////////////////////
 // We want our own Defaults plist saved in ~/Library/Preferences/
 // Make sure it matches "Bundle Identifier" in Info.plist
@@ -79,18 +73,16 @@
 #define BUNDLE_IDENTIFIER           "thalesmms.isis.workstation"
 
 ////////////////////////////////////////////////////////////////////////////////
-// This is the address of the plist containing the list of the available plugins.
-// the alternative link will be used if the first one doesn't reply...
-
-//#define OSIRIX_PLUGIN_LIST_URL            @"http://www.osirix-viewer.com/osirix_plugins/plugins.plist"
-//#define OSIRIX_PLUGIN_LIST_ALT_URL        @"http://www.osirixviewer.com/osirix_plugins/plugins.plist"
+// The addresses of the two lists of plugin updates, each with the one tried
+// when the first does not answer. The plugin manager reads them when it looks
+// for updates of the installed plugins (-checkForHorosPluginsUpdates: and
+// -checkForOsiriXPluginsUpdates:). The lists are not this project's: it only
+// reads them.
 
 #define OSIRIX_PLUGIN_LIST_URL              @"https://www.horosproject.org/horos-content/plugins/osirixplugins.plist"
 #define OSIRIX_PLUGIN_LIST_ALT_URL          @"https://www.horosproject.org/horos-content/plugins/osirixplugins.plist"
 
 #define HOROS_PLUGIN_LIST_URL               @"https://www.horosproject.org/horos-content/plugins/horosplugins.plist"
 #define HOROS_PLUGIN_LIST_ALT_URL           @"https://www.horosproject.org/horos-content/plugins/horosplugins.plist"
-
-#define HOROS_PLUGIN_SUBMISSION_URL         URL_HOROS_PROJECT@"/horos-content/plugins/submit.html"
 
 #endif

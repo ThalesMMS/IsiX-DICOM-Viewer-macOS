@@ -155,6 +155,11 @@ public final class ThreadCell: NSTextFieldCell {
         cancelButton.setButtonType(.momentaryChange)
         cancelButton.target = self
         cancelButton.action = #selector(cancelThreadAction(_:))
+        // Named from the start: the list names it again as it draws the row,
+        // but a row not drawn yet (the Activity list collapsed, or scrolled)
+        // was a button without a name to VoiceOver and to scripts.
+        cancelButton.setAccessibilityLabel(String(format: NSLocalizedString("Cancel %@", comment: ""),
+                                                  thread?.name ?? NSLocalizedString("Unspecified Task", comment: "")))
 
         // The setter, which starts observing the thread.
         self.thread = thread

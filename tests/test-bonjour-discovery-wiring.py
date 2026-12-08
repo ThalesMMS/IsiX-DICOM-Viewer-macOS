@@ -152,6 +152,18 @@ if '@objc public var advertisement: BonjourAdvertisement?' not in publisher:
 if 'private var _advertisement: BonjourAdvertisement?' not in publisher:
     failures.append('the publisher has no advertisement ivar')
 
+# A restart publishes five seconds later. Withdrawing (the next restart, with
+# publishing off, or quitting) cancels that publication, so an advertisement
+# made with an earlier restart's settings never appears afterwards.
+restart = swift_method(lifecycle, 'func restart() {')
+withdraw = swift_method(lifecycle, 'func withdrawBonjour() {')
+if not re.search(r'pendingBonjour = Timer\.scheduledTimer\(', restart):
+    failures.append('the delayed DICOM advertisement of a restart is not kept, so it cannot be cancelled')
+if restart.find('withdrawBonjour()') < 0 or restart.find('withdrawBonjour()') > restart.find('pendingBonjour = Timer'):
+    failures.append('a restart does not withdraw the earlier advertisement before scheduling its own')
+if 'pendingBonjour?.invalidate()' not in withdraw:
+    failures.append('withdrawing the advertisement leaves the publication a restart scheduled')
+
 # --- no secrets on the wire ---------------------------------------------------
 txt_keys = set(re.findall(r'txtrec\.setObject\([^\n]*forKey: "([^"]+)" as NSString\)', publisher))
 # What is announced is IsiXDICOMNetwork's SharedDatabaseAnnouncement, when the

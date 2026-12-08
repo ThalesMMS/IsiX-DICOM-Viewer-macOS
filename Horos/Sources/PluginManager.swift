@@ -257,6 +257,12 @@ public final class PluginManager: NSObject {
             }
         }
 
+        // The application's own filters (T1 Fit Map, T2 Fit Map, ROI Enhancement)
+        // are registered beside the plugins' and come from no plugin bundle: no
+        // plugin's code is entered, so there is nothing to note and nothing
+        // unknown to report, at each launch and each time the menus are built.
+        if let filterClass = ObjC.classOf(filter), Bundle(for: filterClass) == Bundle.main { return }
+
         // principalClass belongs to NSBundle, and this argument is the filter the
         // loop above compares by -class. Asking the filter for it raised
         // NSInvalidArgumentException out of applicationWillFinishLaunching:, which
@@ -387,9 +393,9 @@ public final class PluginManager: NSObject {
             NativeFilterMenus.addItems(for: plugins, filtersMenu: filtersMenu, roisMenu: roisMenu)
         }
 
-        // The target of these items is the class, so +noPlugins: is a class
-        // method: as an instance method the class did not answer it, and the
-        // menu disabled every one of these items.
+        // An empty menu gets one item that says so. Its target is the class
+        // and its action +noPlugins:, as they were; the class leaves the item
+        // disabled (+validateMenuItem:) and the action does nothing.
         if (filtersMenu?.numberOfItems ?? 0) < 1 {
             let item = NSMenuItem()
             item.title = NSLocalizedString("No plugins available for this menu", comment: "")
@@ -552,9 +558,9 @@ public final class PluginManager: NSObject {
         // array itself, as before, and not a bridged copy.
         _ = (ViewerController.self as AnyObject).perform(NSSelectorFromString("setDefaultROINames:"), with: defaultROINames)
 
-        #if !MACAPPSTORE
         PluginManager.discoverPlugins()
 
+        #if !MACAPPSTORE
         NotificationCenter.default.addObserver(self, selector: #selector(downloadNext(_:)),
                                                name: .AppPluginDownloadInstallDidFinish,
                                                object: nil)
@@ -807,11 +813,13 @@ public final class PluginManager: NSObject {
     /// and reason the plugins list shows, and keeps it for the notice at the
     /// end of the discovery (`PluginsNotLoadedNotice`), whose record the
     /// import from the Horos and OsiriX folders reads at the next launch.
-    class func recordNotLoaded(_ path: String?, state: String, reason: String) {
+    /// `duplicate` says that another bundle with its identifier loaded: the
+    /// notice then names this one by where it is.
+    class func recordNotLoaded(_ path: String?, state: String, reason: String, duplicate: Bool = false) {
         PluginManagerCAPIRecordLoad(path, state, reason)
         guard let path else { return }
         RefusedPluginNotice.Discovery.add(.init(path: path, version: PluginBundleVersion.declared(byBundleAt: URL(fileURLWithPath: path)),
-                                                reason: reason))
+                                                reason: reason, isDuplicate: duplicate))
     }
 
     /// Records a bundle that does not load because another one of its name
@@ -861,8 +869,10 @@ public final class PluginManager: NSObject {
                 PluginsNotLoadedNotice.say(refused)
             }
         }
+        #endif
         do {
             try HorosObjCException.perform {
+                #if !MACAPPSTORE
                 let appPath = Bundle.main.builtInPlugInsPath
                 // The home folder and the root of the disk, unless this is an isolated development launch.
                 let isolatedFolder = PluginManager.isolatedPluginsFolder()
@@ -870,6 +880,7 @@ public final class PluginManager: NSObject {
                                                                 systemDomain: PluginManager.systemPluginsDomain())
                 // NSNull stands for explicit load commands from the launch arguments.
                 let paths = ObjC.array(upToFirstNil: [NSNull(), appPath] + folders.map { $0 as Any? })
+                #endif
 
                 Registry.set(\.pluginsBundleDictionnary, NSMutableDictionary())
                 Registry.set(\.plugins, NSMutableDictionary())
@@ -884,6 +895,10 @@ public final class PluginManager: NSObject {
                 Registry.fusionPluginsMenu!.insertItem(withTitle: NSLocalizedString("Select a fusion plug-in", comment: ""), action: nil, keyEquivalent: "", at: 0)
 
                 NSLog("|||||||||||||||||| Plugins loading START ||||||||||||||||||")
+                #if MACAPPSTORE
+                // The store package loads the plugins inside it, by its rule, and reads no other folder.
+                PluginManager.loadEmbeddedPlugins()
+                #else
                 if let isolatedFolder = isolatedFolder {
                     NSLog("Plugins isolated in %@: the user's and the computer's plugins folders are not read", isolatedFolder as NSString)
                 }
@@ -1094,6 +1109,7 @@ public final class PluginManager: NSObject {
                 for plugin in order {
                     PluginManager.loadPlugin(atPath: plugin.path)
                 }
+                #endif
 
                 if let plugins = Registry.plugins {
                     T2FitMapFilter.register(in: plugins)
@@ -1110,17 +1126,16 @@ public final class PluginManager: NSObject {
                 _N2LogExceptionImpl(e, true, "+[PluginManager discoverPlugins]")
             }
         }
-        #endif
     }
 
     /// The action of the "No plugins available for this menu" items, whose
-    /// target is the class.
+    /// target is the class. It does nothing: the items are disabled
+    /// (`validateMenuItem`) and say only that the menu is empty. It used to
+    /// open a page of plugins made for another application, none of which
+    /// this one could install from there. The selector stays, for whoever
+    /// sends it.
     @objc(noPlugins:)
     class func noPlugins(_ sender: Any!) {
-        // URL_HOROS_PLUGINS, which Swift does not import: URL_HOROS_PROJECT@"/horos-content/plugins/index.html".
-        if let url = NSURL(string: URL_HOROS_PROJECT + "/horos-content/plugins/index.html") {
-            NSWorkspace.shared.open(url as URL)
-        }
     }
 
     // MARK: -
@@ -1693,11 +1708,12 @@ public final class PluginManager: NSObject {
                     var versionString: Any? = nil
 
                     if let bundleInfoDict = bundleInfoDict {
-                        versionString = bundleInfoDict.object(forKey: "CFBundleVersion")
-
-                        if versionString == nil {
-                            versionString = bundleInfoDict.object(forKey: "CFBundleShortVersionString")
-                        }
+                        // A version 1 plugin is known by CFBundleShortVersionString, as its manifest,
+                        // the log and the store's switches name it; a plugin of the former API by
+                        // CFBundleVersion, as its loader and its catalog did.
+                        let keys = (pluginPath as NSString).pathExtension == PluginContract.bundleExtension
+                            ? ["CFBundleShortVersionString", "CFBundleVersion"] : ["CFBundleVersion", "CFBundleShortVersionString"]
+                        versionString = keys.lazy.compactMap { bundleInfoDict.object(forKey: $0) }.first
                     }
 
                     let pluginVersion: Any = versionString ?? ""

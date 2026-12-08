@@ -58,6 +58,26 @@ class DcmTLSTransportLayer;
 #define APPLICATIONTITLE "FINDSCU"
 #define PEERAPPLICATIONTITLE "ANY-SCP"
 
+// The storage classes a C-GET offers to receive: DCMTK's long list, which
+// leaves out some recent classes to stay under the presentation context
+// limit, plus the label map segmentation this application writes and reads.
+// One context more still fits: the long list's 120 classes and the query take
+// the odd identifiers 1 to 243 of the 255 an association has.
+static const std::vector<const char *> &IsiXDCMTKGetStorageSOPClasses()
+{
+    static const std::vector<const char *> classes = [] {
+        std::vector<const char *> list;
+        for (int i = 0; i < numberOfDcmLongSCUStorageSOPClassUIDs; i++)
+            if (dcmLongSCUStorageSOPClassUIDs[i]) list.push_back(dcmLongSCUStorageSOPClassUIDs[i]);
+        const char *labelMap = UID_LabelMapSegmentationStorage;
+        bool listed = false;
+        for (const char *uid : list) if (strcmp(uid, labelMap) == 0) listed = true;
+        if (!listed) list.push_back(labelMap);
+        return list;
+    }();
+    return classes;
+}
+
 static void errmsg(const char *message, ...)
 {
     va_list args;
@@ -349,6 +369,10 @@ static void IsiXDCMTKIncoming(void *data)
     NSString *_application;
     BOOL _get;
     int _dimseTimeout;
+    NSInteger _getStorageRoles;
+    // The identifier of the last storage context a C-GET proposed; they are
+    // the odd ones from 3 to it.
+    int _lastGetStorageContext;
 }
 
 - (instancetype)initWithParameters:(IsiXDCMTKAssociationParameters *)parameters error:(NSError **)error
@@ -360,6 +384,7 @@ static void IsiXDCMTKIncoming(void *data)
     _application = [parameters.consoleApplication copy] ?: @OFFIS_CONSOLE_APPLICATION;
     _dimseTimeout = parameters.dimseTimeout;
     _get = IsiXDCMTKIsGet(parameters.abstractSyntax.UTF8String ?: "");
+    _getStorageRoles = parameters.getStorageRoles;
     if (!IsiXDCMTKGuard(error, "ASC_initializeNetwork", [&]() -> NSError * { return [self openWithParameters:parameters]; }))
         return nil;
     return self;
@@ -614,10 +639,20 @@ static void IsiXDCMTKIncoming(void *data)
 
     OFCondition condition = ASC_addPresentationContext(_parameters, 1, abstractSyntax, transferSyntaxes, count);
     if (IsiXDCMTKIsGet(abstractSyntax)) {
+        // This end stores what the C-GET brings, and the standard has it say
+        // so in a role selection item for each storage class. A peer that
+        // refuses the contexts proposed that way is asked again, by the
+        // caller, with both roles, then with the default role, for which no
+        // role selection item is sent.
+        const T_ASC_SC_ROLE role = _getStorageRoles == 1 ? ASC_SC_ROLE_SCUSCP
+            : _getStorageRoles == 2 ? ASC_SC_ROLE_DEFAULT : ASC_SC_ROLE_SCP;
         int identifier = 3; // only odd presentation context IDs
-        for (int i = 0; i < numberOfDcmLongSCUStorageSOPClassUIDs && condition.good(); i++, identifier += 2)
-            condition = ASC_addPresentationContext(_parameters, identifier, dcmLongSCUStorageSOPClassUIDs[i],
-                                                   transferSyntaxes, count, ASC_SC_ROLE_SCP);
+        for (const char *storageClass : IsiXDCMTKGetStorageSOPClasses()) {
+            if (!condition.good()) break;
+            condition = ASC_addPresentationContext(_parameters, identifier, storageClass, transferSyntaxes, count, role);
+            if (condition.good()) _lastGetStorageContext = identifier;
+            identifier += 2;
+        }
     }
     return condition;
 }
@@ -644,9 +679,11 @@ static void IsiXDCMTKIncoming(void *data)
         OFCondition condition = HorosDIMSERequestAssociation(_network, _parameters, &association);
         if (association) _association = association;
         if (condition == DUL_ASSOCIATIONREJECTED) {
+            T_ASC_RejectParameters rejection;
+            ASC_getRejectParameters(_parameters, &rejection);
+            // The source in the high byte and the reason in the low one.
+            _rejectionReason = (NSInteger)rejection.reason;
             if (_verbose || _reportsFailures) {
-                T_ASC_RejectParameters rejection;
-                ASC_getRejectParameters(_parameters, &rejection);
                 IsiXDCMTKReport(_application, "Association Rejected:");
                 OFString text;
                 ASC_printRejectParameters(text, &rejection);
@@ -697,6 +734,23 @@ static void IsiXDCMTKIncoming(void *data)
     try { count = _parameters ? (NSUInteger)ASC_countAcceptedPresentationContexts(_parameters) : 0; }
     catch (const std::exception &exception) { IsiXDCMTKErrorFromException(exception.what(), "ASC_countAcceptedPresentationContexts"); }
     catch (...) { IsiXDCMTKErrorFromException("unknown exception", "ASC_countAcceptedPresentationContexts"); }
+    return count;
+}
+
+// Accepted is all DCMTK asks of the context a C-STORE request arrives on: the
+// role the peer answered for it is not looked at, here or there.
+- (NSUInteger)acceptedGetStorageContextCount
+{
+    NSUInteger count = 0;
+    IsiXDCMTKGuard(NULL, "ASC_findAcceptedPresentationContext", [&]() -> NSError * {
+        if (!_association) return nil;
+        for (int identifier = 3; identifier <= _lastGetStorageContext; identifier += 2) {
+            T_ASC_PresentationContext context;
+            if (ASC_findAcceptedPresentationContext(_association->params, (T_ASC_PresentationContextID)identifier, &context).good())
+                count++;
+        }
+        return nil;
+    });
     return count;
 }
 
@@ -985,8 +1039,8 @@ static void IsiXDCMTKIncoming(void *data)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableArray<NSString *> *classes = [NSMutableArray array];
-        for (int i = 0; i < numberOfDcmLongSCUStorageSOPClassUIDs; i++)
-            if (dcmLongSCUStorageSOPClassUIDs[i]) [classes addObject:[NSString stringWithUTF8String:dcmLongSCUStorageSOPClassUIDs[i]]];
+        for (const char *storageClass : IsiXDCMTKGetStorageSOPClasses())
+            [classes addObject:[NSString stringWithUTF8String:storageClass]];
         offered = [classes copy];
     });
     return offered;

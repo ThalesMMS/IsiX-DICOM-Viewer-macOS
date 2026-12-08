@@ -28,7 +28,8 @@ import Testing
         #expect(!Rules.isSupportedStorage("1.2.840.10008.5.1.4.1.1.2.2"))
         #expect(!Rules.isSupportedStorage(""))
         #expect(!Rules.isSupportedStorage(nil))
-        #expect(Rules.supportedStorageClasses.count == 65)
+        #expect(Rules.isSupportedStorage("1.2.840.10008.5.1.4.1.1.66.7"))
+        #expect(Rules.supportedStorageClasses.count == 66)
     }
 
     @Test func privateGroupsAndCreatorsAreDCMTKs() {

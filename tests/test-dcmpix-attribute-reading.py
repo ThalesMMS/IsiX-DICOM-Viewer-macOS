@@ -152,6 +152,32 @@ ENHANCED_ECHOES = dict(ENHANCED, **{
         dict(per_frame('13.3'), MREchoSequence=seq({'EffectiveEchoTime': {'double': ECHOES[1]}})),
         {k: v for k, v in per_frame('16.6').items() if k != 'MREchoSequence'}),
 })
+
+
+def enhanced_ct(shared_type, frame_type=None):
+    """An Enhanced CT of three frames. Its shared Pixel Value Transformation
+    item states the Rescale Type `shared_type`, or none; each frame's own item
+    holds its Plane Position and, with `frame_type`, a Pixel Value
+    Transformation item that states that one."""
+    def frame(z):
+        item = {'PlanePositionSequence': seq({'ImagePositionPatient': ['-100', '-80.5', z]})}
+        if frame_type:
+            item['PixelValueTransformationSequence'] = seq({'RescaleIntercept': '-1024', 'RescaleSlope': '1', 'RescaleType': frame_type})
+        return item
+    return {
+        'SOPClassUID': '1.2.840.10008.5.1.4.1.1.2.1', 'ImageType': ['ORIGINAL', 'PRIMARY', 'VOLUME', 'NONE'],
+        'Rows': 96, 'Columns': 80, 'BitsAllocated': 16, 'BitsStored': 12, 'PixelRepresentation': 1, 'NumberofFrames': 3,
+        'PhotometricInterpretation': 'MONOCHROME2',
+        'SharedFunctionalGroupsSequence': seq({
+            'PlaneOrientationSequence': seq({'ImageOrientationPatient': AXIAL}),
+            'PixelMeasuresSequence': seq({'PixelSpacing': ['0.8', '0.75'], 'SliceThickness': '2.5'}),
+            'FrameVOILUTSequence': seq({'WindowCenter': '40', 'WindowWidth': '400'}),
+            'PixelValueTransformationSequence': seq({'RescaleIntercept': '-1024', 'RescaleSlope': '1', 'RescaleType': shared_type}),
+        }),
+        'Per-frameFunctionalGroupsSequence': seq(frame('10'), frame('12.5'), frame('15')),
+    }
+
+
 US = {
     'SOPClassUID': '1.2.840.10008.5.1.4.1.1.3.1', 'Rows': 480, 'Columns': 640, 'BitsAllocated': 8, 'BitsStored': 8,
     'PhotometricInterpretation': 'RGB', 'PlanarConfiguration': 0, 'FrameTime': '33.3', 'PixelAspectRatio': ['4', '3'],
@@ -216,6 +242,10 @@ FIXTURES = [
     fixture('legacy-converted', LEGACY, frame=2, numberOfFrames=3),
     fixture('enhanced-frame-of-reference', ENHANCED_WITH_FRAME_OF_REFERENCE, frame=1, numberOfFrames=3),
     *[fixture('enhanced-echo-%d' % frame, ENHANCED_ECHOES, frame=frame, numberOfFrames=3) for frame in range(3)],
+    *[fixture('enhanced-ct-frame-%d' % frame, enhanced_ct('HU'), frame=frame, numberOfFrames=3) for frame in range(3)],
+    fixture('enhanced-ct-frame-states-unit', enhanced_ct('HU', frame_type='MGML'), frame=1, numberOfFrames=3),
+    fixture('enhanced-ct-frame-states-unspecified', enhanced_ct('HU', frame_type='US'), frame=1, numberOfFrames=3),
+    fixture('enhanced-ct-no-rescale-type', enhanced_ct(None), frame=1, numberOfFrames=3),
     fixture('us', US),
     fixture('nm-frames', NM, NM, frame=3),
     fixture('nm-spacing', dict(NM, SpacingBetweenSlices='7.5', DetectorInformationSequence=seq(
@@ -230,6 +260,11 @@ FIXTURES = [
                              ImageOrientationPatient=['1', BYTES, '0', '0', '1', '0'], PixelSpacing=[BYTES, '0.5'],
                              FrameofReferenceUID=BYTES, SliceThickness=BYTES, Rows=BYTES)),
     fixture('rescale-type-number', dict(CT, RescaleType=5)),
+    fixture('ct-no-rescale-type', dict(CT, RescaleType=None)),
+    fixture('ct-empty-rescale-type', dict(CT, RescaleType='')),
+    fixture('ct-rescale-type-unspecified', dict(CT, RescaleType='US')),
+    fixture('ct-localizer-no-rescale-type', dict(CT, RescaleType=None, ImageType=['ORIGINAL', 'PRIMARY', 'LOCALIZER'])),
+    fixture('secondary-capture-of-ct-no-rescale-type', dict(CT, RescaleType=None, SOPClassUID='1.2.840.10008.5.1.4.1.1.7')),
     fixture('photometric-bytes', dict(CT, BitsAllocated=16, BitsStored=8, PhotometricInterpretation=BYTES)),
     fixture('rgb-8-in-16', dict(CT, BitsAllocated=16, BitsStored=8, PhotometricInterpretation='RGB')),
     fixture('palette', dict(CT, PhotometricInterpretation='PALETTE COLOR', WindowCenter='1', WindowWidth='2')),
@@ -300,6 +335,12 @@ def shared_timing(old, new, also=()):
 
 
 CORRECTED = {
+    # Rescale Type is optional in a CT Image whose values are Hounsfield units,
+    # and left out the image had no unit; one that says US, unspecified, kept
+    # whatever the image held before, a missing text after a revert.
+    **{name: {'rescale': lambda old, new: old[:2] == new[:2] and old[2] in (None, '') and new[2] == 'HU'}
+       for name in ('ct-no-rescale-type', 'ct-empty-rescale-type')},
+    'ct-rescale-type-unspecified': {'rescale': lambda old, new: old[:2] == new[:2] and new[2] == ''},
     # The nested plane items, which carry no Frame of Reference UID, wiped the
     # object's own.
     'enhanced-frame-of-reference': {
@@ -342,6 +383,14 @@ CORRECTED = {
         'polygon': lambda old, new: old == ['{1, 2}'] and new == ['{2, 1}'],
     },
 }
+
+# The items of a frame that are read after the shared Pixel Value Transformation
+# item (plane position, pixel measures, the frame's own transformation) carry
+# no Rescale Type, and reading them erased the unit that item states.
+for name in ('enhanced-frame-0', 'enhanced-frame-1', 'enhanced-frame-2', 'enhanced-single-frame', 'legacy-converted',
+             'enhanced-frame-of-reference', 'enhanced-echo-0', 'enhanced-echo-1', 'enhanced-echo-2',
+             'enhanced-ct-frame-0', 'enhanced-ct-frame-1', 'enhanced-ct-frame-2'):
+    CORRECTED.setdefault(name, {})['rescale'] = lambda old, new: old[:2] == new[:2] and old[2] == '' and new[2] == 'HU'
 
 
 def without_corrected(logs):
@@ -393,6 +442,10 @@ def check_expectations(states, geometry):
 
     oblique = state(states, 'ct-oblique')
     expect(oblique['rescale'][2] == 'HU', 'houndsfield unit is not read as HU')
+    for name, unit in (('ct-no-rescale-type', 'HU'), ('ct-empty-rescale-type', 'HU'), ('ct-rescale-type-unspecified', ''),
+                       ('ct-localizer-no-rescale-type', ''), ('secondary-capture-of-ct-no-rescale-type', '')):
+        expect(state(states, name)['rescale'] == [hexf(1), hexf(-1024), unit],
+               '%s has the rescale %r, not the unit %r' % (name, state(states, name)['rescale'], unit))
 
     mr = state(states, 'mr')
     expect(mr['orientation'][6:] == [hexf(-1), hexf(0), hexf(0)], 'the sagittal normal is %r' % mr['orientation'][6:])
@@ -418,12 +471,25 @@ def check_expectations(states, geometry):
         expect(enhanced['origin'][2] == hexf(z), 'frame %d is at %r' % (frame, enhanced['origin']))
         expect(enhanced['window'] == [hexf(window[0]), hexf(window[1])], 'frame %d window %r' % (frame, enhanced['window']))
         expect(enhanced['spacing'][:2] == [hexf(0.75), hexf(0.8)], 'frame %d spacing %r' % (frame, enhanced['spacing']))
-        expect(enhanced['rescale'][:2] == [hexf(1), hexf(-1024)], 'frame %d rescale %r' % (frame, enhanced['rescale']))
+        # The frame's own slope and intercept, and the unit the shared item states.
+        expect(enhanced['rescale'] == [hexf(1), hexf(-1024), 'HU'], 'frame %d rescale %r' % (frame, enhanced['rescale']))
         expect(enhanced['pixels'][6] == 0, 'frame %d was read as colour' % frame)
         # Repetition time and flip angle are stated in the shared group only.
         expect(enhanced['text'][4] == '8.2' and enhanced['text'][6] == '15',
                'frame %d has repetition time and flip angle %r' % (frame, enhanced['text'][4:7]))
     expect(state(states, 'legacy-converted')['origin'][2] == hexf(16.6), 'a legacy converted frame is placed with the first')
+    # An Enhanced CT states its Rescale Type in the shared group only: every
+    # frame has it, though the frame's own item carries none.
+    for frame, z in enumerate((10, 12.5, 15)):
+        enhanced = state(states, 'enhanced-ct-frame-%d' % frame)
+        expect(enhanced['raised'] is None and enhanced['origin'][2] == hexf(z), 'CT frame %d is at %r' % (frame, enhanced['origin']))
+        expect(enhanced['rescale'] == [hexf(1), hexf(-1024), 'HU'], 'CT frame %d has the rescale %r' % (frame, enhanced['rescale']))
+        expect(enhanced['window'] == [hexf(40), hexf(400)], 'CT frame %d window %r' % (frame, enhanced['window']))
+    # The frame's own Rescale Type is the frame's; an object that states none has no unit.
+    for name, unit in (('enhanced-ct-frame-states-unit', 'MGML'), ('enhanced-ct-frame-states-unspecified', ''),
+                       ('enhanced-ct-no-rescale-type', '')):
+        expect(state(states, name)['rescale'] == [hexf(1), hexf(-1024), unit],
+               '%s has the rescale %r, not the unit %r' % (name, state(states, name)['rescale'], unit))
     echoes = [state(states, 'enhanced-echo-%d' % frame)['text'][5] for frame in range(3)]
     expect(echoes == ['10', '20.5', '99.5'], 'the enhanced frames have echo times %r' % echoes)
     expect(state(states, 'mr')['text'][5] == '12', 'a classic MR lost its echo time')

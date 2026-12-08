@@ -278,7 +278,7 @@ extension DCMView {
         if screenCapture {
             for roi in self.horos_curRoiList ?? [] { (roi as? ROI)?.roImode = ROI_sleep }
 
-            let form = request.form(isRGB: self.curDCM?.isRGB == true, fused: self.horos_blending != nil,
+            let form = request.form(isRGB: self.curDCM?.isRGB == true, fused: self.horos_blending != nil || ViewerMaskLayers.showsMasks(in: self),
                                     thickSlabVR: false, stackMode: 0)
             if form == .screenColour {
                 // Screen capture in RGB, 8 bits.

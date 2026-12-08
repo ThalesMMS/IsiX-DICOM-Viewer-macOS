@@ -89,8 +89,12 @@ import os
 
     @objc(showErrorMessage:)
     func showErrorMessage(_ exception: NSException!) {
+        // The exception keeps the category's fixed name, which a subclass may
+        // read; the alert says what failed in the user's language.
+        let name = exception?.name.rawValue
+        let failed = name.map { StoreSendFailure.Category(rawValue: $0)?.localizedTitle ?? $0 }
         let message = String(format: "%@\r\r%@\r%@", NSLocalizedString("DICOM StoreSCU operation failed.", comment: ""),
-                             exception?.name.rawValue ?? "(null)", exception?.reason ?? "(null)")
+                             failed ?? "(null)", exception?.reason ?? "(null)")
         _ = HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Send Error", comment: ""), message: message,
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
     }

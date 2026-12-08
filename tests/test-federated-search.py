@@ -32,6 +32,12 @@ let paths: [[String: Any]] = [
 let sources = search.sources(fromLocalDatabasePaths: paths, defaultPath: defaultPath,
                              defaultName: "Documents DB", defaultIncluded: true)
 check(sources.count == 3, "default plus two section databases")
+check(search.name(ofSourceAtPath: chest, in: sources) == "Chest", "a source is named by its description")
+check(search.name(ofSourceAtPath: chest + "/IsiX Data", in: sources) == "Chest", "the data folder of a source names the same source")
+check(search.name(ofSourceAtPath: "/tmp/horos-fed/Elsewhere", in: sources) == nil, "a path that is no source has no name")
+let unnamed = search.sources(fromLocalDatabasePaths: [["Path": msk, "FederatedSearch": true]], defaultPath: nil,
+                             defaultName: nil, defaultIncluded: false)
+check(search.name(ofSourceAtPath: msk, in: unnamed) == "MSK", "a source without a description is named by its folder")
 check((sources[0]["name"] as? String) == "Documents DB", "default keeps its name")
 check((sources[0]["included"] as? Bool) == true, "default is included when asked")
 check((sources[1]["included"] as? Bool) == true, "Chest was opted in")

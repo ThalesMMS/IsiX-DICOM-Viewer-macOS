@@ -301,13 +301,14 @@ public extension IsiXDatabase {
     }
 
     /// Opens the series in a new 2D viewer. The viewer is returned when the
-    /// plugin declared `viewer.read`.
+    /// plugin declared `viewer.read`, and is used as one the context gives:
+    /// the plugin can add an overlay to it at once.
     @discardableResult
     func openViewer(forSeries seriesInstanceUID: String) throws -> IsiXViewer? {
         try require(.databaseRead)
         let opened = try backend().openViewer(forSeries: seriesInstanceUID)
         guard capabilities.contains(.viewerRead) else { return nil }
-        return opened.map { IsiXViewer(backend: $0, capabilities: capabilities) }
+        return opened.map { IsiXViewer(backend: $0, capabilities: capabilities, registry: registry) }
     }
 
     /// Opens several series together in one new 2D viewer, each series a
@@ -317,7 +318,8 @@ public extension IsiXDatabase {
     /// each named once, all with the same number of images and the same image
     /// size: `invalidValue` says which series differs, `notFound` which one
     /// the database lacks, and nothing opens then. The viewer is returned
-    /// when the plugin declared `viewer.read`.
+    /// when the plugin declared `viewer.read`, and is used as one the context
+    /// gives.
     @discardableResult
     func open4DViewer(forSeries seriesInstanceUIDs: [String]) throws -> IsiXViewer? {
         try require(.databaseRead)
@@ -331,7 +333,7 @@ public extension IsiXDatabase {
         }
         let opened = try backend().open4DViewer(forSeries: seriesInstanceUIDs)
         guard capabilities.contains(.viewerRead) else { return nil }
-        return opened.map { IsiXViewer(backend: $0, capabilities: capabilities) }
+        return opened.map { IsiXViewer(backend: $0, capabilities: capabilities, registry: registry) }
     }
 
     // MARK: changing (database.write)

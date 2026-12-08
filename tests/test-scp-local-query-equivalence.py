@@ -104,6 +104,8 @@ struct QueryControllerDistantStudies: DistantStudyQuerying {
 
 @MainActor final class ViewerController: NSObject {
     static func areLoadingViewers() -> Bool { false }
+    // The studies the viewers show, which the process graph reads for a retrieve; a query opens none.
+    nonisolated static func getDisplayedStudies() -> NSArray! { [] }
 }
 // The register of the viewers, a member of the process graph.
 nonisolated final class ViewerRegistry: Sendable {}
@@ -118,6 +120,9 @@ nonisolated final class ViewerRegistry: Sendable {}
 
 struct DatabaseIngest {
     init(processGraph: ProcessGraph) {}
+    static var process: DatabaseIngest { DatabaseIngest(processGraph: .process) }
+    // A stored instance queued for import, which a query never stores.
+    func instanceQueued(ofStudy studyUID: String) {}
     var receivingFolder: String { "" }
     func listenerFolder() -> IngestFolder { IngestFolder(path: "") }
     func publish(fileAt path: String, named name: String, into folder: IngestFolder, preset: IngestPreset) -> IngestPublication {

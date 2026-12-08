@@ -370,6 +370,11 @@ extension QueryController {
         autoreleasepool {
             let queue = RetrieveQueue.shared
             let turns = RetrieveQueue.Turns(items)
+            // What the batch knows of a node that refused a C-GET in every
+            // form, for all its turns: one made in each turn forgot, when the
+            // retrieve yielded, the notice it was holding and which items the
+            // node had not sent.
+            let getRefusals = GetBatchRefusal()
             let handed = QueryAnswers(items: items)
             // What the items are in transfer with, to stay so while they wait
             // to resume: the end of a transfer forgets it.
@@ -413,7 +418,7 @@ extension QueryController {
                     retrieve.progress = transfer.progress
                     retrieve.progressDetails = transfer.progressDetails
                 }, resumes: { !turns.remaining.isEmpty }) {
-                    self.performRetrieve(handed.items, turns: turns)
+                    self.performRetrieve(handed.items, turns: turns, getRefusals: getRefusals)
                 }
                 for (item, value) in zip(items, shown) { (item as? DCMTKQueryNode)?.setShowErrorMessage(value) }
                 guard back else { break }
@@ -428,14 +433,15 @@ extension QueryController {
     }
 
     /// One turn of a queued retrieve, on the thread of its transfer: `turns`
-    /// knows what the turns before it ended, which is not asked for again.
-    nonisolated func performRetrieve(_ array: [Any], turns: RetrieveQueue.Turns) {
+    /// knows what the turns before it ended, which is not asked for again,
+    /// and `getRefusals` which nodes refused a C-GET in every form in them.
+    nonisolated func performRetrieve(_ array: [Any], turns: RetrieveQueue.Turns, getRefusals: GetBatchRefusal) {
         guard workerGraph?.browserDatabase != nil else { // During DB rebuild
             return
         }
 
         autoreleasepool {
-            performRetrieveOnThisThread(array, turns: turns)
+            performRetrieveOnThisThread(array, turns: turns, getRefusals: getRefusals)
         }
     }
 
@@ -449,11 +455,11 @@ extension QueryController {
         }
 
         autoreleasepool {
-            performRetrieveOnThisThread(array ?? [], turns: nil)
+            performRetrieveOnThisThread(array ?? [], turns: nil, getRefusals: nil)
         }
     }
 
-    private nonisolated func performRetrieveOnThisThread(_ given: [Any], turns: RetrieveQueue.Turns?) {
+    private nonisolated func performRetrieveOnThisThread(_ given: [Any], turns: RetrieveQueue.Turns?, getRefusals batchRefusals: GetBatchRefusal?) {
         // A retrieve the user renamed in Activity keeps its name.
         let ticket = RetrieveQueue.ticket(of: Thread.current)
         let label = ticket.flatMap { RetrieveQueue.shared.label(of: $0) }
@@ -578,6 +584,12 @@ extension QueryController {
                         (d.object(forKey: "query") as? DCMTKQueryNode)?.deferFailureNotice = true
                     }
                 }
+                // A node that refuses the Storage contexts of a C-GET in every
+                // form answers each study so: this retrieve asks it once, and
+                // tells once how many did not come. The next retrieve asks again.
+                // A queued retrieve brings the memory of its earlier turns, with
+                // the items they left to a refusal.
+                let getRefusals = batch ? batchRefusals ?? GetBatchRefusal() : nil
 
                 var i = 0
                 for case let d as NSDictionary in moveArray {
@@ -586,6 +598,25 @@ extension QueryController {
 
                     // Ended in a turn before this retrieve yielded.
                     if turns?.hasEnded(object) == true {
+                        i += 1
+                        Thread.current.progress = CGFloat(Float(i) / Float(moveArray.count))
+                        continue
+                    }
+
+                    // Not asked of a node that refused an earlier one in every
+                    // form: it ends as a retrieve that brought nothing, and is
+                    // counted in the notice of that refusal.
+                    let getNode = object.getStorageRoleNode
+                    let byGet = allowNonCMOVE && !DICOMwebSources.isDICOMwebServer(object.extraParameters())
+                        && QueryController.int32(d.object(forKey: "retrieveMode")) == Int32(DICOMRetrieveMode.cGet.rawValue)
+                    if byGet, getRefusals?.asksRetrieve(ObjectIdentifier(object), from: getNode) == false {
+                        NSLog("---- retrieve: not asked, the node refused every form of the Storage presentation contexts of a C-GET earlier in this retrieve")
+                        object.lastRetrieveIncomplete = true
+                        object.lastRetrieveMissing = -1
+                        object.countOfSuboperations = 0
+                        object.countOfSuccessfulSuboperations = 0
+                        RetrieveInTransfer.withLock { $0[QueryController.stringID(forStudy: object)] = nil }
+                        turns?.markEnded(object)
                         i += 1
                         Thread.current.progress = CGFloat(Float(i) / Float(moveArray.count))
                         continue
@@ -621,6 +652,7 @@ extension QueryController {
 
                     Thread.current.status = status?.replacingOccurrences(of: "^", with: " ")
 
+                    object.getBatchRefusal = getRefusals
                     do {
                         try HorosObjCException.perform {
                             if HorosDICOMGlobalAbortRequested() == 0 {
@@ -636,6 +668,9 @@ extension QueryController {
                         NSLog("object: %@", object.uid() ?? "(null)")
                         QueryController.log(error, "-[QueryController performRetrieve:]")
                     }
+                    object.getBatchRefusal = nil
+                    // The one the node refused in every form.
+                    if byGet { getRefusals?.leave(ObjectIdentifier(object), to: getNode) }
 
                     RetrieveInTransfer.withLock { $0[QueryController.stringID(forStudy: object)] = nil }
                     // A transfer cancelled, to yield or by the user, has not ended.
@@ -652,6 +687,21 @@ extension QueryController {
                 }
 
                 if batch {
+                    // A turn cancelled once every item had ended has no turn
+                    // after it to tell how the batch ended: it tells it.
+                    let ended = !Thread.current.isCancelled || turns?.remaining.isEmpty == true
+                    let told = ended && HorosDICOMGlobalAbortRequested() == 0
+                    // The refusal of every form, once for each node that gave it:
+                    // how many of the batch it did not send, then what its notice
+                    // says of the node and of the answer.
+                    var toldRefusals: Set<GetStorageRoleNode> = []
+                    for refusal in getRefusals?.refusals ?? [] where told {
+                        guard let notice = refusal.notice else { continue }
+                        let count = String(format: NSLocalizedString("%lu of %lu were not retrieved from this node. It refused the request below, and was not asked again in this retrieve:", comment: "retrieve of several studies; a notice of the refused request follows"),
+                                           refusal.retrieves, moveArray.count)
+                        DCMTKQueryNode.postNotice(NSLocalizedString("Query Failed (1)", comment: ""), count + "\n\n" + notice)
+                        toldRefusals.insert(refusal.node)
+                    }
                     var incomplete: [String] = []
                     for case let d as NSDictionary in moveArray {
                         guard let object = d.object(forKey: "query") as? DCMTKQueryNode else { continue }
@@ -659,6 +709,8 @@ extension QueryController {
                         if !object.lastRetrieveIncomplete || !object.showErrorMessage() {
                             continue
                         }
+                        // Counted in the notice of the refusal, which says why it did not come.
+                        if let node = getRefusals?.node(refusing: ObjectIdentifier(object)), toldRefusals.contains(node) { continue }
                         var what = (object.name() ?? "").replacingOccurrences(of: "^", with: " ")
                         if let description = object.theDescription(), !description.isEmpty {
                             what = what.isEmpty ? description : String(format: "%@, %@", what, description)
@@ -668,7 +720,7 @@ extension QueryController {
                             : NSLocalizedString("not complete", comment: "a retrieved study with instances missing")
                         incomplete.append(String(format: "\u{2022} %@ \u{2014} %@", what, missing))
                     }
-                    if !incomplete.isEmpty && !Thread.current.isCancelled && HorosDICOMGlobalAbortRequested() == 0 {
+                    if !incomplete.isEmpty && told {
                         let message = String(format: NSLocalizedString("%lu of %lu did not arrive complete. Retrieve them again to complete them:", comment: "retrieve of several studies"),
                                              incomplete.count, moveArray.count) + "\n" + incomplete.joined(separator: "\n")
                         DCMTKQueryNode.performSelector(onMainThread: #selector(DCMTKQueryNode.errorMessage(_:)), with:
@@ -868,14 +920,13 @@ extension QueryController {
     }
 
     /// A C-STORE for a pending item completed: the importer looks on a timer, so
-    /// nudge it.
+    /// nudge it. The listener nudges it as well, for a study a viewer shows
+    /// while no query window is open; the two share one throttle.
     @objc(observeStoreCompletedNotification:)
     nonisolated func observeStoreCompletedNotification(_ notification: Notification) {
         guard let study = notification.userInfo?["study"] as? String, !study.isEmpty,
               QueryController.progressiveRetrieveViewingEnabled() else { return }
-        if RetrieveViewing.shared.importNudgeWanted(studyUID: study, at: Date.timeIntervalSinceReferenceDate) {
-            DatabaseIngest.process.requestImport()
-        }
+        DatabaseIngest.process.instanceQueued(ofStudy: study)
     }
 
     /// Images were added: refresh the windows, and open the pending items

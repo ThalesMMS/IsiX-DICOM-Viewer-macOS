@@ -18,7 +18,12 @@ that makes it work:
 * it is put on the new image after the image's ROIs are listed, or the list it
   joins would be replaced;
 * it goes on being drawn there: it is the current ROI, in drawing, on the new
-  image's pixels, in front of that image's ROIs, and its change is posted.
+  image's pixels, in front of that image's ROIs, and its change is posted;
+* the image shown, shown again, does not stop it: every wheel event shows the
+  current image, and the one that begins a trackpad gesture, or a movement
+  shorter than a step, turns none. Stopping there finished the polygon at the
+  first touch of the trackpad, a single point, which is removed: it never
+  reached another image (ROIEditingSession.keepsDrawnROI).
 """
 import private_tmpdir  # noqa: F401
 from pathlib import Path
@@ -67,8 +72,18 @@ if 'self.stopROIEditing()' in set_index:
     failures.append('-[DCMView setIndex:] stops the edition itself again, before the drawn ROI is taken off its image')
 
 stop = body(editing, 'static func stopEditing(_ view: DCMView, beforeShowing index: Int) -> ROI?')
-in_order(stop, ['drawnROILeavingImage(view, for: index)', 'view.stopROIEditing()', 'return carried'],
-         'ViewROIEditing.stopEditing(_:beforeShowing:)')
+in_order(stop, ['if drawnROIStays(view, for: index) { return nil }', 'drawnROILeavingImage(view, for: index)',
+                'view.stopROIEditing()', 'return carried'], 'ViewROIEditing.stopEditing(_:beforeShowing:)')
+
+staying = body(editing, 'private static func drawnROIStays(_ view: DCMView, for index: Int) -> Bool')
+in_order(staying, [
+    'roi.roImode == Int(ROI_drawing)',
+    'view.is2DViewer()',
+    'list.indexOfObjectIdentical(to: roi) != NSNotFound',
+    '=== list',
+    '=== shown',
+    'ROIEditingSession.keepsDrawnROI(',
+], 'drawnROIStays(_:for:)')
 
 leaving = body(editing, 'private static func drawnROILeavingImage(_ view: DCMView, for index: Int) -> ROI?')
 in_order(leaving, [

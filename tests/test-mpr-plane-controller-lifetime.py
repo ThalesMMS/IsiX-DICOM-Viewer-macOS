@@ -149,8 +149,14 @@ final class Controller: NSWindowController, NSWindowDelegate, PlaneDelegate {
     }
 }
 
+/// The ROIs a plane keeps off the screen, which its detaching lets go: no part of this check.
+final class KeptROIs {
+    func removeAll() {}
+}
+
 final class PlaneView: NSView {
     var viewID: Int32 = 0
+    let planeROIs = KeptROIs()
     var stringID: String? = nil
     var exportsAllViewsPreference = true
     var pendingScrollEvents: [NSEvent] = []
@@ -281,8 +287,14 @@ final class Controller: NSWindowController, NSWindowDelegate, PlaneDelegate {
     }
 }
 
+/// The ROIs a plane keeps off the screen, which its detaching lets go: no part of this check.
+final class KeptROIs {
+    func removeAll() {}
+}
+
 final class PlaneView: DrawnView {
     var viewID: Int32 = 0
+    let planeROIs = KeptROIs()
     func windowController() -> NSWindowController? { window?.windowController }
 
 @@DECLARATIONS@@

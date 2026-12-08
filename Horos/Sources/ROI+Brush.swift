@@ -151,7 +151,9 @@ extension ROI {
     /// Takes the pixel spacing and origin of the image the ROI is now on. A
     /// ROI that had both keeps its place in the patient: its points, rectangle
     /// or mask move and scale to the new pixels. With `inImageCheck`, a ROI
-    /// that would leave the image is not moved.
+    /// that would leave the image is not moved: it then stays on the pixels
+    /// it was on, over another place of the patient. The views of a
+    /// reconstructed plane, whose image moves under the ROIs, ask without it.
     @objc(setOriginAndSpacing:::::)
     public func setOriginAndSpacing(_ ipixelSpacingx: Float, _ ipixelSpacingy: Float, _ iimageOrigin: NSPoint, _ sendNotification: Bool,
                                     _ inImageCheck: Bool) {
@@ -167,8 +169,11 @@ extension ROI {
 
             let ratioX = _pixelSpacingX / Double(ipixelSpacingx), ratioY = _pixelSpacingY / Double(ipixelSpacingy)
             var offset = NSPoint.zero
-            let modeSaved = mode
+            // Following the image is not an edit: the move is made as if the ROI
+            // were selected and free, whatever its mode and its lock.
+            let modeSaved = mode, lockSaved = _locked
             mode = ROI_selected
+            _locked = false
 
             if _type == .tPlain {
                 // The height scales by the horizontal ratio, as it always did.
@@ -220,6 +225,7 @@ extension ROI {
                 }
             }
             mode = modeSaved
+            _locked = lockSaved
         }
 
         _pixelSpacingX = Double(ipixelSpacingx)

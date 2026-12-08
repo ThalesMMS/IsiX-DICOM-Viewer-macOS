@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 import IsiXROI
 
 // The geometry of a ROI's points and the values it reports: lengths, angles,
@@ -209,12 +210,15 @@ extension ROI {
         }
         let smoothed = ROISpline.smooth(outline, scale: Double(scale))
         let newPoints = ROI.myPoints(smoothed.points)
+        // An outline that cannot be smoothed (a vertex repeated over the last
+        // one, on another slice) is its points, and no segment is known for
+        // them: an empty list of segments would be read as one per point.
+        if newPoints.count == 0 { return self.points }
         if let correspondingSegmentArray {
             let segments = NSMutableArray(capacity: smoothed.segments.count)
             for s in smoothed.segments { segments.add(NSNumber(value: s)) }
             correspondingSegmentArray.pointee = segments
         }
-        if newPoints.count == 0 { return self.points }
         return newPoints
     }
 
@@ -491,7 +495,7 @@ extension ROI {
             array["MedianAvailable"] = NSNumber(value: self.median.isFinite)
             if self.median.isFinite { array["Median"] = NSNumber(value: self.median) }
             let pix = self.pix as DCMPix?
-            array["MedianUnit"] = pix?.suvConverted == true ? "SUV" : (pix?.rescaleType ?? "")
+            array["MedianUnit"] = PixelValueUnit.name(rescaleType: pix?.rescaleType, suvConverted: pix?.suvConverted == true)
             array["Dev"] = NSNumber(value: rdev)
             array["Total"] = NSNumber(value: rtotal)
             array["Min"] = NSNumber(value: rmin)

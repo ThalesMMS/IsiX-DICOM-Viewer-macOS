@@ -20,8 +20,8 @@ struct InstallationRulesTests {
     private let translocated = "/private/var/folders/ab/xyz/T/AppTranslocation/1F2E3D4C-0000-4000-8000-000000000000/d/IsiX DICOM Viewer.app"
 
     private func decide(_ running: String, original: String? = nil, appStore: Bool = false,
-                        suppressed: Bool = false, inProgress: Bool = false) -> MoveOffer.Decision {
-        MoveOffer.decide(isAppStore: appStore, suppressed: suppressed, inProgress: inProgress,
+                        suppressed: Bool = false, inProgress: Bool = false, importing: Bool = false) -> MoveOffer.Decision {
+        MoveOffer.decide(isAppStore: appStore, suppressed: suppressed, inProgress: inProgress, importing: importing,
                          runningPath: running, originalPath: original, applicationDirectories: applications)
     }
 
@@ -42,6 +42,18 @@ struct InstallationRulesTests {
     @Test func theUsersChoiceAndAnOfferOnScreenAreKept() {
         #expect(decide("/Users/u/Downloads/IsiX DICOM Viewer.app", suppressed: true) == .skip(.suppressed))
         #expect(decide("/Users/u/Downloads/IsiX DICOM Viewer.app", inProgress: true) == .skip(.inProgress))
+    }
+
+    @Test func noOfferWhileFilesAreImported() {
+        let outside = "/Users/u/Downloads/IsiX DICOM Viewer.app"
+        #expect(decide(outside, importing: true) == .skip(.importing))
+        #expect(decide(translocated, original: outside, importing: true) == .skip(.importing))
+        // The import changes nothing for a copy that would not be offered.
+        #expect(decide("/Applications/IsiX DICOM Viewer.app", importing: true) == .skip(.installed))
+        #expect(decide(outside, suppressed: true, importing: true) == .skip(.suppressed))
+        #expect(decide(outside, appStore: true, importing: true) == .skip(.appStore))
+        // Over, the next launch offers again.
+        #expect(decide(outside, importing: false) == .offer(source: outside))
     }
 
     @Test func aTranslocatedCopyIsJudgedWhereItReallyIs() {

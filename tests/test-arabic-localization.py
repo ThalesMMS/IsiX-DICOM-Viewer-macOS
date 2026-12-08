@@ -54,7 +54,7 @@ for key, value in arabic.items():
         assert source.count('%') == value.count('%'), key
         assert re.findall(r'\d+', source) == re.findall(r'\d+', value), key
     else:
-        assert Counter(residual.FORMAT.findall(source)) == Counter(residual.FORMAT.findall(value)), key
+        assert residual.format_arguments(source) == residual.format_arguments(value), key
     assert Counter(re.findall(r'%\{[^}]+\}@', source)) == Counter(re.findall(r'%\{[^}]+\}@', value)), f'Changed binding pattern: {key}'
     assert value or not source, key
     assert '\ufffd' not in value and not re.search(r'[\ufb50-\ufdff\ufe70-\ufeff]', value), f'Broken/non-contextual Arabic: {key}'

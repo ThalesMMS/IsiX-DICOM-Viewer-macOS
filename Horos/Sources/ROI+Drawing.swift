@@ -225,7 +225,6 @@ extension ROI {
                 if thick > 5 { thick = 5 }
                 drawArrow(scaleValue, offsetx, offsety, thick, bsf)
             } else {
-                drawCobbHighlight(scaleValue, offsetx, offsety, thick, bsf)
                 ROIGL.begin(ROIGL.lineStrip)
                 for case let pt as MyPoint in _points { ROIGL.vertex2f((pt.x - offsetx) * scaleValue, (pt.y - offsety) * scaleValue) }
                 ROIGL.end()
@@ -538,29 +537,6 @@ extension ROI {
         ROIGL.vertex2f(Float(aa2.x), Float(aa2.y))
         ROIGL.vertex2f(Float(a.x), Float(a.y))
         ROIGL.end()
-    }
-
-    /// The first of two or more lengths is underlined in yellow when the view
-    /// shows the Cobb angle between them.
-    private func drawCobbHighlight(_ scaleValue: Float, _ offsetx: Float, _ offsety: Float, _ thick: Float, _ bsf: Float) {
-        guard let view, ROI.settings.displayCobbAngle, !_displayCMOrPixels, let roiList = view.curRoiList else { return }
-        let index = roiList.index(of: self)
-        if index == NSNotFound { return }
-        var lengths = 0
-        for case let r as ROI in roiList where r.type == .tMesure {
-            lengths += 1
-            if lengths >= 2 { break }
-        }
-        if lengths < 2 { return }
-        for i in 0..<index where (roiList.object(at: i) as! ROI).type == .tMesure { return }
-
-        ROIGL.color4f(1.0, 1.0, 0.0, 0.5)
-        ROIGL.lineWidth(Float(Double(thick) * 3.0 * Double(bsf)))
-        ROIGL.begin(ROIGL.lineStrip)
-        for case let pt as MyPoint in _points { ROIGL.vertex2f((pt.x - offsetx) * scaleValue, (pt.y - offsety) * scaleValue) }
-        ROIGL.end()
-        setROIColor(_opacity)
-        ROIGL.lineWidth(thick * bsf)
     }
 
     /// The point a length's cursor in a curved MPR shows on it.

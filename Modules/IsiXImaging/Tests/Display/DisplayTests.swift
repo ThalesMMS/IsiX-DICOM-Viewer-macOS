@@ -8,6 +8,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import Accelerate
 import CoreGraphics
 import Foundation
 import Testing
@@ -153,6 +154,38 @@ struct ThickSlabReductionTests {
             ThickSlabReduction.slab(of: UnsafePointer<Float>(buffer.baseAddress!), count: 3, slices: [], mode: 1, workers: 4)
         }
         #expect([Float](UnsafeBufferPointer(start: copy.bytes.assumingMemoryBound(to: Float.self), count: 3)) == [3, -1, 0.5])
+    }
+
+    /// NaN, the infinities and zeros of both signs come out of a slab as vDSP's
+    /// operations, the ones computeThickSlab calls, make them: NaN and the sign
+    /// of a zero included, which a reduction of its own with `max` and `min`
+    /// may decide otherwise. The mean is the sum times the reciprocal of the count.
+    @Test func exceptionalSamplesAreReducedAsVDSPReducesThem() {
+        let first: [Float] = [.nan, .infinity, -.infinity, -0.0, 0.0, 1, -3, 8, .infinity, -0.0]
+        let next: [Float] = [2, 3, 4, 0.0, -0.0, .nan, .infinity, -.infinity, -.infinity, -0.0]
+        let count = first.count
+        for mode in [ThickSlabReduction.mean, ThickSlabReduction.maximum, ThickSlabReduction.minimum] {
+            var expected = [Float](repeating: 0, count: count)
+            first.withUnsafeBufferPointer { a in next.withUnsafeBufferPointer { b in expected.withUnsafeMutableBufferPointer { out in
+                switch mode {
+                case ThickSlabReduction.maximum: vDSP_vmax(a.baseAddress!, 1, b.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(count))
+                case ThickSlabReduction.minimum: vDSP_vmin(a.baseAddress!, 1, b.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(count))
+                default:
+                    vDSP_vadd(a.baseAddress!, 1, b.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(count))
+                    var inverse: Float = 1.0 / 2
+                    vDSP_vsmul(out.baseAddress!, 1, &inverse, out.baseAddress!, 1, vDSP_Length(count))
+                }
+            } } }
+            // Shared out among workers that do not divide the samples, as the bridge and computeThickSlab share them.
+            let reduced = first.withUnsafeBufferPointer { a in next.withUnsafeBufferPointer { b in
+                ThickSlabReduction.slab(of: a.baseAddress!, count: count, slices: [b.baseAddress!], mode: mode, workers: 3)
+            } }
+            let made = [Float](UnsafeBufferPointer(start: reduced.bytes.assumingMemoryBound(to: Float.self), count: count))
+            for index in 0..<count {
+                #expect(made[index].bitPattern == expected[index].bitPattern || (made[index].isNaN && expected[index].isNaN),
+                        "mode \(mode), sample \(index): \(made[index]), vDSP's \(expected[index])")
+            }
+        }
     }
 
     @Test func slicesAreFoldedByMode() {

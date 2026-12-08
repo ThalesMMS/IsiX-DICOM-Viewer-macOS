@@ -83,6 +83,20 @@ import Testing
         #expect(StudyListTree.childCount(type: "Study", noFiles: { 9 }, imageSeries: { [1, 2, 3] as NSArray }) == 3)
     }
 
+    @Test func historyOfTheSelectedRowsDatabase() {
+        // The same database: only another patient changes the history.
+        #expect(ComparativeHistory.historyChanged(selected: "ABC", shown: "abc", sameDatabase: true) == false)
+        #expect(ComparativeHistory.historyChanged(selected: "ABC", shown: "XYZ", sameDatabase: true) == true)
+        #expect(ComparativeHistory.historyChanged(selected: "ABC", shown: nil, sameDatabase: true) == true)
+        // The same patient in another database has another history.
+        #expect(ComparativeHistory.historyChanged(selected: "ABC", shown: "ABC", sameDatabase: false) == true)
+        #expect(ComparativeHistory.historyChanged(selected: "ABC" as NSString, shown: "XYZ", sameDatabase: false) == true)
+        // A row without a patient UID keeps the history shown.
+        #expect(ComparativeHistory.historyChanged(selected: nil, shown: "ABC", sameDatabase: false) == false)
+        #expect(ComparativeHistory.historyChanged(selected: nil, shown: nil, sameDatabase: true) == false)
+        #expect(ComparativeHistory.historyChanged(selected: 3, shown: "ABC", sameDatabase: false) == false)
+    }
+
     @Test func historyMergeAndDeletion() {
         #expect(ComparativeHistory.patientChanged(selected: nil, shown: "x") == false)
         #expect(ComparativeHistory.patientChanged(selected: "ABC", shown: nil) == true)

@@ -298,6 +298,6 @@ extension DCMView {
             if layer["error"] != nil { return layer }
             snapshot["fusion"] = layer
         }
-        return snapshot
+        return fused ? snapshot : ViewerMaskLayers.laid(over: snapshot, of: view, image: pix)
     }
 }

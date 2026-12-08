@@ -46,7 +46,7 @@ enum PluginsNotLoadedNotice {
         let unsaid = notice.take(refusals)
         guard !unsaid.isEmpty else { return }
         let lines = unsaid.map { refusal -> String in
-            let named = "\(refusal.name) (\(refusal.version ?? NSLocalizedString("no version", comment: "A plugin that declares no version")))"
+            let named = refusal.noticeName(noVersion: NSLocalizedString("no version", comment: "A plugin that declares no version"))
             return refusal.reason.isEmpty ? named : named + "\n" + refusal.reason
         }
         let message = NSLocalizedString("These plugins could not be loaded. They stay in the plugins folder, and Plugins Manager lists them under Loading Details.", comment: "")
@@ -57,7 +57,7 @@ enum PluginsNotLoadedNotice {
                                              alternateButton: NSLocalizedString("Open Plugins Manager", comment: ""),
                                              otherButton: nil)
             if answer == HorosAlertPanel.alternateResponse {
-                ProcessGraph.process.currentBrowser?.pluginManagerController?.showWindow(nil)
+                PreferencesSource.process.processGraph.currentBrowser?.pluginManagerController?.showWindow(nil)
             }
         }
         MainActor.assumeIsolated {

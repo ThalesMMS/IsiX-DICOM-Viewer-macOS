@@ -187,6 +187,63 @@ public enum StudyFileImport {
         public var identifiesStudy: Bool { !self[.studyInstanceUID].isEmpty }
     }
 
+    /// A new patient and study for the files, as typed in the sheet of File >
+    /// Import > Import Images and PDFs as New Study…: the files make the study,
+    /// which no other object names, with a study UID of its own.
+    public struct NewStudy: Sendable, Equatable {
+        public var patientName: String
+        public var patientID: String
+        /// The day of the study, and the time it is written with.
+        public var studyDate: Date
+        public var studyDescription: String
+
+        public init(patientName: String, patientID: String, studyDate: Date, studyDescription: String) {
+            self.patientName = patientName
+            self.patientID = patientID
+            self.studyDate = studyDate
+            self.studyDescription = studyDescription
+        }
+
+        /// The most characters a value takes: the 64 of LO, and of each
+        /// component group of PN.
+        public static let maximumLength = 64
+
+        /// `text` as an attribute writes it: without the spaces and lines
+        /// around it, a backslash (which would split it into several values)
+        /// written as a slash, and no longer than `maximumLength`.
+        public static func cleaned(_ text: String) -> String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\\", with: "/")
+                .components(separatedBy: .newlines).joined(separator: " ")
+            return String(trimmed.prefix(maximumLength)).trimmingCharacters(in: .whitespaces)
+        }
+
+        /// Whether the files can make the study: the patient needs a name and
+        /// an ID, which the database tells patients apart by.
+        public var isComplete: Bool {
+            !Self.cleaned(patientName).isEmpty && !Self.cleaned(patientID).isEmpty
+        }
+
+        /// The values the objects carry: the fields typed, the study's new
+        /// UID, and its date and time in `timeZone`. What was not typed (birth
+        /// date, sex, accession number, study ID, referring physician) is
+        /// written empty, as type 2 asks. Nil until the fields are complete or
+        /// without a UID.
+        public func values(studyInstanceUID: String,
+                           timeZone: TimeZone = DICOMDateTimeText.defaultTimeZone) -> StudyValues? {
+            guard isComplete, !studyInstanceUID.isEmpty else { return nil }
+            let when = StudyFileImport.dateAndTime(studyDate, timeZone: timeZone)
+            return StudyValues([
+                .patientName: Self.cleaned(patientName),
+                .patientID: Self.cleaned(patientID),
+                .studyInstanceUID: studyInstanceUID,
+                .studyDate: when.date,
+                .studyTime: when.time,
+                .studyDescription: Self.cleaned(studyDescription),
+            ])
+        }
+    }
+
     /// The new series an object belongs to.
     public struct Series: Sendable, Equatable {
         public let uid: String

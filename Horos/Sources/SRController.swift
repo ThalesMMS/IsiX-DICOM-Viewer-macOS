@@ -180,7 +180,8 @@ final class SRController: Window3DController, NSToolbarDelegate, NSToolbarItemVa
     nonisolated(unsafe) private weak var blendingControllerStorage: ViewerController?
     /// The pointer to the fused viewer with no retain, as the former SDK kept
     /// it: written with the reference above and not read, since that one
-    /// becomes nil when the viewer goes.
+    /// becomes nil when the viewer goes. The fused viewer clears this one as
+    /// it is released (UnretainedViewers).
     unowned(unsafe) var blendingControllerOfSDK: ViewerController?
     var volumeData: NSData?
     var toolbar: NSToolbar?
@@ -289,6 +290,7 @@ final class SRController: Window3DController, NSToolbarDelegate, NSToolbarItemVa
 
         blendingControllerStorage = bC
         blendingControllerOfSDK = bC
+        UnretainedViewers.note(self, keeps: bC) { $0.blendingControllerOfSDK = nil }
         if let bC { // Blending! Activate image fusion
             srView?.setBlendingPixSource(bC)
         }

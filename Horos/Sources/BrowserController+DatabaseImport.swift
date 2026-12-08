@@ -48,16 +48,6 @@ import IsiXDatabase
 
 extension BrowserController {
 
-    /// Rebuilds the thumbnails of the viewers that are shown and not being
-    /// dragged in.
-    func rebuildViewers(_ vlToRebuild: NSMutableArray!) {
-        for case let viewer as ViewerController in vlToRebuild ?? [] {
-            if viewer.windowWillClose() == false && viewer.window?.isVisible == true && (viewer.imageView()?.mouseDragging ?? false) == false {
-                viewer.buildMatrixPreview(false)
-            }
-        }
-    }
-
     // MARK: WADO, archives, files and folders (DroppedFilesImport, ArchiveImport)
 
     @objc(asyncWADOXMLDownloadURL:) @discardableResult

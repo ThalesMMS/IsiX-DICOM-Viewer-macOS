@@ -57,11 +57,12 @@ public final class PreviewIdentity: NSObject {
     @objc public static let nonPixelModalities: Set<String> = ["SR", "SEG", "PR", "KO", "RTSTRUCT", "RTPLAN", "AU", "DOC"]
 
     /// SOP classes of the same, by their DICOM UID roots: Structured Reports
-    /// (1.2.840.10008.5.1.4.1.1.88.*), Segmentation (…66.4), Presentation
-    /// States (…11.*), Key Object Selection (…88.59) and the encapsulated
-    /// documents (…104.*), Encapsulated PDF aside (renderedDocumentSOPClass).
+    /// (1.2.840.10008.5.1.4.1.1.88.*), Segmentation (…66.4) and Label Map
+    /// Segmentation (…66.7), Presentation States (…11.*), Key Object
+    /// Selection (…88.59) and the encapsulated documents (…104.*),
+    /// Encapsulated PDF aside (renderedDocumentSOPClass).
     @objc public static let nonPixelSOPClassPrefixes: [String] = [
-        "1.2.840.10008.5.1.4.1.1.88.", "1.2.840.10008.5.1.4.1.1.66.4",
+        "1.2.840.10008.5.1.4.1.1.88.", "1.2.840.10008.5.1.4.1.1.66.4", "1.2.840.10008.5.1.4.1.1.66.7",
         "1.2.840.10008.5.1.4.1.1.11.", "1.2.840.10008.5.1.4.1.1.104.",
     ]
 

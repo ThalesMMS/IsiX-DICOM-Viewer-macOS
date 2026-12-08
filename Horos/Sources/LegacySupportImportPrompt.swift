@@ -151,6 +151,13 @@ enum LegacySupportImportPrompt {
         guard let bundle = source.target else { return "" }
         let inspection = PluginInspector().inspect(bundleAt: bundle)
         guard !inspection.isLoadable else { return "" }
+        // Under Rosetta, code for Apple silicon loads once the application runs
+        // natively, and the refusal at launch says how.
+        if !inspection.diagnostics.isEmpty, inspection.diagnostics.allSatisfy({
+            if case .nativeCodeUnderRosetta = $0 { return true } else { return false }
+        }) {
+            return ""
+        }
         if let found = inspection.foreignArchitectures, !found.isEmpty {
             return " — " + String(format: NSLocalizedString("built for %@ only; it will not load on this Mac", comment: "The architectures of a plugin, as x86_64"),
                                   found.joined(separator: ", "))

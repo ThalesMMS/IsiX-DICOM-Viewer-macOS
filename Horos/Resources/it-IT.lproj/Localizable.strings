@@ -852,7 +852,7 @@
 "Dicom send to node %@ initiated." = "Invio DICOM al nodo %@ avviato.";
 "DICOM Sending - STORE" = "Invio DICOM - STORE";
 "DICOM Sending is not activated. Contact your PACS manager for more information about DICOM Send." = "L'invio DICOM non è attivato. Contatta il tuo responsabile PACS per maggiori informazioni su Invio DICOM.";
-"DICOM StoreSCU operation failed." = "DICOM StoreSCU operatione non riuscita.";
+"DICOM StoreSCU operation failed." = "DICOM StoreSCU operazione non riuscita.";
 "DICOM TLS Listener Error" = "Errore DICOM TLS Listener";
 "DICOM Validator" = "Validatore DICOM";
 "DICOM Validator requires a DICOM file." = "Validatore DICOM richiede un file DICOM.";
@@ -926,7 +926,7 @@
 "dictated" = "dettato";
 "Dilatation" = "Dilatazione";
 "Disable Plugin" = "Disattiva il plugin";
-"Disabling it moves it out of the plugins folder; nothing else is touched, and Plugin Manager can switch it back on." = "Disattivarlo lo sposta fuori dalla cartella dei plugin; non viene toccato nient’altro e Plugin Manager può riattivarlo.";
+"Disabling it moves it out of the plugins folder; nothing else is touched, and Plugin Manager can switch it back on." = "Disattivarlo lo sposta fuori dalla cartella dei plugin; non viene toccato nient’altro e il Gestore plugin può riattivarlo.";
 "Display" = "Visualizzazione";
 "Display Cobb angle" = "Mostra l'angolo di Cobb";
 "Display Cross Reference Lines" = "Mostra le linee di riferimento incrociate";
@@ -1246,7 +1246,6 @@
 "IsiX DICOM Viewer MD" = "IsiX DICOM Viewer MD";
 "IsiX DICOM Viewer Migration Assistant" = "Assistente migrazione IsiX DICOM Viewer";
 "IsiX DICOM Viewer Preferences" = "Preferenze di IsiX DICOM Viewer";
-"IsiX DICOM Viewer requires macOS 10.11 or higher. Please update your OS: Apple Menu - Software Update..." = "IsiX DICOM Viewer richiede macOS 10.11 o successivo. Aggiorna il sistema: menu Apple - Aggiornamento Software...";
 "IsiX DICOM Viewer requires MacOS 10.7.5 or higher. Please update your OS: Apple Menu - Software Update..." = "IsiX DICOM Viewer richiede MacOS 10.7.5 o versioni successive. Aggiorna il tuo sistema operativo: Menu Apple - Aggiornamento software ...";
 "IsiX DICOM Viewer requires templates files in Pages '09 format. Open your template in Pages, select File menu and Export to Pages '09 format." = "IsiX DICOM Viewer richiede file di modelli in formato Pages '09. Apri il tuo modello in Pages, seleziona il menu File ed esporta nel formato '09 di Pages.";
 "Horos Screen Captures" = "Horos Screen Captures";
@@ -1833,7 +1832,7 @@
 "Plugins are not certified for primary diagnosis in medical imaging, unless specifically written by the plugin author(s)." = "I plugin non sono certificati per la diagnosi primaria nell'imaging medico, a meno che non siano stati scritti specificamente dagli autori dei plugin.";
 "Plugins Error" = "Errore dei plugin";
 "Plugins Installation" = "Installazione dei plugin";
-"Plugins Manager..." = "Gestione plugin...";
+"Plugins Manager..." = "Gestore plugin...";
 "Point" = "Punto";
 "Point " = "Punto";
 "Point-Based Registration Error" = "Errore di registrazione basato su punti";
@@ -2029,6 +2028,7 @@
 "%ld missing" = "%ld mancanti";
 "not complete" = "incompleto";
 "%lu of %lu did not arrive complete. Retrieve them again to complete them:" = "%lu di %lu non sono arrivati completi. Recuperali di nuovo per completarli:";
+"%lu of %lu were not retrieved from this node. It refused the request below, and was not asked again in this retrieve:" = "%lu di %lu non sono stati recuperati da questo nodo. Ha rifiutato la richiesta qui sotto e non è stato interrogato di nuovo in questo recupero:";
 "Retrieve selected PACS On-Demand studies" = "Recupera gli studi PACS On-Demand selezionati";
 "Retrieve the images" = "Recupera le immagini";
 "Retrieving images..." = "Recupero delle immagini...";
@@ -2519,7 +2519,6 @@
 "This 32-bit version cannot load this series, but I can load a subset of the series: 1 on %d images." = "Questa versione a 32-bit non può caricare questa serie, ma posso caricare un sottoinsieme della serie: 1 su %d immagini.";
 "This AETitle is not unique: %@. AETitles should be unique, otherwise Q&R (C-Move SCP/SCU) can fail." = "Questo AETitolo non è unico: %@. AETitle dovrebbere essere unici, altrimenti Q&R (C-Move SCP/SCU) può fallire.";
 "This application requires Mac OS X 10.6 or higher. Please upgrade your operating system." = "Questa applicazione richiede Mac OS X 10.6 o versioni successive. Aggiorna il tuo sistema operativo.";
-"This application requires macOS 10.11 or higher. Please upgrade your operating system." = "Questa applicazione richiede macOS 10.11 o successivo. Aggiorna il sistema operativo.";
 "This Computer - %@/%@:%d" = "Questo Computer - %1$@/%2$@:%3$d";
 "This Computer [%@:%@]" = "Questo Computer [%1$@:%2$@]";
 "This convolution filter cannot be loaded." = "Questo filtro di convoluzione non può essere caricato.";
@@ -2724,7 +2723,7 @@
 "Warning !" = "Attenzione !";
 "Warning - Free Space" = "Attenzione - Spazio libero";
 "Warning!" = "Attenzione!";
-"Warning! Multiple instances of the same plugin have been found. Only one instance will be loaded. Check the Plugin Manager (Plugins menu) for multiple identical plugins." = "Attenzione! Sono state trovate diverse istanze dello stesso plugin. Verrà caricata una sola istanza. Controllare il Plugin Manager (menu Plugin) per verificare la presenza di più plugin identici.";
+"Warning! Multiple instances of the same plugin have been found. Only one instance will be loaded. Check the Plugin Manager (Plugins menu) for multiple identical plugins." = "Attenzione! Sono state trovate diverse istanze dello stesso plugin. Verrà caricata una sola istanza. Controllare il Gestore plugin (menu Plugin) per verificare la presenza di più plugin identici.";
 "Warning! With this option, each time IsiX DICOM Viewer is restarted, the entire database will be erased. All studies will be deleted. This cannot be undone." = "Attenzione! Con questa opzione, ogni volta che IsiX DICOM Viewer viene riavviato, l'intero database verrà cancellato. Tutti gli studi saranno cancellati. Non può essere annullato.";
 "Warning, multiples destination servers have the same name: %@. Each destination should have a unique name." = "Attenzione, più di un server di destinazione ha lo stesso nome: %@. Ogni destinazione dovrebbe avere un nome unico.";
 "Web Server" = "Server web";
@@ -4112,8 +4111,8 @@
 "Last 2 days" = "Ultimi 2 giorni";
 "Last month" = "Ultimo mese";
 "Last 3 months" = "Ultimi 3 mesi";
-"On:" = "Il:";
-"Between:" = "Tra:";
+"On:" = "Il giorno:";
+"Between:" = "Tra i giorni:";
 "Last 30 min" = "Ultimi 30 min";
 "Last 1 hour" = "Ultima ora";
 "Last 2 hours" = "Ultime 2 ore";
@@ -5029,3 +5028,260 @@
 "built for %@ only; it will not load on this Mac" = "compilato solo per %@; non verrà caricato su questo Mac";
 "it will not load on this Mac" = "non verrà caricato su questo Mac";
 "These plugins could not be loaded. They stay in the plugins folder, and Plugins Manager lists them under Loading Details." = "Questi plugin non sono stati caricati. Restano nella cartella dei plugin e il Gestore plugin li elenca nei dettagli di caricamento.";
+"Verifying…" = "Verifica in corso…";
+"The node answered the verification." = "Il nodo ha risposto alla verifica.";
+"Not verified: the node is not activated." = "Non verificato: il nodo non è attivo.";
+"The node has no usable address, AE title or port." = "Il nodo non ha un indirizzo, un AE Title o una porta utilizzabili.";
+"The address of the node could not be resolved." = "Impossibile risolvere l'indirizzo del nodo.";
+"Connection refused: nothing is listening on this port of the node." = "Connessione rifiutata: nessun servizio in ascolto su questa porta del nodo.";
+"There is no route to the address of the node." = "Nessun percorso verso l'indirizzo del nodo.";
+"No answer from the address of the node within the time allowed." = "Nessuna risposta dall'indirizzo del nodo entro il tempo consentito.";
+"The system did not let the application connect to the node. Check Local Network in Privacy & Security." = "Il sistema non ha permesso all'applicazione di connettersi al nodo. Controlla «Rete locale» in «Privacy e sicurezza».";
+"The TLS connection with the node failed." = "La connessione TLS con il nodo non è riuscita.";
+"The TLS certificate was not accepted." = "Il certificato TLS non è stato accettato.";
+"The node does not recognize the AE title entered for it." = "Il nodo non riconosce l'AE Title inserito per esso.";
+"The node does not recognize the AE title of this application." = "Il nodo non riconosce l'AE Title di questa applicazione.";
+"The node is busy and refused one more association." = "Il nodo è occupato e ha rifiutato un'altra associazione.";
+"The node rejected the association." = "Il nodo ha rifiutato l'associazione.";
+"The node did not accept the verification service." = "Il nodo non ha accettato il servizio di verifica.";
+"The node did not answer before the timeout." = "Il nodo non ha risposto prima dello scadere del tempo.";
+"The node closed the connection." = "Il nodo ha chiuso la connessione.";
+"The node answered the verification with the status %@." = "Il nodo ha risposto alla verifica con lo stato %@.";
+"The verification failed." = "La verifica non è riuscita.";
+"\"Previous\" means older than:" = "«Precedente» significa più vecchio di:";
+"The patient's newest study in the database" = "Esame più recente del paziente nel database";
+"The patient's newest study open in a viewer" = "Esame più recente del paziente aperto in un visualizzatore";
+"Use the previous study's color even when its viewer is alone on screen" = "Usa il colore degli esami precedenti anche con un solo visualizzatore sullo schermo";
+/* ROI Enhancement chart */
+"ROI Enhancement" = "Potenziamento delle ROI";
+"The curves need a 4D series: the series shown has a single phase." = "Le curve richiedono una serie 4D: la serie mostrata ha una sola fase.";
+"The curves need a ROI with an area on the image shown." = "Le curve richiedono una ROI con un’area sull’immagine mostrata.";
+"The image shown could not be measured in every phase of the series." = "Non è stato possibile misurare l’immagine mostrata in tutte le fasi della serie.";
+
+/* Embedded plugin that stopped the launch */
+"IsiX DICOM Viewer did not finish loading the plugin “%@” the last time it opened, so the plugin has been switched off. You can switch it on again in Plugin Manager." = "IsiX DICOM Viewer non ha completato il caricamento del plugin “%@” all'ultima apertura, quindi il plugin è stato disattivato. Puoi riattivarlo nel Gestore plugin.";
+
+/* Plugin load failure reasons */
+"Another plugin with the identifier %@ is already loaded. Remove the duplicate and restart IsiX DICOM Viewer." = "Un altro plugin con l'identificatore %@ è già caricato. Rimuovi il duplicato e riavvia IsiX DICOM Viewer.";
+"The plugin failed to start: %@ Obtain an updated plugin from its author." = "Il plugin non si è avviato: %@ Ottieni un plugin aggiornato dall'autore.";
+"The plugin stopped with %@ while starting, and was not loaded. Obtain an updated plugin from its author." = "Il plugin si è interrotto con %@ durante l'avvio e non è stato caricato. Ottieni un plugin aggiornato dall'autore.";
+"No successful load was recorded in this session. Restart IsiX DICOM Viewer; check protected mode and the plugin's switch in Plugin Manager if it remains unavailable." = "In questa sessione non è stato registrato alcun caricamento riuscito. Riavvia IsiX DICOM Viewer; se resta indisponibile, controlla la modalità protetta e l'interruttore del plugin nel Gestore plugin.";
+
+/* Move to Applications while importing */
+"Waiting for the import to finish before reopening from Applications..." = "In attesa che l'importazione sia completata prima di riaprire da Applicazioni...";
+
+/* DICOM network failure notice */
+"DICOM Network Failure (query)" = "Errore di rete DICOM (query)";
+"DICOM Network Failure (TLS query)" = "Errore di rete DICOM (query TLS)";
+"DICOM Network Failure" = "Errore di rete DICOM";
+"Node configuration:" = "Configurazione del nodo:";
+"The node accepted the association and refused every Storage presentation context of the C-GET, proposed in the SCP role, in both roles and without role selection: it has no context to send the images on" = "Il nodo ha accettato l’associazione e ha rifiutato tutti i contesti di presentazione di archiviazione del C-GET, proposti nel ruolo SCP, in entrambi i ruoli e senza selezione del ruolo: non ha alcun contesto su cui inviare le immagini";
+
+/* T2 Fit Map refusals and plugin notices */
+"T2 Fit Map needs the original files of the series to present the map." = "T2 Fit Map richiede i file originali della serie per presentare la mappa.";
+"T2 Fit Map needs images that all have pixels and the same width and height." = "T2 Fit Map richiede immagini che abbiano tutte pixel e la stessa larghezza e altezza.";
+"T2 Fit Map needs, for each slice, images at two or more echo times (TE): a series that holds every echo, or the series of the echoes opened together as a 4D series." = "T2 Fit Map richiede, per ogni strato, immagini con due o più tempi di eco (TE): una serie che contenga tutti gli echi, oppure le serie degli echi aperte insieme come serie 4D.";
+"The plugin was made with a newer plugin SDK than this application has. Update the application, or obtain a version of the plugin made for this one. (%@)" = "Il plugin è stato creato con un SDK per plugin più recente di quello di questa applicazione. Aggiorna l'applicazione oppure ottieni una versione del plugin creata per questa. (%@)";
+"The command “%1$@” stopped with %2$@. The application caught it and the plugin stays loaded, but what the command left undone is lost. Report this to the plugin's author." = "Il comando “%1$@” si è interrotto con %2$@. L'applicazione lo ha intercettato e il plugin resta caricato, ma ciò che il comando non ha completato è perso. Segnalalo all'autore del plugin.";
+"The plugin raised %@." = "Il plugin ha sollevato %@.";
+"Duplicate plugin" = "Plugin duplicato";
+
+/* why a DICOM node could not be reached, and its settings, in the notice of a network failure */
+"On macOS Sequoia and later an application must be granted Local Network access before it can reach another machine on the LAN; if it has been denied, the connection fails exactly like this. System Settings ▸ Privacy & Security ▸ Local Network." = "Da macOS Sequoia in poi un'applicazione deve avere l'accesso alla rete locale per raggiungere un altro computer della LAN; se è stato negato, la connessione fallisce esattamente così. Impostazioni di Sistema ▸ Privacy e sicurezza ▸ Rete locale.";
+"The port at %@ accepted a diagnostic TCP connection. This confirms TCP reachability only; it does not establish why the DICOM operation failed." = "La porta su %@ ha accettato una connessione TCP di diagnostica. Questo conferma solo la raggiungibilità TCP; non spiega perché l'operazione DICOM non è riuscita.";
+"Nothing is listening on port %ld at %@. The host answered - it refused the connection - so this is the port or the node being down, not a network permission." = "Nulla è in ascolto sulla porta %ld di %@. L'host ha risposto - ha rifiutato la connessione -, quindi si tratta della porta o del nodo spento, non di un permesso di rete.";
+"There is no route to %@." = "Non c'è un percorso verso %@.";
+"No answer from %@ within the time allowed. Something is dropping the packets - a firewall, or a host that is not there." = "Nessuna risposta da %@ entro il tempo consentito. Qualcosa sta scartando i pacchetti - un filtro di rete, o un host che non esiste.";
+"The system refused to let this application connect to %@." = "Il sistema non ha permesso a questa applicazione di connettersi a %@.";
+"The name %@ could not be resolved. Check the spelling, or use the address." = "Il nome %@ non è stato risolto. Controlla come è scritto o usa l'indirizzo.";
+"The connection to %@ failed: %@." = "La connessione a %@ non è riuscita: %@.";
+"TLS certificate verification failed. Check the peer certificate, its validity and the configured trust policy." = "La verifica del certificato TLS non è riuscita. Controlla il certificato del peer, la sua validità e i criteri di attendibilità configurati.";
+"The TLS connection failed. Check the configured TLS protocol, cipher suites and certificate settings." = "La connessione TLS non è riuscita. Controlla il protocollo TLS, le suite di cifratura e le impostazioni dei certificati configurati.";
+"The peer did not complete the DICOM exchange before the timeout. Check the peer service and the configured DICOM timeout; no association rejection was confirmed." = "Il nodo remoto non ha completato lo scambio DICOM prima del tempo limite. Controlla il servizio del nodo remoto e il tempo limite DICOM configurato; non è stato confermato alcun rifiuto dell'associazione.";
+"The peer rejected the DICOM association. Check the called and calling AE titles and the peer's association policy." = "Il peer ha rifiutato l'associazione DICOM. Controlla gli AE Title chiamato e chiamante e i criteri di associazione del peer.";
+"unknown retrieve mode %ld" = "sconosciuto (%ld)";
+"explicit little endian" = "Little Endian esplicito";
+"implicit little endian" = "Little Endian implicito";
+"JPEG 2000 lossless" = "JPEG 2000 senza perdita";
+"JPEG 2000 lossy 10:1" = "JPEG 2000 con perdita 10:1";
+"JPEG 2000 lossy 20:1" = "JPEG 2000 con perdita 20:1";
+"JPEG 2000 lossy 50:1" = "JPEG 2000 con perdita 50:1";
+"JPEG lossless" = "JPEG senza perdita";
+"JPEG high quality" = "JPEG qualità alta";
+"JPEG medium quality" = "JPEG qualità media";
+"JPEG low quality" = "JPEG qualità bassa";
+"transfer syntax choice %ld" = "scelta %ld";
+"on (node setting)" = "attivo";
+"off (node setting)" = "disattivo";
+"yes (node setting)" = "sì";
+"no (node setting)" = "no";
+"(none) (node setting)" = "(nessuno)";
+"calling AE title" = "AE Title chiamante";
+"called AE title" = "AE Title chiamato";
+"address (node setting)" = "indirizzo";
+"port (node setting)" = "porta";
+"retrieve (node setting)" = "recupero";
+"transfer syntax" = "sintassi di trasferimento";
+"activated (node setting)" = "attivo";
+"WADO url" = "URL WADO";
+"WADO port" = "Porta WADO";
+"WADO transfer syntax" = "Sintassi di trasferimento WADO";
+
+/* Study list: the icon before a study's name (Settings > Database), the dot of the studies not opened and the contextual menu that marks them. "None" is reused as it is in every catalog. */
+"Icon before the name:" = "Icona prima del nome:";
+"Recently acquired or received" = "Acquisito o ricevuto di recente";
+"Studies not opened" = "Studi non aperti";
+"Not opened" = "Non aperto";
+"Mark as Opened" = "Segna come aperto";
+"Mark as Not Opened" = "Segna come non aperto";
+
+/* File > Import and the study list's contextual menu: images and PDFs become a new patient and study, typed in a sheet */
+"Import Images and PDFs as New Study…" = "Importa immagini e PDF come nuovo studio…";
+
+/* The sheet of Import Images and PDFs as New Study…, above its fields: patient name, patient ID, study date, study description */
+"The images and PDFs you choose next become a new study of this patient. The patient name and ID are required." = "Le immagini e i PDF che sceglierai dopo formano un nuovo studio di questo paziente. Il nome e l’ID del paziente sono obbligatori.";
+
+/* The name of a new ROI of the Cobb's Angle tool (two lines and the angle between them), numbered after it; keep the space at the end of the string. The same words as the existing key "Cobb's Angle" in each catalog. */
+"Cobb's Angle " = "Angolo di Cobb ";
+
+/* Network notices of the remaining items: the store alert's title of what failed, the inventory summary of an incomplete retrieve, and how a C-MOVE or C-GET ended or was cancelled. Whole sentences; the log keeps the English key. */
+"DICOM Network Failure (STORE-SCU)" = "Errore di rete DICOM (STORE-SCU)";
+"DICOM Network Failure (STORE-SCU TLS)" = "Errore di rete DICOM (STORE-SCU TLS)";
+"Inventory unconfirmed: %ld local unique instances; %ld UIDs announced." = "Inventario non confermato. Istanze uniche locali: %ld; UID annunciati: %ld.";
+"The listing of the server's instances failed." = "L'elenco delle istanze del server non è riuscito.";
+"The listing of the server's instances was cancelled." = "L'elenco delle istanze del server è stato annullato.";
+"The listing of the server's instances is still in progress." = "L'elenco delle istanze del server è ancora in corso.";
+"The server does not implement the listing of its series or instances; the whole study or series was retrieved without error." = "Il server non implementa l'elenco delle sue serie o istanze; lo studio o la serie interi sono stati recuperati senza errori.";
+"The server refused the listing of its series or instances (C-FIND status %@)." = "Il server ha rifiutato l'elenco delle sue serie o istanze (stato C-FIND %@).";
+"The server refused the listing of its series or instances." = "Il server ha rifiutato l'elenco delle sue serie o istanze.";
+"The server answered the listing of its series or instances without naming any." = "Il server ha risposto all'elenco delle sue serie o istanze senza indicarne nessuna.";
+"Completeness was judged by the server's counters, not by an inventory: %ld sub-operations completed, none failed, with a warning or left; %ld instances arrived, all of them in the index." = "La completezza è stata giudicata dai contatori del server, non da un inventario: sotto-operazioni completate: %ld, nessuna non riuscita, con avviso o rimasta; istanze arrivate: %ld, tutte nell'indice.";
+"Completeness cannot be established." = "Non è possibile stabilire la completezza.";
+"Complete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "Completo: importate %ld di %ld istanze uniche; mancanti: %ld (che il server non può inviare: %ld), duplicate: %ld, con rifiuti registrati: %ld, con avvisi di archiviazione: %ld, inattese: %ld.";
+"Complete but for expected absences: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "Completo salvo le assenze previste: importate %ld di %ld istanze uniche; mancanti: %ld (che il server non può inviare: %ld), duplicate: %ld, con rifiuti registrati: %ld, con avvisi di archiviazione: %ld, inattese: %ld.";
+"Not retrieved: the node's rules leave out every series: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "Non recuperato: le regole del nodo escludono tutte le serie: importate %ld di %ld istanze uniche; mancanti: %ld (che il server non può inviare: %ld), duplicate: %ld, con rifiuti registrati: %ld, con avvisi di archiviazione: %ld, inattese: %ld.";
+"Retrieved but for the series the node's rules leave out; the study is not complete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "Recuperato salvo le serie escluse dalle regole del nodo; lo studio non è completo: importate %ld di %ld istanze uniche; mancanti: %ld (che il server non può inviare: %ld), duplicate: %ld, con rifiuti registrati: %ld, con avvisi di archiviazione: %ld, inattese: %ld.";
+"Incomplete: %ld of %ld unique instances imported; %ld missing (%ld the server cannot send), %ld duplicated, %ld with recorded rejections, %ld with storage warnings, %ld unexpected." = "Incompleto: importate %ld di %ld istanze uniche; mancanti: %ld (che il server non può inviare: %ld), duplicate: %ld, con rifiuti registrati: %ld, con avvisi di archiviazione: %ld, inattese: %ld.";
+"%ld not retrieved because the server's certificate is not trusted." = "Non recuperate perché il certificato del server non è attendibile: %ld.";
+"%ld of an unknown class" = "classe sconosciuta: %ld";
+"%ld of %@, a class this retrieve does not offer to receive" = "%2$@: %1$ld, una classe che questo recupero non offre di ricevere";
+"%ld of %@" = "%2$@: %1$ld";
+"Not sent by the server: %@." = "Non inviate dal server: %@.";
+"%ld series left out by the node's rules, intentionally: %@. Retrieve a series by itself, or hold Option while retrieving, to include it." = "Serie escluse di proposito dalle regole del nodo (%ld): %@. Recupera la serie da sola, o tieni premuto Opzione durante il recupero, per includerla.";
+"The server reports %ld: %ld it counts but does not list (%ld series with no instances listed)." = "Il server ne indica %ld; contate ma non elencate: %ld (serie senza istanze elencate: %ld).";
+"The server reports %ld: %ld it counts but does not list." = "Il server ne indica %ld; contate ma non elencate: %ld.";
+"The node counts %ld instances and lists fewer; %ld are here." = "Istanze contate dal nodo: %ld, e ne elenca meno; qui: %ld.";
+"Manifest: %@" = "Manifesto: %@";
+"status 0x%@ %@" = "stato 0x%@ %@";
+"status 0x%@" = "stato 0x%@";
+"%@ complete: the peer reported no sub-operations (%@)" = "%@ completato: il nodo remoto non ha indicato alcuna sotto-operazione (%@)";
+"%@ failed: the peer reported no sub-operations (%@)" = "%@ non riuscito: il nodo remoto non ha indicato alcuna sotto-operazione (%@)";
+"%@ complete: %lu of %lu sub-operations arrived (%@)" = "%@ completato: sotto-operazioni arrivate: %lu di %lu (%@)";
+"%@ incomplete: %lu of %lu sub-operations arrived, %lu failed, %lu with warnings, %lu not attempted (%@)" = "%@ incompleto: sotto-operazioni arrivate: %lu di %lu; non riuscite: %lu; con avvisi: %lu; non tentate: %lu (%@)";
+"%@ cancelled: %lu of %lu instances received." = "%@ annullato: istanze ricevute: %lu di %lu.";
+"%@ cancelled: %lu of %lu instances confirmed received in the last response; final count not confirmed." = "%@ annullato: istanze di cui l'ultima risposta conferma la ricezione: %lu di %lu; il conteggio finale non è confermato.";
+"%@ cancelled: %lu instances (total unknown) received." = "%@ annullato: istanze ricevute: %lu (totale sconosciuto).";
+"%@ cancelled: %lu instances (total unknown) confirmed received in the last response; final count not confirmed." = "%@ annullato: istanze di cui l'ultima risposta conferma la ricezione: %lu (totale sconosciuto); il conteggio finale non è confermato.";
+
+/* Follow-up network texts: the node line of the autorouting alert, a plug-in's failed C-FIND, the reasons a DICOM send gives its alert (the report of the files and the association), and the inventory tooltip of a retrieved row. Whole sentences; the log keeps English. */
+"Server: %@ at %@, port %@" = "Server: %@ su %@, porta %@";
+"The association with %@ could not be prepared: %@" = "Non è stato possibile preparare l’associazione con %@: %@";
+"%@ does not answer the modality worklist: it accepted no presentation context for it." = "%@ non risponde alla lista di lavoro delle modalità: non ha accettato alcun contesto di presentazione per essa.";
+"%@ does not answer queries: it accepted no presentation context for it." = "%@ non risponde alle interrogazioni: non ha accettato alcun contesto di presentazione per esse.";
+"The C-FIND on %@ failed: %@" = "Il C-FIND su %@ non è riuscito: %@";
+"%@ answered the C-FIND with %@: %@" = "%@ ha risposto al C-FIND con %@: %@";
+"%@ answered the C-FIND with %@." = "%@ ha risposto al C-FIND con %@.";
+"Nothing was sent." = "Non è stato inviato nulla.";
+"%ld of %ld sent." = "Inviati: %ld di %ld.";
+"%ld of %ld sent; %ld failed — %@." = "Inviati: %ld di %ld; non riusciti: %ld — %@.";
+"%ld the file could not be read or names no SOP Instance" = "file illeggibile o senza SOP Instance: %ld";
+"%ld the node accepted no presentation context" = "nessun contesto di presentazione accettato dal nodo: %ld";
+"%ld the node refused the C-STORE" = "C-STORE rifiutato dal nodo: %ld";
+"%ld the transmission failed" = "trasmissione non riuscita: %ld";
+"%@: the file could not be read as DICOM — %@." = "%@: impossibile leggere il file come DICOM — %@.";
+"%@: the file has no SOP Class and SOP Instance UID, so no C-STORE could name what it holds." = "%@: il file non ha SOP Class UID né SOP Instance UID, quindi nessun C-STORE può indicarne il contenuto.";
+"%@: %@ is not a storage SOP class, so it cannot be sent with a C-STORE." = "%@: %@ non è una classe SOP di archiviazione, quindi non può essere inviata con un C-STORE.";
+"%@: the node accepted no presentation context for %@ in %@. The association is up — a successful C-ECHO says nothing about which SOP classes and transfer syntaxes it will take." = "%@: il nodo non ha accettato alcun contesto di presentazione per %@ in %@. L’associazione è attiva — un C-ECHO riuscito non dice quali classi SOP e sintassi di trasferimento accetterà.";
+"%@: the node answered the C-STORE with %@." = "%@: il nodo ha risposto al C-STORE con %@.";
+"%@: the transmission failed — %@." = "%@: la trasmissione non è riuscita — %@.";
+"The node accepted no presentation context for the files of the send." = "Il nodo non ha accettato alcun contesto di presentazione per i file dell’invio.";
+"The secure transport layer of the association could not be set up (ASC_setTransportLayer): %@" = "Impossibile configurare il livello di trasporto sicuro dell’associazione (ASC_setTransportLayer): %@";
+"The presentation contexts of the send could not be proposed (addStoragePresentationContexts): %@" = "Impossibile proporre i contesti di presentazione dell’invio (addStoragePresentationContexts): %@";
+"The association could not be set up (%@): %@" = "Impossibile configurare l’associazione (%@): %@";
+"The association could not be released: %@" = "Impossibile rilasciare l’associazione: %@";
+"Protocol error: the node asked to release the association during the send, so it was aborted: %@" = "Errore di protocollo: il nodo ha chiesto di rilasciare l’associazione durante l’invio, quindi è stata interrotta: %@";
+"The send failed: %@" = "L’invio non è riuscito: %@";
+"The association could not be closed (%@): %@" = "Impossibile chiudere l’associazione (%@): %@";
+"The remote count changed; retrieve again to refresh the inventory." = "Il conteggio remoto è cambiato; recupera di nuovo per aggiornare l’inventario.";
+"Inventory queried: %@" = "Inventario interrogato: %@";
+
+/* Query results: the completeness tooltip of a row (instances here against those the node reports) */
+"%ld here; the node did not say how many it holds." = "%ld qui; il nodo non ha indicato quante ne contiene.";
+"%ld here, more than the %ld the node reports." = "%1$ld qui, più delle %2$ld indicate dal nodo.";
+"%ld of %ld here." = "%1$ld di %2$ld qui.";
+"%ld of %ld here; %ld still to retrieve." = "%1$ld di %2$ld qui; %3$ld ancora da recuperare.";
+
+/* why a retrieve from a DICOM node failed, in the notice of the failure */
+"The peer aborted the DICOM association or closed the connection. Check the peer service and its log." = "Il nodo remoto ha interrotto l'associazione DICOM o ha chiuso la connessione. Controlla il servizio del nodo remoto e il suo registro.";
+"The DICOM exchange with the node failed: %@" = "Lo scambio DICOM con il nodo non è riuscito: %@";
+
+/* Plugins menu: the item that opens the plugin manager, named as its window and the messages name it */
+"Plugin Manager..." = "Gestore plugin...";
+
+/* Retrieve inventory summary: what the server answered to the last C-MOVE of a retrieve that brought none of the listed instances. The AE title and the port are this computer's listener's. */
+"The server answered that it does not know this computer as a destination (status 0xA801): in the server's Locations, a node needs the AE title %@, the address of this computer and the port %@." = "Il server ha risposto che non conosce questo computer come destinazione (stato 0xA801): nelle Postazioni del server, un nodo deve avere il titolo AE %@, l'indirizzo di questo computer e la porta %@.";
+"The server says it sent %ld instances, but none arrived at this computer's listener: on the server, the node with the AE title %@ points to another computer, or another node has the same AE title." = "Il server dice di aver inviato %ld istanze, ma nessuna è arrivata al ricevitore di questo computer: sul server, il nodo con il titolo AE %@ punta a un altro computer, oppure un altro nodo ha lo stesso titolo AE.";
+"The server answered that it could not send the %ld instances (status 0xA702), as when it cannot reach this computer: in the server's Locations, the node with the AE title %@ needs the address of this computer and the port %@." = "Il server ha risposto che non ha potuto inviare le %ld istanze (stato 0xA702), come quando non riesce a raggiungere questo computer: nelle Postazioni del server, il nodo con il titolo AE %@ deve avere l'indirizzo di questo computer e la porta %@.";
+
+/* The mask layers of a 2D viewer: title of their panel and of the toolbar item that opens it */
+"Masks" = "Maschere";
+
+/* ROI menu: opens the Masks panel of the 2D viewer */
+"Masks…" = "Maschere…";
+
+/* ROI menu, Masks panel and shortcut preferences: hides or shows every mask layer of the 2D viewer at once */
+"Show/Hide Masks" = "Mostra/nascondi maschere";
+
+/* Tooltip of the Masks toolbar item of the 2D viewer */
+"Show and change the masks laid over this series" = "Mostra e modifica le maschere sovrapposte a questa serie";
+
+/* Masks panel: the headings of its three parts — the mask layers laid over the series, the labels of the layer chosen, and the segmentation series of the study that refer to the series shown */
+"Layers" = "Livelli";
+"Labels" = "Etichette";
+"Segmentations of this series" = "Segmentazioni di questa serie";
+
+/* Masks panel: saves the layer chosen as a segmentation series of its study (DICOM SEG is a format name, kept as is) */
+"Save as DICOM SEG…" = "Salva come DICOM SEG…";
+
+/* Masks panel: the kinds of segmentation series, in the list of the series and as the choices of the save sheet — a label map's voxels hold the number of their label; binary has one bit-per-pixel frame for each segment; fractional frames hold the fraction or probability of a segment */
+"Label map" = "Mappa di etichette";
+"Binary" = "Binaria";
+"Fractional" = "Frazionaria";
+
+/* Masks panel: the sheet that saves a mask layer as a segmentation series — its title (%@ is the layer's name) and the note on its two encodings */
+"Save “%@” as DICOM SEG" = "Salva “%@” come DICOM SEG";
+"A label map keeps the number of each label. Binary is for software that does not read label maps." = "Una mappa di etichette conserva il numero di ogni etichetta. Binaria è per i software che non leggono le mappe di etichette.";
+
+/* Activity: a segmentation series read as mask layers of a 2D viewer, and a mask layer written as a segmentation series of its study */
+"Loading DICOM SEG…" = "Caricamento DICOM SEG…";
+"Saving as DICOM SEG…" = "Salvataggio come DICOM SEG…";
+
+/* Masks panel: alert when a segmentation is to be loaded while the viewer holds as many mask layers as it can (%ld is that number) */
+"The viewer has no room for another mask layer." = "Il visualizzatore non ha spazio per un altro livello di maschera.";
+"A viewer shows at most %ld mask layers. Remove one to load this segmentation." = "Un visualizzatore mostra al massimo %ld livelli di maschera. Rimuovine uno per caricare questa segmentazione.";
+
+/* Masks panel: alert when segments of a segmentation were left out, because they overlap others and needed more mask layers than the viewer had room for */
+"Some segments were not loaded." = "Alcuni segmenti non sono stati caricati.";
+"They overlap other segments, and the viewer has no room for the layers they need." = "Si sovrappongono ad altri segmenti e il visualizzatore non ha spazio per i livelli di cui hanno bisogno.";
+
+/* Masks panel: alert when the frames of a segmentation do not match the images of the series the viewer shows */
+"This segmentation does not lie on the images of this viewer." = "Questa segmentazione non corrisponde alle immagini di questo visualizzatore.";
+"Its frames do not match the size or the positions of the images the viewer shows." = "I suoi fotogrammi non corrispondono alle dimensioni o alle posizioni delle immagini mostrate dal visualizzatore.";
+
+/* Masks panel: alerts when a segmentation series could not be read as mask layers, or a mask layer could not be saved as a segmentation series; the reason follows in English */
+"The segmentation could not be loaded." = "Impossibile caricare la segmentazione.";
+"The mask could not be saved as DICOM SEG." = "Impossibile salvare la maschera come DICOM SEG.";
+
+/* Tooltip sentences of a DIMSE node row in Settings > Locations whose AE title another activated node also has, or that is the AE title of this computer's DICOM listener (NodeAETitleClash). No format arguments. */
+"Another activated node has the same AE title. When a C-MOVE asks this computer to send to it, only one of them receives: the one at the address of the computer that asked, or else the first in the list." = "Un altro nodo attivo ha lo stesso AE Title. Quando un C-MOVE chiede a questo computer di inviare a quel titolo, solo uno dei due riceve: quello all'indirizzo del computer che ha fatto la richiesta, altrimenti il primo dell'elenco.";
+"This node has the AE title of this computer's listener. Other computers cannot tell the two apart, and images sent to this title may reach the wrong one." = "Questo nodo ha l'AE Title del ricevitore di questo computer. Gli altri computer non possono distinguerli, e le immagini inviate a questo titolo possono arrivare a quello sbagliato.";

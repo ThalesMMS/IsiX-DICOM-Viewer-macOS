@@ -1,0 +1,10 @@
+{
+  "comment": "The plugins the store package carries inside itself, one per line: the folder of Plugins/BuiltIn that holds its sources, and the Swift language mode they are written in; or, for a plugin built by its own repository's script, that repository, the revision the package carries and the script. tools/build-isix-builtin-plugins.py builds them and script/build_appstore.sh embeds them; the GitHub package and the development build carry none.",
+  "plugins": [
+    {"folder": "IsiXBackup", "swiftVersion": "6"},
+    {"folder": "TransferSyntaxFinder", "swiftVersion": "5"},
+    {"folder": "Dcmtag2table", "swiftVersion": "6"},
+    {"folder": "IsiXAIChat", "swiftVersion": "5"},
+    {"folder": "TotalSegmentator", "repository": "https://github.com/ThalesMMS/IsiX-TotalSegmentator-Plugin.git", "revision": "a807fe822150bc049a79e2d663767b38744ff05c", "script": "script/build.py"}
+  ]
+}

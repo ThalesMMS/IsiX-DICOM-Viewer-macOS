@@ -1,0 +1,2 @@
+/* The line the application's plugin manager shows under the plugin's name. */
+"CFBundleGetInfoString" = "Exports the DICOM attributes of the selected studies and series, or of the whole database, to a CSV file with one row per series.";

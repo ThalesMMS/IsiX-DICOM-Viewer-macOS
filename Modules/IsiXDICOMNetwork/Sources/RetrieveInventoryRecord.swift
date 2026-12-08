@@ -53,6 +53,12 @@ struct RetrieveInventoryRecord: Codable, Sendable, Equatable {
     var tlsUntrusted: [String: String]? = [:]
     var peerResponses: [[String: String]]? = []
     var peerFailed: Set<String>? = []
+    /// Instances the peer named or counted as failed in a final response
+    /// that does not give them up, success or sub-operations refused for want
+    /// of resources (0xA702): they are missing, not absences to expect, and
+    /// are asked for again. One the peer later fails for good moves to
+    /// `peerFailed`.
+    var peerDeferred: Set<String>? = nil
     var imported: Set<String> = []
     var duplicateInventory: Set<String> = []
     var queried: Date? = Date()

@@ -66,7 +66,8 @@ public struct WindowStudies: Sendable, Equatable {
 ///
 /// With several windows on screen the frame tells the active one. With one
 /// window there is nothing to tell apart, and the frame says something else:
-/// that the window shows a study other than the one it was opened with.
+/// that the window shows a study other than the one it was opened with, or,
+/// when the user asks for it, that it shows a previous exam.
 public enum WindowFrameRule {
 
     // MARK: - Widths
@@ -140,16 +141,58 @@ public enum WindowFrameRule {
     /// - `severalOnScreen`: more than one 2D window is on screen.
     /// - `isActive`: the view is the key one of the front window; asked only
     ///   where a frame is drawn.
-    /// - `study`: which of the patient's open studies the window shows.
+    /// - `study`: whether the study the window shows is a previous exam, as
+    ///   its "Previous" mark has it.
     /// - `studies`: the study the window was opened with and the one it shows.
+    /// - `coloursLoneWindow`: the user wants a window alone on screen that
+    ///   shows a previous exam to have its colours.
+    ///
+    /// The frame of the active view has the colour of the study the window
+    /// stands for (`study(severalOnScreen:marked:studies:coloursLoneWindow:)`).
+    /// A window alone on screen has one when it shows a study other than the
+    /// one it was opened with, and when it is given the colours of a previous
+    /// exam.
     public static func frame(severalOnScreen: Bool, isActive: @autoclosure () -> Bool, study: SeriesIdentity.Study,
-                             studies: WindowStudies) -> Frame {
-        if severalOnScreen {
-            return isActive() ? .study(study) : .neutral
-        }
-        guard studies.showsAnotherStudy else { return .none }
-        // Alone, no other window says which study is the older one: the one
-        // the window was opened with does.
-        return isActive() ? .study(studies.shownIsOlder() ? .previous : .current) : .neutral
+                             studies: WindowStudies, coloursLoneWindow: Bool) -> Frame {
+        let shown = self.study(severalOnScreen: severalOnScreen, marked: study, studies: studies, coloursLoneWindow: coloursLoneWindow)
+        guard severalOnScreen || studies.showsAnotherStudy || shown == .previous else { return .none }
+        return isActive() ? .study(shown) : .neutral
+    }
+
+    // MARK: - The study of a window
+
+    /// Whether a window shows a previous exam of its patient: what "Previous"
+    /// on its image says.
+    ///
+    /// - `marked`: the study by the window's "Previous" mark, which compares
+    ///   the study of the window with the newest one of the patient, in the
+    ///   database or among the open windows as the user chose.
+    ///
+    /// The mark says so; and a window alone on screen that shows a study older
+    /// than the one it was opened with shows a previous exam whatever its
+    /// mark, which with the open windows as the reference has nothing to
+    /// compare that window with.
+    public static func showsPreviousStudy(severalOnScreen: Bool, marked: SeriesIdentity.Study, studies: WindowStudies) -> Bool {
+        marked == .previous || (!severalOnScreen && studies.shownIsOlder())
+    }
+
+    /// Which of the patient's studies the colours of a window stand for, the
+    /// current one or a previous one. Every colour of the study of a window
+    /// asks this one answer, so none contradicts another: the frame of its
+    /// active view and of the thumbnail of its series, the fill of the series
+    /// it shows in its list and the colour behind the number of a series it
+    /// shows.
+    ///
+    /// With several windows on screen the mark is the answer. A window alone
+    /// on screen has the colours of a previous exam when the study it shows
+    /// is older than the one it was opened with; when its mark alone says
+    /// previous, only if the user wants them there (`coloursLoneWindow`):
+    /// otherwise "Previous" on the image says it, and the colours stay those
+    /// of the current study.
+    public static func study(severalOnScreen: Bool, marked: SeriesIdentity.Study, studies: WindowStudies,
+                             coloursLoneWindow: Bool) -> SeriesIdentity.Study {
+        if severalOnScreen { return marked }
+        if studies.shownIsOlder() { return .previous }
+        return coloursLoneWindow ? marked : .current
     }
 }

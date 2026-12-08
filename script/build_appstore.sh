@@ -5,6 +5,7 @@ MODE="${1:---local}"
 if [[ $# -gt 1 || "$MODE" != --local && "$MODE" != --export ]]; then
     echo "Uso: $0 [--local|--export]"
     echo "Padrão --local: build sandboxed ad hoc em build/AppStore/IsiX DICOM Viewer.app."
+    echo "Os dois modos embutem os plugins de Plugins/BuiltIn/BuiltInPlugins.json, assinados com o aplicativo."
     echo "--export: cria um archive Universal 2 assinado e exporta o pacote para App Store Connect."
     echo "Requer ISIS_APPSTORE_TEAM, certificados e perfis de provisionamento disponíveis."
     echo "A exportação não envia o aplicativo nem o submete à revisão."
@@ -16,8 +17,55 @@ if [[ "$MODE" == --export && -z "${ISIS_APPSTORE_TEAM:-}" ]]; then
     exit 2
 fi
 export ISIS_BUILD_CHANNEL=appstore
+# The plugins the store package carries inside itself, listed in
+# Plugins/BuiltIn/BuiltInPlugins.json: built against the IsiXPluginKit inside
+# the application, for the architectures of its binary, into Contents/PlugIns,
+# each signed, then the application signed again over them with its own
+# entitlements and hardened runtime (tools/build-isix-builtin-plugins.py). No
+# Xcode target builds them: they depend on the kit's public interface and
+# binary only, so they are built after the application, against the kit it
+# ships. The GitHub package and the development build carry none.
+BUILTIN_PLUGINS="$ROOT_DIR/tools/build-isix-builtin-plugins.py"
+BUILTIN_LOG="$ROOT_DIR/build/logs/appstore-builtin-plugins.log"
 if [[ "$MODE" == --local ]]; then
-    exec "$ROOT_DIR/script/build_release.sh"
+    "$ROOT_DIR/script/build_release.sh"
+    # build_release.sh made, signed and audited the application as it does for
+    # either channel. The copy that carries the plugins is finished beside it,
+    # signed ad hoc as it is, audited again and given its own BUILD-INFO.txt and
+    # SHA256SUMS.txt before it takes the place of the one without them.
+    OUTPUT="$ROOT_DIR/build/AppStore"
+    BUILD_LOCK="$ROOT_DIR/build/.distribution-build-lock"
+    if ! mkdir "$BUILD_LOCK" 2>/dev/null; then
+        echo "Outro build de distribuição está em execução. Lock: $BUILD_LOCK" >&2
+        exit 1
+    fi
+    printf '%s\n' "$$" > "$BUILD_LOCK/pid"
+    STAGING="$(mktemp -d "$OUTPUT/.builtin-plugins.XXXXXX")"
+    trap 'rm -rf "$STAGING" "$BUILD_LOCK"' EXIT
+    STAGED_APP="$STAGING/IsiX DICOM Viewer.app"
+    /usr/bin/ditto "$OUTPUT/IsiX DICOM Viewer.app" "$STAGED_APP"
+    echo "Embutindo os plugins do pacote da loja. Log: $BUILTIN_LOG"
+    if ! python3 "$BUILTIN_PLUGINS" --embed "$STAGED_APP" --sign - > "$BUILTIN_LOG" 2>&1; then
+        tail -n 40 "$BUILTIN_LOG" >&2
+        echo "Os plugins do pacote da loja não foram embutidos; o aplicativo sem eles ficou em $OUTPUT." >&2
+        exit 1
+    fi
+    AUDIT_LOG="$ROOT_DIR/build/logs/appstore-audit.json"
+    if ! python3 "$ROOT_DIR/tools/audit-release-bundle.py" "$STAGED_APP" --strict --notices --channel appstore \
+        --expect-arch arm64 --json "$AUDIT_LOG" > /dev/null; then
+        echo "O pacote com os plugins não passou na auditoria; o aplicativo sem eles ficou em $OUTPUT." >&2
+        exit 1
+    fi
+    python3 "$ROOT_DIR/script/release-metadata.py" ${HOROS_PUBLIC_SOURCE_REF:+--public-source-ref "$HOROS_PUBLIC_SOURCE_REF"} \
+        "$ROOT_DIR" "$ROOT_DIR/build/Intermediates.noindex/Horos.build/Release" "$STAGING" "$AUDIT_LOG" \
+        "$ROOT_DIR/build/SourcePackages"
+    for item in "IsiX DICOM Viewer.app" BUILD-INFO.txt SHA256SUMS.txt; do
+        mv "$OUTPUT/$item" "$STAGING/$item.without-plugins"
+        mv "$STAGING/$item" "$OUTPUT/$item"
+    done
+    echo "Build local do canal App Store pronto, com os plugins embutidos, assinado ad hoc:"
+    echo "$OUTPUT/IsiX DICOM Viewer.app"
+    exit 0
 fi
 # TIFF's bottle dependency graph differs by architecture; Universal 2 needs both slices of these libraries.
 export ISIS_EMBED_EXTRA_LIBRARIES="libwebp.7.dylib libsharpyuv.0.dylib"
@@ -163,6 +211,18 @@ for bundle in (Path(sys.argv[1]) / 'Contents/Resources').rglob('*.bundle'):
     if (bundle / 'Contents/_CodeSignature').is_dir():
         subprocess.run(['codesign', '--remove-signature', str(bundle)], check=True)
 PYTHON
+# The plugins, universal against the IsiXPluginKit of the merged archive, each
+# signed with the identity that signed the archive, then the application over
+# them; the export signs them again with the distribution identity. Their
+# debug symbols join the application's in the archive's dSYMs folder, so the
+# upload carries them and a crash inside a plugin can be symbolicated.
+echo "Embutindo os plugins do pacote da loja. Log: $BUILTIN_LOG"
+mkdir -p "$ARCHIVE/dSYMs"
+if ! python3 "$BUILTIN_PLUGINS" --embed "$APP" --dsyms "$ARCHIVE/dSYMs" > "$BUILTIN_LOG" 2>&1; then
+    tail -n 40 "$BUILTIN_LOG" >&2
+    echo "Os plugins do pacote da loja não foram embutidos no archive. Log: $BUILTIN_LOG" >&2
+    exit 1
+fi
 # Adding package notices changes the seal; Xcode will re-sign it during export.
 if ! xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTIONS" \
     -exportPath "$EXPORT" ${PROVISIONING_ARGS[@]+"${PROVISIONING_ARGS[@]}"} >> "$LOG" 2>&1; then
@@ -180,7 +240,7 @@ for package in "$EXPORT"/*.pkg; do
     pkgutil --expand-full "$package" "$VALIDATION/Expanded" >> "$LOG" 2>&1
     python3 - "$VALIDATION/Expanded" "$ROOT_DIR" "$SOURCE_COMMIT" "$SOURCE_STATE" <<'PYTHON'
 from pathlib import Path
-import plistlib, subprocess, sys
+import json, plistlib, subprocess, sys
 apps = list(Path(sys.argv[1]).rglob('IsiX DICOM Viewer.app'))
 if len(apps) != 1:
     raise SystemExit('O pacote exportado deve conter exatamente um aplicativo.')
@@ -192,6 +252,17 @@ for arch in ('arm64', 'x86_64'):
     subprocess.run([sys.executable, str(Path(sys.argv[2]) / 'tools/audit-release-bundle.py'),
                     str(apps[0]), '--strict', '--notices', '--channel', 'appstore',
                     '--store-distribution', '--expect-arch', arch], check=True)
+# Every plugin of the list is inside, signed for the store as the application is.
+def authority(path):
+    shown = subprocess.run(['codesign', '-dvv', str(path)], capture_output=True, text=True).stderr
+    return next((line for line in shown.splitlines() if line.startswith('Authority=')), 'no certificate')
+listed = json.loads((Path(sys.argv[2]) / 'Plugins/BuiltIn/BuiltInPlugins.json').read_text())['plugins']
+embedded = sorted(apps[0].glob('Contents/PlugIns/*.isixplugin'))
+if len(embedded) != len(listed):
+    raise SystemExit(f'O pacote exportado tem {len(embedded)} plugins embutidos; a lista tem {len(listed)}.')
+for bundle in embedded:
+    if authority(bundle) != authority(apps[0]):
+        raise SystemExit(f'{bundle.name} não está assinado como o aplicativo: {authority(bundle)}')
 PYTHON
     rm -rf "$VALIDATION/Expanded"
 done

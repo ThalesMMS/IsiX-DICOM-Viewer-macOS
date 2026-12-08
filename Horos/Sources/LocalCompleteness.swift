@@ -108,14 +108,17 @@ public final class LocalCompleteness: NSObject {
     @objc public var explanation: String {
         if let inventoryDetail { return inventoryDetail }
         guard remoteCountIsKnown else {
-            return "\(localCount) here; the node did not say how many it holds."
+            return String(format: NSLocalizedString("%ld here; the node did not say how many it holds.", comment: "Query results, completeness"),
+                          localCount)
         }
         if exceedsRemote {
-            return "\(localCount) here, more than the \(remoteCount) the node reports."
+            return String(format: NSLocalizedString("%ld here, more than the %ld the node reports.", comment: "Query results, completeness"),
+                          localCount, remoteCount)
         }
         if isComplete {
-            return "\(localCount) of \(remoteCount) here."
+            return String(format: NSLocalizedString("%ld of %ld here.", comment: "Query results, completeness"), localCount, remoteCount)
         }
-        return "\(localCount) of \(remoteCount) here; \(remoteCount - localCount) still to retrieve."
+        return String(format: NSLocalizedString("%ld of %ld here; %ld still to retrieve.", comment: "Query results, completeness"),
+                      localCount, remoteCount, remoteCount - localCount)
     }
 }

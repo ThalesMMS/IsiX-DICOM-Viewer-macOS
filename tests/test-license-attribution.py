@@ -178,8 +178,10 @@ new_header = earlier_header.replace(
     '//  This file is free software', 1)
 modifications = '*/\n//\n//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork\n'
 # Third-party sources keep their original licenses; the resolved public client
-# has no Swift source in the host checkout.
-vendored = ('VTK/', 'ITK/', 'DCMTK/', 'OpenSSL/', 'OpenJPEG/')
+# has no Swift source in the host checkout. The built-in plug-ins are copies of
+# their own repositories, at the revision each ORIGIN.md records, and keep the
+# headers of that origin.
+vendored = ('VTK/', 'ITK/', 'DCMTK/', 'OpenSSL/', 'OpenJPEG/', 'Plugins/BuiltIn/')
 swift_files = [name for name in subprocess.run(['git', '-C', str(root), 'ls-files', '*.swift'], check=True,
                                                capture_output=True, text=True).stdout.splitlines()
                if not name.startswith(vendored)]
@@ -210,9 +212,9 @@ if (root / 'Horos/Sources/DICOM-Swift').exists():
 import json
 package_lock = json.loads((root / 'Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved').read_text())
 client_pin = next(pin for pin in package_lock['pins'] if pin['identity'] == 'dicom-swift')
-if client_pin['location'] != 'https://github.com/ThalesMMS/DICOM-Swift.git' or client_pin['state']['version'] != '4.0.0':
+if client_pin['location'] != 'https://github.com/ThalesMMS/DICOM-Swift.git' or client_pin['state']['version'] != '4.1.1':
     fail('the public client pin is not the approved exact release')
-if client_pin['state']['revision'] != '1fc34e5a20ad9bc09cdbe2a4e6ba5da09b95567b':
+if client_pin['state']['revision'] != '795b9e0998b0583ecc26a6dde10011a051621374':
     fail('the public client revision differs from the selected release')
 client_family = next(component for component in provenance['components'] if component['id'] == 'dicom-swift')
 if client_family['selected_pin'] != client_pin:
@@ -237,7 +239,7 @@ def linked_products(url):
     return sorted(objects[ref]['productName'] for ref in host_target['packageProductDependencies']
                   if objects[objects[ref]['package']].get('repositoryURL') == url)
 products = linked_products(client_pin['location'])
-if client_family['direct_products'] != products or client_family['transitive_products'] != ['DicomData']:
+if client_family['direct_products'] != products or client_family['transitive_products'] != ['DicomCodecs', 'DicomData', 'DicomObjects']:
     fail('delivered client product scope differs from the Horos target selection')
 # SwiftNIO: the delivered provenance is the actual lock and target selection,
 # and its notices are the packages' own texts.
@@ -336,7 +338,7 @@ let dicomSwift = components.first { $0.identifier == "dicom-swift" }!
 precondition(dicomSwift.license == "Apache-2.0" && dicomSwift.incorporated)
 precondition(dicomSwift.sourcePath == "Binaries/Splash/DICOM-Swift-LICENSE.txt")
 precondition(dicomSwift.origin == "remote-package")
-precondition(dicomSwift.distributionNote.contains("4.0.0") && dicomSwift.distributionNote.contains("1fc34e5a20ad9bc09cdbe2a4e6ba5da09b95567b"))
+precondition(dicomSwift.distributionNote.contains("4.1.1") && dicomSwift.distributionNote.contains("795b9e0998b0583ecc26a6dde10011a051621374"))
 precondition(!dicomSwift.distributionNote.contains("Horos/Sources/DICOM-Swift"))
 
 let nio = components.first { $0.identifier == "swift-nio" }!

@@ -152,7 +152,7 @@ enum PluginUpdateRecovery {
 @MainActor final class IsiXPluginHost {
     static let shared = IsiXPluginHost()
     struct Outcome {
-        enum State { case loaded, incompatible, failed }
+        enum State { case loaded, incompatible, duplicate, failed }
         var state: State
         var reason: String
     }

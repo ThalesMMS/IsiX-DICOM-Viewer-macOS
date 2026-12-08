@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Check Russian catalogs and the current host/preference interfaces."""
-from collections import Counter
 import base64
 import importlib.util
 import json
@@ -16,8 +15,6 @@ TARGET = RESOURCES / 'ru.lproj'
 VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue'}
 TEXT_KEYS = VISIBLE | {'NSContents', 'NS.string', 'NSDisplayName', 'NSNullPlaceholder',
                       'NSNoSelectionPlaceholder', 'NSDisplayPattern'}
-FORMAT = re.compile(r'%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?'
-                    r'(?:hh|ll|[hljztLq])?[@diuoxXfFeEgGaAcCsSpn%]|%\{value\d+\}@')
 
 
 def catalog(path):
@@ -67,6 +64,7 @@ source_keys = module('ru_source_keys', 'collect-localized-strings.py').keys()
 assert source_keys.keys() <= ru.keys(), 'Russian must cover the current source keys'
 LITERAL_PERCENT_LABELS = {'At 100% of resolution', 'At 150% of resolution',
                           'At 200% of resolution', 'Fusion : from 0% to 100% (in 20 images)'}
+residual = module('ru_residual', 'host-localization-residual.py')
 for key, translated in ru.items():
     original = en.get(key, key)
     assert translated or not original, f'Empty translation: {key!r}'
@@ -77,11 +75,10 @@ for key, translated in ru.items():
         assert translated.count('%') == original.count('%'), key
         assert re.findall(r'\d+', original) == re.findall(r'\d+', translated), key
     else:
-        assert Counter(FORMAT.findall(original)) == Counter(FORMAT.findall(translated)), key
+        assert residual.format_arguments(original) == residual.format_arguments(translated), key
     assert all(original.count(c) == translated.count(c) for c in ('\n', '\r', '\t', '\u2028')), f'Changed escapes: {key!r}'
     assert '⁇' not in translated and '�' not in translated, f'Broken glyph: {key!r}'
     assert not re.search(r'ZXQ|<fmt\d+>', translated), f'Unrestored parameter marker: {key!r}'
-residual = module('ru_residual', 'host-localization-residual.py')
 # Extra interface-only technical tokens; shared residual-contract integration is pending.
 UI_TECHNICAL = {' (TLS)', 'DatabaseAlbums.albums', '3D MIP', '3D SR', 'AE Title:', 'DICOMCD', 'MainMenu', 'NONE', 'Power Crust', 'REPLICATE', 'Return', 'Soundex', 'WL: WW:', 'YES', 'asdasd', 'asdasdasdqq', 'option return', 'return', 'wado', 
     'RLE', 'JPEG Baseline', 'JPEG Extended', 'AETitle:',  # DICOM's own names

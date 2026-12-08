@@ -62,6 +62,24 @@ struct ROIDrawingAcrossImagesTests {
         }
     }
 
+    @Test func aPolygonOrAnAngleBeingDrawnStaysDrawnWhenItsImageIsShownAgain() {
+        // The wheel event that begins a trackpad gesture turns no image.
+        for type in [10, 11, 12] {
+            #expect(ROIEditingSession.keepsDrawnROI(drawn(type)))
+        }
+    }
+
+    @Test func showingTheImageAgainStillStopsEveryOtherEdition() {
+        for mode in [ROISelection.sleep, ROISelection.selected, ROISelection.selectedModify] {
+            #expect(!ROIEditingSession.keepsDrawnROI(drawn(10, mode: mode)))
+        }
+        for type in [5, 6, 9, 15, 19] {
+            #expect(!ROIEditingSession.keepsDrawnROI(drawn(type)))
+        }
+        #expect(!ROIEditingSession.keepsDrawnROI(drawn(10, aliased: true)))
+        #expect(!ROIEditingSession.keepsDrawnROI(drawn(10, betweenSlices: true)))
+    }
+
     @Test func theRoundingOfTheFilesIsTheSamePlace() {
         #expect(ROIEditingSession.carriesDrawnROI(drawn(10), from: grid(), to: grid(spacing: 0.7 + 1e-8, originX: -180.0004),
                                                   sameSeries: true))

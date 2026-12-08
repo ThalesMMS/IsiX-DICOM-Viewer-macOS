@@ -137,7 +137,7 @@ public extension BrowserController {
 
     @objc(outlineView:shouldEditTableColumn:item:)
     func outlineView(_ outlineView: NSOutlineView!, shouldEdit tableColumn: NSTableColumn!, item: Any!) -> Bool {
-        if database?.isReadOnly ?? false {
+        if FederatedStudySearch.database(of: item, shown: database)?.isReadOnly ?? false {
             return false
         }
 
@@ -153,7 +153,7 @@ public extension BrowserController {
 
     @objc(outlineView:shouldTrackCell:forTableColumn:item:)
     func outlineView(_ outlineView: NSOutlineView!, shouldTrackCell cell: NSCell!, for tableColumn: NSTableColumn!, item: Any!) -> Bool {
-        if database?.isReadOnly ?? false {
+        if FederatedStudySearch.database(of: item, shown: database)?.isReadOnly ?? false {
             return false
         }
 

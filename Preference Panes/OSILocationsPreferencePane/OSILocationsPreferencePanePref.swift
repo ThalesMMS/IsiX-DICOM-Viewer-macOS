@@ -38,7 +38,9 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXDICOMNetwork
 import IsiXKeychain
+import IsiXPreferences
 import IsiXStorage
 import UniformTypeIdentifiers
 import PreferencePanes
@@ -155,37 +157,14 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
     func checkUniqueAETitle() {
         let serverList = arrangedObjects(dicomNodes)
 
+        // A node without the key is an activated one. Nodes that share an AE
+        // title are marked in their rows (`NodeAETitleClash`), without a
+        // modal alert: the alert stopped every visit of the pane, counted the
+        // nodes that are off, and once suppressed never came back.
         var x = 0
         while x < serverList.count {
             if (serverList.object(at: x) as AnyObject).value(forKey: "Activated") == nil {
                 (serverList.object(at: x) as AnyObject).setValue(NSNumber(value: true), forKey: "Activated")
-            }
-
-            let currentAETitle = (serverList.object(at: x) as AnyObject).value(forKey: "AETitle")
-
-            var i = 0
-            while i < serverList.count {
-                if i != x {
-                    if objcStringEquals(currentAETitle, (serverList.object(at: i) as AnyObject).value(forKey: "AETitle")) {
-                        if UserDefaults.standard.bool(forKey: "HideSameAETitleAlert") == false {
-                            let alert = NSAlert()
-                            alert.messageText = NSLocalizedString("Same AETitle", comment: "")
-                            alert.informativeText = String(format: NSLocalizedString("This AETitle is not unique: %@. AETitles should be unique, otherwise Q&R (C-Move SCP/SCU) can fail.", comment: ""), objcFormatArgument(currentAETitle))
-                            alert.showsSuppressionButton = true
-                            alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
-
-                            alert.runModal()
-
-                            if alert.suppressionButton?.state == .on {
-                                UserDefaults.standard.set(true, forKey: "HideSameAETitleAlert")
-                            }
-
-                            i = serverList.count
-                            x = serverList.count
-                        }
-                    }
-                }
-                i += 1
             }
             x += 1
         }
@@ -254,6 +233,16 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
             return false
         }
         return verified
+    }
+
+    /// The verification of one row of the nodes, with why it failed. A row
+    /// that is not activated is not asked. The others are asked as every
+    /// window that verifies a node asks them.
+    nonisolated private class func verificationOutcome(of server: NSDictionary) -> NodeVerificationOutcome {
+        guard objcBoolValue(server.object(forKey: "Activated")) else {
+            return NodeVerificationOutcome(evidence: NodeVerificationEvidence(step: .inactive))
+        }
+        return QueryController.verificationOutcome(ofServer: server as? [AnyHashable: Any])
     }
 
     func enableControls(_ val: Bool) {
@@ -335,7 +324,18 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
 
     private func willSelectOnMainActor() {
         checkUniqueAETitle()
+        // The result of a verification used to be kept in the entry of its
+        // node, and went to the preference with it: taken out of what is stored.
+        if let stored = UserDefaults.standard.array(forKey: "SERVERS"),
+           let nodes = NodeVerificationState.removingStoredResults(from: stored) {
+            UserDefaults.standard.set(nodes, forKey: "SERVERS")
+        }
         resetTest()
+        // The rows warn, without blocking, of an AE title another activated
+        // node has, or that is the one of this computer's listener, read again
+        // each time the pane is shown: the Listener pane may have changed it.
+        let listenerAETitle = ListenerAETitleRules.trimmed(PreferencesSource.process.preferences[NetworkPreferences.aeTitle])
+        dicomNodes?.warnOfSharedAETitles(listenerAETitle: listenerAETitle)
         dicomwebNodes?.reload()
     }
 
@@ -588,11 +588,14 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
         }
     }
 
+    /// No row shows anything of a verification. A list read from a
+    /// preference or a file that kept a result in the entries of the nodes
+    /// loses it here, so that it is not written again with them.
     @objc public func resetTest() {
+        dicomNodes?.forgetVerifications()
         var i = 0
         while i < arrangedObjects(dicomNodes).count {
-            let aServer = objcMutableDictionary(arrangedObjects(dicomNodes).object(at: i))
-            aServer.removeObject(forKey: "test")
+            objcMutableDictionary(arrangedObjects(dicomNodes).object(at: i)).removeObjects(forKeys: NodeVerificationState.rowKeys)
             i += 1
         }
     }
@@ -773,31 +776,34 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
         }
     }
 
-    /// Runs on the thread -test: detaches: the C-ECHO blocks. The flag and the
-    /// table belong to the main thread, where -test: raised the flag.
+    /// Runs on the thread -test: detaches: the C-ECHO blocks. The nodes are
+    /// asked one after the other, each on an association of its own that is
+    /// released before the next one is asked for. The flag, the table and the
+    /// rows belong to the main thread, where -test: raised the flag: each
+    /// result is handed to it.
     @objc(testThread:)
     nonisolated func testThread(_ serverList: NSArray) {
         autoreleasepool {
             for element in NSArray(array: serverList as! [Any]) {
                 let aServer = objcMutableDictionary(element)
-                let status: Int32
+                let outcome = OSILocationsPreferencePanePref.verificationOutcome(of: aServer)
+                // The sentence in the user's language, with the condition under it.
+                let reason = outcome.failure == nil ? "" : outcome.text { NSLocalizedString($0, comment: "") }
+                let result = NSArray(objects: aServer, NSNumber(value: outcome.state.rawValue), reason as NSString)
 
-                if objcBoolValue(aServer.object(forKey: "Activated")) && OSILocationsPreferencePanePref.echoServer(aServer) {
-                    status = 0
-                } else {
-                    status = -1
-                }
-
-                aServer.setObject(NSNumber(value: status), forKey: "test" as NSString)
-
-                performSelector(onMainThread: #selector(showTestResults), with: nil, waitUntilDone: false)
+                performSelector(onMainThread: #selector(showTestResult(_:)), with: result, waitUntilDone: false)
             }
 
             performSelector(onMainThread: #selector(testDidEnd), with: nil, waitUntilDone: false)
         }
     }
 
-    @objc private func showTestResults() {
+    /// The row of a node, its state and why it failed, as -testThread: hands
+    /// them over: the row leaves "verifying" for its own answer.
+    @objc private func showTestResult(_ result: NSArray) {
+        guard result.count == 3, let state = NodeVerificationState(rawValue: Int(objcIntValue(result.object(at: 1)))) else { return }
+        // Beside the row, not in it: the row is the node as the preference stores it.
+        dicomNodes?.showVerification(state, reason: result.object(at: 2) as? String ?? "", ofRow: result.object(at: 0) as AnyObject)
         dicomNodes?.tableView()?.display()
     }
 
@@ -810,8 +816,10 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
             return
         }
 
+        // Every row is "verifying" until its own answer: none is shown as
+        // answered before its node answered.
         for server in arrangedObjects(dicomNodes) {
-            objcMutableDictionary(server).setObject(NSNumber(value: 0 as Int32), forKey: "test" as NSString)
+            dicomNodes?.showVerification(.verifying, ofRow: server as AnyObject)
         }
 
         dicomNodes?.tableView()?.display()

@@ -99,8 +99,14 @@ extension ViewerSessionGraph {
             _ = NSApp.sendAction(#selector(AppController.tileWindows(_:)), to: nil, from: viewer)
         }
 
-        if AppController.usetoolbarpanel() && ToolbarPolicy.shouldKeepDetachedToolbarVisible(whenFullScreen: viewer.horos_FullScreenOn) {
-            viewer.horos_toolbarPanel?.window?.orderFront(viewer)
+        // Back from the Dock, the panel comes in the way it does for a viewer
+        // that became the front one: by its own -orderBack:, which places it
+        // on the viewer's screen and desktop before it shows and takes the
+        // other viewers' panels of that screen out. Ordered front directly,
+        // it showed where it had last been placed, above every other window.
+        if AppController.usetoolbarpanel() && ToolbarPolicy.shouldKeepDetachedToolbarVisible(whenFullScreen: viewer.horos_FullScreenOn),
+           !(viewer.horos_toolbarPanel?.window?.toolbar?.customizationPaletteIsRunning ?? false) {
+            viewer.horos_toolbarPanel?.window?.orderBack(viewer)
         }
 
         orderOutThumbnailsListPanelsShowingThisList()
@@ -160,7 +166,7 @@ extension ViewerSessionGraph {
         guard let viewer, !viewer.horos_windowWillClose else { return }
         let window = viewer.window
 
-        var loading = "         "
+        var loading = ""
 
         let loadingThread = viewer.horos_loadingThread
         synchronized(loadingThread) {

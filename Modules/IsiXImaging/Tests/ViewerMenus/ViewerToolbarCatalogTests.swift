@@ -26,6 +26,7 @@ import Testing
         #expect(Catalog.tileWindows == "windows.tif")
         #expect(Catalog.vrPanel == "MIP.tif")
         #expect(Catalog.studyNote == "StudyNote")
+        #expect(Catalog.masks == "Masks")
     }
 
     @Test func defaultItemsInTheirOrder() {
@@ -47,8 +48,11 @@ import Testing
         #expect(allowed[18] == "2DBlending")
         #expect(allowed.last == "StudyNote")
         #expect(allowed.count == 56)
+        #expect(allowed[allowed.firstIndex(of: "ROIManager.pdf")! + 1] == "Masks")
         #expect(Set(allowed).count == allowed.count)
         #expect(!allowed.contains("LUT12Bit"))
+        // The Cobb angle between two lengths gave way to the Cobb's Angle ROI tool.
+        #expect(!allowed.contains("CobbAngle"))
         let with12Bit = Catalog.allowedIdentifiers(space: space, canDisplay12Bit: true)
         #expect(with12Bit == allowed + ["LUT12Bit"])
     }

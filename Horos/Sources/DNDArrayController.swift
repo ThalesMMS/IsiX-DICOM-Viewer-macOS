@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXDICOMNetwork
 import SecurityInterface
 
 // The value of MovedRowsType, which stays exported from DNDArrayController+CAPI.m
@@ -63,6 +64,18 @@ fileprivate func objcIntValue(_ value: Any?) -> Int32 {
     if let number = value as? NSNumber { return number.int32Value }
     if let string = value as? NSString { return string.intValue }
     return 0
+}
+
+/// What a row shows of the verification of its node: the state, and the
+/// sentence of the reason when it failed.
+fileprivate final class ShownVerification {
+    let state: NodeVerificationState
+    let reason: String
+
+    init(state: NodeVerificationState, reason: String) {
+        self.state = state
+        self.reason = reason
+    }
 }
 
 /// Network destination Array Controller for Q/R.
@@ -146,6 +159,84 @@ public final class DNDArrayController: NSArrayController {
         return self.arranged.count
     }
 
+    /// The text colour the nib gave the address cell, read the first time the
+    /// cell is shown, before the verification of a row changes it.
+    private var plainAddressColor: NSColor?
+
+    /// What each row shows of the verification of its node, by the object of
+    /// the row and not in it. The rows are the nodes as their preference
+    /// stores them, and a list bound to its preference writes every key of
+    /// its rows when one of them is edited: a result kept in a row went to
+    /// the preference with the node, and came back as a result that nobody
+    /// had asked for. A row that leaves the list takes what it showed with it.
+    private let verifications = NSMapTable<AnyObject, ShownVerification>(keyOptions: [.weakMemory, .objectPointerPersonality],
+                                                                        valueOptions: .strongMemory)
+
+    /// The row `row` shows `state` of the verification of its node, and
+    /// `reason`, the sentence that says why it failed.
+    func showVerification(_ state: NodeVerificationState, reason: String = "", ofRow row: AnyObject) {
+        verifications.setObject(ShownVerification(state: state, reason: reason), forKey: row)
+        tableViewOutlet?.needsDisplay = true
+    }
+
+    /// No row shows anything of a verification.
+    func forgetVerifications() {
+        verifications.removeAllObjects()
+        tableViewOutlet?.needsDisplay = true
+    }
+
+    /// Whether a row of the list still waits for the answer of its node.
+    var isVerifying: Bool {
+        NodeVerificationState.isVerifying(self.arranged.map { verifications.object(forKey: $0 as AnyObject)?.state })
+    }
+
+    /// What the row at `row` shows of the verification of its node; nil for
+    /// a row that was not verified.
+    private func verification(atRow row: Int) -> ShownVerification? {
+        guard row >= 0, row < self.arranged.count else { return nil }
+        return verifications.object(forKey: self.arranged.object(at: row) as AnyObject)
+    }
+
+    /// The state of the verification of a row; nil for a row that was not verified.
+    private func verificationState(atRow row: Int) -> NodeVerificationState? {
+        verification(atRow: row)?.state
+    }
+
+    /// The AE title of this computer's listener, once the rows warn of the AE
+    /// titles of their nodes (the DIMSE nodes of Locations); nil, and no
+    /// warning, in the other tables of the class.
+    private var listenerAETitleForWarnings: String?
+
+    /// The text colour the nib gave the AE title cell, read the first time the
+    /// cell is shown, before a warning changes it.
+    private var plainAETitleColor: NSColor?
+
+    /// What the rows warned of when the AE title column was last drawn. An
+    /// edit of one row (its title, its activation, a row added or removed)
+    /// changes the warnings of others, which are drawn again then.
+    private var drawnAETitleClashes: [NodeAETitleClash] = []
+
+    /// The rows warn, without blocking anything, of an AE title another
+    /// activated node has, or that is `listenerAETitle`, the AE title of this
+    /// computer's listener: the AE title of the row is drawn in orange, and
+    /// its tooltip says why.
+    func warnOfSharedAETitles(listenerAETitle: String) {
+        listenerAETitleForWarnings = listenerAETitle
+        tableViewOutlet?.needsDisplay = true
+    }
+
+    /// What each row warns of its AE title; none when the rows do not warn.
+    private var aeTitleClashes: [NodeAETitleClash] {
+        guard let listenerAETitleForWarnings else { return [] }
+        return NodeAETitleClash.clashes(ofEntries: arranged.map { $0 }, listenerAETitle: listenerAETitleForWarnings)
+    }
+
+    /// What the row at `row` warns of its AE title.
+    private func aeTitleClash(atRow row: Int) -> NodeAETitleClash {
+        let clashes = aeTitleClashes
+        return row >= 0 && row < clashes.count ? clashes[row] : []
+    }
+
     @objc(tableView:willDisplayCell:forTableColumn:row:)
     public func tableView(_ aTableView: NSTableView?, willDisplayCell aCell: Any?, for aTableColumn: NSTableColumn?, row rowIndex: Int) {
         let identifier = aTableColumn?.identifier.rawValue
@@ -155,26 +246,50 @@ public final class DNDArrayController: NSArrayController {
                                "rowIndex >= 0 && rowIndex < [[self arrangedObjects] count]",
                                in: #selector(tableView(_:willDisplayCell:for:row:)), object: self)
 
-            let theRecord = self.arranged.object(at: rowIndex) as? NSDictionary
+            if plainAddressColor == nil { plainAddressColor = (aCell as? NSTextFieldCell)?.textColor }
 
-            if let test = theRecord?.object(forKey: "test") {
+            // The table draws every row of the column with one cell, which
+            // keeps the last colour it was given: each row sets its own, and
+            // a row that was not verified, or whose node answered, gets the
+            // colour of the nib back, not the one of the row drawn before it.
+            let color: NSColor?
+            switch verificationState(atRow: rowIndex)?.tint ?? .plain {
+            case .plain: color = plainAddressColor
+            case .pending: color = NSColor.secondaryLabelColor
+            case .warning: color = NSColor.orange
+            case .error: color = NSColor.red
+            }
+            if let color {
                 // [aCell setTextColor:], sent whatever the cell's class, as before.
                 let setTextColor = #selector(setter: NSTextFieldCell.textColor)
-                switch objcIntValue(test) {
-                case -1:
-                    _ = (aCell as? NSObject)?.perform(setTextColor, with: NSColor.orange)
-
-                case -2:
-                    _ = (aCell as? NSObject)?.perform(setTextColor, with: NSColor.red)
-
-                case 0:
-                    _ = (aCell as? NSObject)?.perform(setTextColor, with: NSColor.black)
-
-                default:
-                    break
-                }
+                _ = (aCell as? NSObject)?.perform(setTextColor, with: color)
             }
+        } else if identifier == "AETitle", listenerAETitleForWarnings != nil, let cell = aCell as? NSTextFieldCell {
+            let clashes = aeTitleClashes
+            if clashes != drawnAETitleClashes {
+                drawnAETitleClashes = clashes
+                // Other rows may warn of something else now: drawn again
+                // once this pass is over.
+                DispatchQueue.main.async { [weak self] in self?.tableViewOutlet?.needsDisplay = true }
+            }
+            if plainAETitleColor == nil { plainAETitleColor = cell.textColor }
+            let warns = rowIndex >= 0 && rowIndex < clashes.count && !clashes[rowIndex].isEmpty
+            // Each row sets its own colour: the cell keeps the last one it was given.
+            if let color = warns ? NSColor.orange : plainAETitleColor { cell.textColor = color }
         }
+    }
+
+    /// What a row says of the verification of its node: under way, answered,
+    /// or why it failed; then what it warns of its AE title. The empty text,
+    /// which shows no tooltip, for a row that was not verified and warns of
+    /// nothing.
+    @objc(tableView:toolTipForCell:rect:tableColumn:row:mouseLocation:)
+    public func tableView(_ aTableView: NSTableView?, toolTipFor aCell: NSCell?, rect: NSRectPointer?, tableColumn aTableColumn: NSTableColumn?,
+                          row rowIndex: Int, mouseLocation: NSPoint) -> String {
+        let warning = aeTitleClash(atRow: rowIndex).text { NSLocalizedString($0, comment: "") }
+        guard let shown = verification(atRow: rowIndex) else { return warning }
+        let said = shown.state.textKey.map { NSLocalizedString($0, comment: "") } ?? shown.reason
+        return [said, warning].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
     public override func awakeFromNib() {

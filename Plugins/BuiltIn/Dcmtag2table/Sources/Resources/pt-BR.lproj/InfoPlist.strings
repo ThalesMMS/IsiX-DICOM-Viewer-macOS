@@ -1,0 +1,2 @@
+/* A linha que o gerenciador de plug-ins do aplicativo mostra sob o nome do plug-in. */
+"CFBundleGetInfoString" = "Exporta os atributos DICOM dos estudos e séries selecionados, ou do banco de dados inteiro, para um arquivo CSV com uma linha por série.";

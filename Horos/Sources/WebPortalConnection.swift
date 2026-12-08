@@ -837,7 +837,10 @@ public final class WebPortalConnection: HTTPConnection {
         } else if equals("/admin/user") {
             try adminUserPage()
         } else if equals("/quitOsiriX") && (user?.isAdmin?.boolValue ?? false) {
-            exit(0)
+            // The orderly quit, from the main run loop: exit() on this thread
+            // would destroy the static objects of the DICOM library while the
+            // listener and the imports still read them.
+            onMainRunLoop { PreferencesSource.process.processGraph.appController?.lifecycle.finishTermination(nil) }
         } else if equals("/testdbalive") {
             let dicomContext = portal?.dicomDatabase?.managedObjectContext
             N2ManagedObjectContextPerformAndWait(dicomContext) {

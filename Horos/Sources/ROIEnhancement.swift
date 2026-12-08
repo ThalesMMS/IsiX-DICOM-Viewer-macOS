@@ -63,7 +63,7 @@ public enum ROIEnhancement {
         }
     }
 
-    public struct Sample {
+    public struct Sample: Sendable {
         public var timeSeconds: Double
         public var min: Double
         public var mean: Double
@@ -71,12 +71,12 @@ public enum ROIEnhancement {
         public var count: Int
     }
 
-    public struct Curve {
+    public struct Curve: Sendable {
         public var name: String
         public var samples: [Sample]
     }
 
-    public struct Result {
+    public struct Result: Sendable {
         public var code: Int
         public var reason: String
         public var curves: [Curve]
@@ -125,6 +125,17 @@ public enum ROIEnhancement {
         return seconds(acquisition) ?? seconds(filed) ?? acquisition.indices.map(Double.init)
     }
 
+    /// Whether `phaseTimes` gives these phases their seconds from the first
+    /// one: every phase has an acquisition time, or every phase a date it is
+    /// filed under. Otherwise the times are the phases' indices, and a chart
+    /// names its axis accordingly.
+    public static func phaseTimesAreSeconds(acquisition: [Date?], filed: [Date?]) -> Bool {
+        func complete(_ dates: [Date?]) -> Bool {
+            !dates.isEmpty && dates.allSatisfy { $0 != nil }
+        }
+        return complete(acquisition) || complete(filed)
+    }
+
     public static func curves(phases: [Phase], regions: [Region]) -> Result {
         guard phases.count >= 2 else {
             return Result(code: ErrorCode.tooFewPhases.rawValue,
@@ -170,9 +181,29 @@ public enum ROIEnhancement {
     }
 }
 
+/// What shows a viewer's curves to its user. The filter measures; the
+/// application's chart window draws, and tells on the viewer's window why a
+/// series has no curves. The class that does it is found by name when the
+/// filter runs (`ROIEnhancementFilter.presenterClassName`), so that the filter
+/// and its rules stand without a window.
+public protocol ROIEnhancementPresenting {
+    /// Measures the ROIs of the image `viewer` shows and presents the curves,
+    /// or the reason there are none. The result is what was presented; nil
+    /// when `viewer` is not a viewer this can present for, and nothing was
+    /// shown.
+    static func present(for viewer: AnyObject) -> ROIEnhancement.Result?
+}
+
 @objc(ROIEnhancementFilter)
 public final class ROIEnhancementFilter: NSObject {
+    /// The Objective-C name of the class that presents the curves in the
+    /// application.
+    public static let presenterClassName = "ROIEnhancementChartPresenter"
+
     @objc public private(set) var lastReason = ""
+    /// The code of the last run, as `ROIEnhancement.ErrorCode` numbers them:
+    /// -filterImage: answers 0 for a refusal the user has been told.
+    @objc public private(set) var lastCode = 0
     public private(set) var lastCurves: [ROIEnhancement.Curve] = []
     @objc public var viewerController: AnyObject?
 
@@ -203,18 +234,34 @@ public final class ROIEnhancementFilter: NSObject {
             let result = ROIEnhancement.curves(phases: series.phases, regions: series.regions)
             lastReason = result.reason
             lastCurves = result.curves
+            lastCode = result.code
             return result.code
+        }
+        // In the application the curves go to the viewer's chart window, and
+        // the reason a series has none is told on the viewer's window. Either
+        // way the user has the answer: the filter did not fail, and the alert
+        // of a failed plugin, which gives a number and no reason, must not
+        // follow.
+        if let viewer = viewerController,
+           let presenter = NSClassFromString(Self.presenterClassName) as? ROIEnhancementPresenting.Type,
+           let presented = presenter.present(for: viewer) {
+            lastReason = presented.reason
+            lastCurves = presented.curves
+            lastCode = presented.code
+            return ROIEnhancement.ErrorCode.success.rawValue
         }
         let selector = #selector(ROIEnhancementViewerProcessing.roiEnhancementProcessCurrentSeries)
         if let viewer = viewerController, viewer.responds(to: selector),
            let outcome = viewer.perform(selector)?.takeUnretainedValue() as? NSDictionary {
             lastReason = outcome["reason"] as? String ?? ""
             lastCurves = ROIEnhancementEngine.curves(from: outcome)
-            return (outcome["code"] as? NSNumber)?.intValue ?? ROIEnhancement.ErrorCode.emptySeries.rawValue
+            lastCode = (outcome["code"] as? NSNumber)?.intValue ?? ROIEnhancement.ErrorCode.emptySeries.rawValue
+            return lastCode
         }
         lastReason = "ROI Enhancement needs an open dynamic 2D viewer series with a ROI, or prepared phantom frames."
         lastCurves = []
-        return ROIEnhancement.ErrorCode.emptySeries.rawValue
+        lastCode = ROIEnhancement.ErrorCode.emptySeries.rawValue
+        return lastCode
     }
 }
 

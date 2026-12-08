@@ -152,7 +152,7 @@
                                     <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                                     <size key="cellSize" width="135" height="18"/>
                                     <size key="intercellSpacing" width="4" height="2"/>
-                                    <buttonCell key="prototype" type="radio" title="الساعات الثلاثة الماضية" imagePosition="left" alignment="left" controlSize="small" tag="103" inset="2" id="615">
+                                    <buttonCell key="prototype" type="radio" title="آخر 3 ساعات" imagePosition="left" alignment="left" controlSize="small" tag="103" inset="2" id="615">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                         <font key="font" metaFont="smallSystem"/>
                                     </buttonCell>
@@ -166,7 +166,7 @@
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="رئيس الوزراء اليوم" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="11" inset="2" id="603">
+                                            <buttonCell type="radio" title="بعد ظهر اليوم" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="11" inset="2" id="603">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
@@ -182,7 +182,7 @@
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الـ 2 أيام الأخيرة" imagePosition="left" alignment="left" controlSize="small" tag="7" inset="2" id="611">
+                                            <buttonCell type="radio" title="آخر يومين" imagePosition="left" alignment="left" controlSize="small" tag="7" inset="2" id="611">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
@@ -192,15 +192,15 @@
                                             </buttonCell>
                                         </column>
                                         <column>
-                                            <buttonCell type="radio" title="الشهر الماضي" imagePosition="left" alignment="left" controlSize="small" tag="4" inset="2" id="600">
+                                            <buttonCell type="radio" title="آخر شهر" imagePosition="left" alignment="left" controlSize="small" tag="4" inset="2" id="600">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الشهور الثلاثة الماضية" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="8" inset="2" id="602">
+                                            <buttonCell type="radio" title="آخر 3 أشهر" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="8" inset="2" id="602">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="On:" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="6" transparent="YES" inset="2" id="604">
+                                            <buttonCell type="radio" title="بتاريخ:" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" tag="6" transparent="YES" inset="2" id="604">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
@@ -212,7 +212,7 @@
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="رئيس الوزراء اليوم" imagePosition="left" alignment="left" controlSize="small" enabled="NO" tag="-4" transparent="YES" inset="2" id="598">
+                                            <buttonCell type="radio" title="بعد ظهر اليوم" imagePosition="left" alignment="left" controlSize="small" enabled="NO" tag="-4" transparent="YES" inset="2" id="598">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
@@ -226,7 +226,7 @@
                                             </buttonCell>
                                         </column>
                                         <column>
-                                            <buttonCell type="radio" title="الـ30 دقيقة الأخيرة" imagePosition="left" alignment="left" controlSize="small" tag="230" inset="2" id="595">
+                                            <buttonCell type="radio" title="آخر 30 دقيقة" imagePosition="left" alignment="left" controlSize="small" tag="230" inset="2" id="595">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
@@ -234,27 +234,27 @@
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الساعتين الأخيرة" imagePosition="left" alignment="left" controlSize="small" tag="102" inset="2" id="596">
+                                            <buttonCell type="radio" title="آخر ساعتين" imagePosition="left" alignment="left" controlSize="small" tag="102" inset="2" id="596">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الساعات الثلاثة الماضية" imagePosition="left" alignment="left" controlSize="small" tag="103" inset="2" id="591">
+                                            <buttonCell type="radio" title="آخر 3 ساعات" imagePosition="left" alignment="left" controlSize="small" tag="103" inset="2" id="591">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الساعات الست الأخيرة" imagePosition="left" alignment="left" controlSize="small" tag="106" inset="2" id="594">
+                                            <buttonCell type="radio" title="آخر 6 ساعات" imagePosition="left" alignment="left" controlSize="small" tag="106" inset="2" id="594">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الساعات الثمانية الأخيرة" imagePosition="left" alignment="left" controlSize="small" tag="108" inset="2" id="593">
+                                            <buttonCell type="radio" title="آخر 8 ساعات" imagePosition="left" alignment="left" controlSize="small" tag="108" inset="2" id="593">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الـ 12 ساعة الأخيرة" imagePosition="left" alignment="left" controlSize="small" tag="112" inset="2" id="609">
+                                            <buttonCell type="radio" title="آخر 12 ساعة" imagePosition="left" alignment="left" controlSize="small" tag="112" inset="2" id="609">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>
-                                            <buttonCell type="radio" title="الـ 24 ساعة الأخيرة" imagePosition="left" alignment="left" controlSize="small" tag="124" inset="2" id="614">
+                                            <buttonCell type="radio" title="آخر 24 ساعة" imagePosition="left" alignment="left" controlSize="small" tag="124" inset="2" id="614">
                                                 <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                                 <font key="font" metaFont="smallSystem"/>
                                             </buttonCell>

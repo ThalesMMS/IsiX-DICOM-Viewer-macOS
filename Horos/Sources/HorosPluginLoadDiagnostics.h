@@ -34,9 +34,14 @@ static inline NSDictionary *HorosPluginLoadOutcome(NSString *path, BOOL active)
             @"loadReason":NSLocalizedString(@"This plugin is disabled. Enable it and restart IsiX DICOM Viewer to load it. Already loaded code remains in this process until restart.", nil)
         };
         if (outcome) return [[outcome retain] autorelease];
-        return @{
-            @"loadState":NSLocalizedString(@"Not loaded", nil),
-            @"loadReason":NSLocalizedString(@"No successful load was recorded in this session. Restart IsiX DICOM Viewer; check protected mode, duplicate plugins and DoNotLoad.txt if it remains unavailable.", nil)
-        };
+#ifdef MACAPPSTORE
+        // The store package loads the plugins inside itself: it has no plugins
+        // folder where two bundles could share a name, and reads no
+        // DoNotLoad.txt. What keeps one of its plugins out is its switch.
+        NSString *reason = NSLocalizedString(@"No successful load was recorded in this session. Restart IsiX DICOM Viewer; check protected mode and the plugin's switch in Plugin Manager if it remains unavailable.", nil);
+#else
+        NSString *reason = NSLocalizedString(@"No successful load was recorded in this session. Restart IsiX DICOM Viewer; check protected mode, duplicate plugins and DoNotLoad.txt if it remains unavailable.", nil);
+#endif
+        return @{ @"loadState":NSLocalizedString(@"Not loaded", nil), @"loadReason":reason };
     }
 }

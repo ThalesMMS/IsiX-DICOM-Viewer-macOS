@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
-"""Exercise the production session outcome registry without loading user plugins."""
+"""Exercise the production session outcome registry without loading user plugins.
+
+The reason given for a plugin with no recorded outcome names what the channel
+has: the direct package its duplicate plugins and DoNotLoad.txt, the store
+package, which has neither, the switch of the plugin. The same program is
+compiled once for each channel.
+"""
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import tempfile
 root = Path(__file__).resolve().parent.parent
@@ -10,6 +17,19 @@ program = r'''
 int main() { @autoreleasepool {
  NSString *first = @"/one/Synthetic.horosplugin", *other = @"/two/Synthetic.horosplugin";
  NSCAssert([HorosPluginLoadOutcome(first, YES)[@"loadState"] isEqual:@"Not loaded"], @"Installed is not loaded");
+ NSString *unrecorded = HorosPluginLoadOutcome(first, YES)[@"loadReason"];
+#ifdef MACAPPSTORE
+ if ([unrecorded containsString:@"DoNotLoad.txt"] || [unrecorded containsString:@"duplicate"] || ![unrecorded containsString:@"switch"]) {
+     fputs("FAIL: the store package explains a plugin that did not load by what it does not have\n", stderr);
+     return 25;
+ }
+#else
+ if (![unrecorded containsString:@"DoNotLoad.txt"] || ![unrecorded containsString:@"duplicate plugins"]) {
+     fputs("FAIL: the direct package no longer names DoNotLoad.txt and duplicate plugins for a plugin that did not load\n", stderr);
+     return 26;
+ }
+#endif
+ if (![unrecorded containsString:@"protected mode"]) { fputs("FAIL: protected mode is no longer named\n", stderr); return 27; }
  HorosRecordPluginLoad(first, @"Loaded", @"Registered");
  HorosRecordPluginLoad(other, @"Incompatible", @"Wrong architecture");
  NSCAssert([HorosPluginLoadOutcome(first, YES)[@"loadState"] isEqual:@"Loaded"], @"Separate bundle paths");
@@ -66,5 +86,11 @@ with tempfile.TemporaryDirectory(prefix='horos-plugin-outcomes-') as directory, 
         tempfile.TemporaryDirectory(prefix='horos-plugin-outcomes-', dir='/tmp') as tmp_folder:
     p = Path(directory)
     (p/'test.m').write_text(program)
-    subprocess.run(['xcrun', 'clang', '-framework', 'Foundation', '-Wall', '-Wextra', '-Werror', '-fsanitize=address', '-I', str(root/'Horos/Sources'), str(p/'test.m'), '-o', str(p/'test')], check=True)
-    subprocess.run([str(p/'test')], check=True, env=dict(os.environ, OUTCOME_TMP_FOLDER=tmp_folder))
+    for channel, definitions in (('direct', []), ('store', ['-DMACAPPSTORE=1'])):
+        subprocess.run(['xcrun', 'clang', '-framework', 'Foundation', '-Wall', '-Wextra', '-Werror', '-fsanitize=address', *definitions,
+                        '-I', str(root/'Horos/Sources'), str(p/'test.m'), '-o', str(p/channel)], check=True)
+        subprocess.run([str(p/channel)], check=True, env=dict(os.environ, OUTCOME_TMP_FOLDER=tmp_folder))
+        # The second run makes the same folders again.
+        for name in os.listdir(tmp_folder):
+            shutil.rmtree(os.path.join(tmp_folder, name)) if os.path.isdir(os.path.join(tmp_folder, name)) and not os.path.islink(os.path.join(tmp_folder, name)) \
+                else os.remove(os.path.join(tmp_folder, name))

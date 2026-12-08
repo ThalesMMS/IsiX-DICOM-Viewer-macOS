@@ -113,7 +113,10 @@ def manager_probe(source):
     section = source[source.index('    // MARK: directories'):source.index('    // MARK: activation')]
     discover = swift_block(source, source.index('@objc public class func discoverPlugins()'))
     start = discover.index('try HorosObjCException.perform {') + len('try HorosObjCException.perform {')
-    folders = discover[start:discover.index('                let paths')]
+    # The folders are the direct channel's: the store channel reads none, and
+    # the condition that says so opens inside this slice and closes after it.
+    folders = '\n'.join(line for line in discover[start:discover.index('                let paths')].splitlines()
+                        if not line.strip().startswith('#'))
     answer = 'folders' if 'let folders = StorageLocations.discoveryFolders' in folders else \
         '[userPath as String, userAppStorePath as String, sysPath as String]'
     helpers = swift_block(source, source.index('fileprivate enum ObjC {'))

@@ -33,7 +33,7 @@ for key, value in hi.items():
         # Resolution labels contain percentages; "% of" is not a printf argument.
         assert Counter(re.findall(r'\d+%', original)) == Counter(re.findall(r'\d+%', value)), repr(key)
     else:
-        assert Counter(residual.FORMAT.findall(original)) == Counter(residual.FORMAT.findall(value)), repr(key)
+        assert residual.format_arguments(original) == residual.format_arguments(value), repr(key)
     assert value or not original, f'Empty translation: {key!r}'
 for key, original in en.items():
     assert hi[key] != original or residual.is_residual(key, original), f'Untranslated Hindi key: {key!r}'

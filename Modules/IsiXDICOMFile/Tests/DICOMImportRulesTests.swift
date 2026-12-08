@@ -78,6 +78,13 @@ import Testing
                                        pixels: .native(length: 64)) == nil)
         #expect(Rules.pixelDataProblem(columns: 4, rows: 4, bitsAllocated: 0, samplesPerPixel: 1, frames: 1,
                                        pixels: .native(length: 1)) == nil)
+        // A binary segmentation: 1 bit per pixel, frames packed back to back.
+        #expect(Rules.pixelDataProblem(columns: 120, rows: 120, bitsAllocated: 1, samplesPerPixel: 1, frames: 4100,
+                                       pixels: .native(length: 7_380_000)) == nil)
+        #expect(Rules.pixelDataProblem(columns: 3, rows: 3, bitsAllocated: 1, samplesPerPixel: 1, frames: 3,
+                                       pixels: .native(length: 4)) == nil)
+        #expect(Rules.pixelDataProblem(columns: 3, rows: 3, bitsAllocated: 1, samplesPerPixel: 1, frames: 3,
+                                       pixels: .native(length: 3)) == "its pixel data is 3 bytes where 4 are needed for 3x3")
         #expect(Rules.pixelDataProblem(columns: 4, rows: 4, bitsAllocated: 8, samplesPerPixel: 1, frames: 1,
                                        pixels: .native(length: 0)) == "its pixel data is empty")
         #expect(Rules.pixelDataProblem(columns: 4, rows: 4, bitsAllocated: 8, samplesPerPixel: 1, frames: 1,

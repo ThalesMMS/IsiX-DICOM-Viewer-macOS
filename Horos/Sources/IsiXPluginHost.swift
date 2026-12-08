@@ -10,6 +10,7 @@
 
 import AppKit
 import IsiXPluginLoading
+import IsiXPreferences
 @_spi(IsiXHost) import IsiXPluginKit
 
 /// The application's side of the plugin API version 1: it loads `.isixplugin`
@@ -37,6 +38,10 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
     private weak var databaseMenu: NSMenu?
     private var menusBuilt = false
     private var menuRebuildScheduled = false
+    /// The tasks of the plugins that Activity lists, each with the signal
+    /// that ends its row: kept from their start until their operation ends,
+    /// whoever else let go of them.
+    private var listedTasks: [ObjectIdentifier: (task: IsiXTask, ended: DispatchSemaphore)] = [:]
 
     private override init() {
         super.init()
@@ -46,7 +51,9 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
 
     /// The outcome of loading one bundle, for the plugin manager's record.
     struct Outcome {
-        enum State { case loaded, incompatible, failed }
+        /// `duplicate`: a bundle with nothing wrong, left out because
+        /// another one with its identifier is loaded.
+        enum State { case loaded, incompatible, duplicate, failed }
         var state: State
         var reason: String
     }
@@ -60,19 +67,21 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
             return Outcome(state: .incompatible, reason: inspection.summary)
         }
         if runtimes.contains(where: { $0.info.identifier == manifest.identifier }) {
-            return Outcome(state: .incompatible,
-                           reason: "Another plugin with the identifier \(manifest.identifier) is already loaded. Remove the duplicate and restart the application.")
+            return Outcome(state: .duplicate,
+                           reason: String(format: NSLocalizedString("Another plugin with the identifier %@ is already loaded. Remove the duplicate and restart IsiX DICOM Viewer.", comment: "The bundle identifier of the plugin"),
+                                          manifest.identifier as NSString))
         }
         guard let bundle = Bundle(url: url) else {
-            return Outcome(state: .incompatible, reason: "The plugin bundle could not be opened. Reinstall a complete copy from its author.")
+            return Outcome(state: .incompatible, reason: NSLocalizedString("The plugin bundle could not be opened. Reinstall a complete compatible copy from its author.", comment: ""))
         }
         var loadError: NSError?
         guard PluginManagerCAPILoadBundle(bundle, &loadError) else {
             // The description alone says only that the bundle could not be
             // loaded; what dyld missed is in the error's debug description.
             if let loadError { NSLog("IsiX plugin %@ did not load: %@", manifest.identifier, loadError.userInfo[NSDebugDescriptionErrorKey] as? String ?? loadError.localizedDescription) }
-            return Outcome(state: .failed, reason: loadError.map { LegacyPluginLoadFailure($0).version1Reason(description: $0.localizedDescription) }
-                                                   ?? "The bundle loader refused the plugin.")
+            let newerKit = NSLocalizedString("The plugin was made with a newer plugin SDK than this application has. Update the application, or obtain a version of the plugin made for this one. (%@)", comment: "What the loader of the system did not find, in its own words")
+            return Outcome(state: .failed, reason: loadError.map { LegacyPluginLoadFailure($0).version1Reason(description: $0.localizedDescription, newerKitFormat: newerKit) }
+                                                   ?? NSLocalizedString("The bundle loader refused the plugin.", comment: ""))
         }
         let executable = url.appendingPathComponent("Contents/MacOS", isDirectory: true).appendingPathComponent(manifest.executableName)
         let entry: any IsiXPlugin.Type
@@ -91,11 +100,12 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
             break
         case .failed(let error):
             NSLog("IsiX plugin %@ refused to activate: %@", manifest.identifier, String(describing: error))
-            return Outcome(state: .failed, reason: "The plugin failed to start: \(IsiXUserMessage(for: error)) Obtain an updated plugin from its author.")
+            return Outcome(state: .failed, reason: String(format: NSLocalizedString("The plugin failed to start: %@ Obtain an updated plugin from its author.", comment: "What the plugin reported, a sentence"),
+                                                          IsiXUserMessage(for: error) as NSString))
         case .raised(let exception):
             NSLog("IsiX plugin %@ raised %@ while activating; the application caught it", manifest.identifier, exception.description)
-            return Outcome(state: .failed, reason: "The plugin stopped with \(exception) while starting, and was not loaded. "
-                           + "Obtain an updated plugin from its author.")
+            return Outcome(state: .failed, reason: String(format: NSLocalizedString("The plugin stopped with %@ while starting, and was not loaded. Obtain an updated plugin from its author.", comment: "The exception the plugin raised"),
+                                                          exception.description as NSString))
         }
         runtimes.append(runtime)
         installObservers()
@@ -143,6 +153,47 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
                 @unknown default: menu = others
                 }
                 menu?.addItem(item)
+                // The item gets its keys with the others, when the plugin
+                // manager applies the shortcuts of the panel to these menus.
+                if let shortcut = command.shortcut { offer(shortcut, to: command, of: runtime) }
+            }
+        }
+    }
+
+    /// Offers a command the shortcut its plugin suggests for it, through the
+    /// catalogue of the shortcuts panel and once: keys that are free become
+    /// the command's shortcut there, as if the user had typed them, and keys
+    /// another command or a shortcut of the user has are refused, as the
+    /// panel refuses them. A plugin takes nobody's
+    /// keys; the user changes or removes the shortcut in the panel.
+    private func offer(_ shortcut: IsiXKeyboardShortcut, to command: IsiXCommand, of runtime: IsiXPluginRuntime) {
+        // Without the main menu nobody can say which keys are taken: left
+        // for the next time the menus are built.
+        guard let mainMenu = NSApp?.mainMenu else { return }
+        var flags: UInt = 0
+        if shortcut.modifiers.contains(.command) { flags |= MenuShortcut.command }
+        if shortcut.modifiers.contains(.shift) { flags |= MenuShortcut.shift }
+        if shortcut.modifiers.contains(.option) { flags |= MenuShortcut.option }
+        if shortcut.modifiers.contains(.control) { flags |= MenuShortcut.control }
+        let preferences = PreferencesSource.process.preferences
+        let refusal = MenuShortcutCatalog.offerSuggested(
+            keyEquivalent: shortcut.key, modifierFlags: flags,
+            toCommand: MenuShortcutCatalog.kitCommandID(plugin: runtime.info.identifier, command: command.id),
+            defaults: preferences, occupiedMenuShortcuts: MenuShortcutCatalog.occupiedShortcuts(in: mainMenu),
+            viewerHotKeys: preferences[ViewerPreferences.hotKeys]?.mapValues(\.object) ?? [:])
+        if let refusal {
+            NSLog("IsiX plugin %@: the shortcut %@ suggested for the command %@ is taken by %@ and was not assigned; the user can give the command another in the shortcuts panel",
+                  runtime.info.identifier, MenuShortcutCatalog.displayString(keyEquivalent: shortcut.key, modifierFlags: flags),
+                  command.id, refusal["title"] as? String ?? "")
+        }
+    }
+
+    /// The commands of the active plugins, as the shortcuts panel lists them.
+    func shortcutCommands() -> [[String: Any]] {
+        runtimes.filter { $0.state == .active }.flatMap { runtime in
+            runtime.commands.map {
+                MenuShortcutCatalog.kitCommand(plugin: runtime.info.identifier, pluginName: runtime.info.name, command: $0.id,
+                                               title: $0.title)
             }
         }
     }
@@ -205,9 +256,11 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
         return outcome
     }
 
+    /// What the plugins list says of a command that raised an exception, in
+    /// the user's language; the exception is the plugin's own text.
     private static func exceptionMessage(_ exception: IsiXPluginException, command: String) -> String {
-        "The command \"\(command)\" stopped with \(exception). The application caught it and the plugin stays loaded, "
-            + "but what the command left undone is lost. Report this to the plugin's author."
+        String(format: NSLocalizedString("The command “%1$@” stopped with %2$@. The application caught it and the plugin stays loaded, but what the command left undone is lost. Report this to the plugin's author.", comment: "The title of the command of a plugin, then the exception it raised"),
+               command as NSString, exception.description as NSString)
     }
 
     func commandsDidChange() {
@@ -222,6 +275,54 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
                 PluginManager.setMenus(self.filtersMenu, self.roisMenu, self.othersMenu, self.databaseMenu)
             }
         }
+    }
+
+    // MARK: tasks
+
+    /// Lists the task in Activity, on a thread that does none of its work:
+    /// the row is that thread, as every row there is one. It shows what the
+    /// task last reported (PluginTaskActivity), hands the user's Cancel to
+    /// the plugin, and ends when the operation does.
+    func taskDidStart(_ task: IsiXTask, of plugin: IsiXPluginInfo) {
+        let ended = DispatchSemaphore(value: 0)
+        let key = ObjectIdentifier(task)
+        listedTasks[key] = (task, ended)
+        let progress = task.progress
+        let pluginName = plugin.name, taskName = task.name
+        let first = PluginTaskActivity(plugin: pluginName, task: taskName, fraction: progress.fractionCompleted,
+                                       isIndeterminate: progress.isIndeterminate, message: progress.message)
+        let host = self
+        ActivityThread.startListed(name: first.title, configure: { thread in
+            thread.status = first.status
+            thread.progress = CGFloat(first.progress)
+        }, {
+            let thread = Thread.current
+            var shown = first
+            var cancelDelivered = false
+            // The list redraws its bars twice a second: what the task
+            // reports is on its row by the next redraw.
+            while ended.wait(timeout: .now() + .milliseconds(125)) == .timedOut {
+                let row = PluginTaskActivity(plugin: pluginName, task: taskName, fraction: progress.fractionCompleted,
+                                             isIndeterminate: progress.isIndeterminate, message: progress.message)
+                if row.status != shown.status { thread.status = row.status }
+                if row.progress != shown.progress { thread.progress = CGFloat(row.progress) }
+                shown = row
+                if PluginTaskActivity.deliversCancel(rowCancelled: thread.isCancelled, alreadyDelivered: cancelDelivered) {
+                    cancelDelivered = true
+                    onMainActor { host.cancelListedTask(key) }
+                }
+            }
+        })
+    }
+
+    /// The user's Cancel in Activity: the operation sees `Task.isCancelled`
+    /// and its progress' `isCancelled`, and the row stays until it returns.
+    private func cancelListedTask(_ key: ObjectIdentifier) {
+        listedTasks[key]?.task.cancel()
+    }
+
+    func taskDidFinish(_ task: IsiXTask, of plugin: IsiXPluginInfo) {
+        listedTasks.removeValue(forKey: ObjectIdentifier(task))?.ended.signal()
     }
 
     // MARK: viewers
@@ -309,6 +410,13 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
             }
         }
         roiEvent(.OsirixAddROI, .added) { ($0.userInfo?["ROI"] as? ROI) }
+        // ROIs a plugin added or changed many at a time are announced to the
+        // application once, by a notice that names none of them: the plugins
+        // are told of each here.
+        identities.batchObserver = { [weak self] viewerID, ids, change in
+            guard let self, !self.identities.isClosed(viewerID) else { return }
+            for id in ids { self.deliver(.roiChanged(viewerID, id, change)) }
+        }
         roiEvent(.OsirixROIChange, .modified) { $0.object as? ROI }
         roiEvent(.OsirixROISelected, .selected) { $0.object as? ROI }
         // A removal can come from the ROI's -dealloc: only its address is

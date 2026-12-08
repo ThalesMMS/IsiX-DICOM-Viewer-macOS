@@ -282,6 +282,22 @@ import Testing
         #expect(LaunchPreferenceMigrations.countLaunch(in: fresh) == 2)
     }
 
+    @Test func theCountingOfStudiesNotOpenedStartsOnceAndStays() {
+        let first = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let preferences = store()
+        #expect(preferences[DatabasePreferences.notOpenedCountingStart] == 0)
+        LaunchPreferenceMigrations.recordNotOpenedCountingStart(in: preferences, now: first)
+        #expect(preferences[DatabasePreferences.notOpenedCountingStart] == 800_000_000)
+        // A later launch keeps the first moment.
+        LaunchPreferenceMigrations.recordNotOpenedCountingStart(in: preferences, now: first.addingTimeInterval(86_400))
+        #expect(preferences[DatabasePreferences.notOpenedCountingStart] == 800_000_000)
+        #expect(preferences.writes == ["studyListNotOpenedCountingStart"])
+        // The icon shows the recency until the user chooses otherwise.
+        #expect(DefaultPreferences.catalog.contains { $0.name == DatabasePreferences.studyNameIcon.name })
+        #expect(MemoryPreferences(registered: ["studyListNameIcon": "0"])[DatabasePreferences.studyNameIcon] == 0)
+        #expect(DatabasePreferences.notOpenedCountingStart.registration == nil)
+    }
+
     @Test func viewerValuesAreSwitches() {
         let preferences = store(["SAMESTUDY": 0])
         LaunchPreferenceMigrations.applyViewerValues(in: preferences)

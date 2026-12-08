@@ -112,6 +112,16 @@ expect(!viewing.importNudgeWanted(studyUID: "8.8", at: 301.5), "a store for a st
 viewing.transferEnded(studyUID: "7.7", seriesUID: "", cancelled: false, received: 1, expected: 1, failed: 0,
                       inventoryConfirmed: true, localCount: 1, at: 302)
 expect(!viewing.importNudgeWanted(studyUID: "7.7", at: 303), "after the transfer ended no nudge is wanted")
+// A study no item waits for: the main thread is asked whether a viewer shows
+// it, once per burst of that study, and apart from the items' nudges.
+expect(viewing.shownStudyCheckWanted(studyUID: "5.5", at: 310), "the first arrival asks whether a viewer shows the study")
+expect(!viewing.shownStudyCheckWanted(studyUID: "5.5", at: 310.2), "an arrival 200 ms later does not ask")
+expect(viewing.shownStudyCheckWanted(studyUID: "6.6", at: 310.2), "another study arriving meanwhile asks on its own")
+expect(viewing.shownStudyCheckWanted(studyUID: "5.5", at: 310.6), "half a second later the first asks again")
+expect(!viewing.shownStudyCheckWanted(studyUID: "6.6", at: 310.6), "and the other waits for its own half second")
+expect(viewing.shownStudyCheckWanted(studyUID: "6.6", at: 400), "a study that stopped arriving asks at once when it resumes")
+expect(viewing.begin(studyUID: "9.9", seriesUID: "", at: 311), "live item beside the shown study")
+expect(viewing.importNudgeWanted(studyUID: "9.9", at: 311), "an item's nudge is not held back by that check")
 
 // 7. Coalescing.
 let coalescer = RefreshCoalescer(delay: 0.5, maxDeferral: 2)

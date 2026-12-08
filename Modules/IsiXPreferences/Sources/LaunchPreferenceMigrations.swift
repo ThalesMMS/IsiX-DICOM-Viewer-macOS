@@ -243,6 +243,14 @@ public enum LaunchPreferenceMigrations {
         store.set(secondsFromGMT, for: ApplicationPreferences.timeZone)
     }
 
+    /// The moment the mark of the studies not opened starts counting, kept by
+    /// the first launch that has it and never moved: the studies a database
+    /// already held then, never opened, count as opened. No study is written.
+    public static func recordNotOpenedCountingStart(in store: any PreferenceStore, now: Date) {
+        guard store[DatabasePreferences.notOpenedCountingStart] <= 0 else { return }
+        store.set(now.timeIntervalSinceReferenceDate, for: DatabasePreferences.notOpenedCountingStart)
+    }
+
     /// The copy into the database "if on CD" (1) went with the former import
     /// of CDs and DVDs: it is now the choice the copy asks for (2).
     public static func migrateCopyToDatabaseMode(in store: any PreferenceStore) {

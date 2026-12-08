@@ -311,12 +311,19 @@ extension ROI {
                 var correspondingSegments: NSMutableArray?
                 let splinePoints = self.splinePoints(scale, correspondingSegmentArray: &correspondingSegments)!
                 if splinePoints.count > 0 {
-                    for i in 0..<(splinePoints.count - 1) {
-                        _ = distancePointLine(pt, ROI.point(splinePoints, i).point, ROI.point(splinePoints, i + 1).point, &distance)
+                    // Not smoothed, the outline is the vertices: its segments are tested, the closing one too.
+                    let segments = (correspondingSegments as? [NSNumber])?.map(\.intValue), count = splinePoints.count
+                    for i in 0..<ROIOutlineInsertion.segmentsTested(outline: count, smoothed: segments != nil, closed: _type != .tOPolygon) {
+                        let end = ROI.point(splinePoints, ROIOutlineInsertion.end(ofSegment: i, outline: count)).point
+                        _ = distancePointLine(pt, ROI.point(splinePoints, i).point, end, &distance)
                         if distance * scale < 5.0 {
-                            // Without a spline, the segments are not known: the point goes second.
-                            let segment = (correspondingSegments?.object(at: i) as? NSNumber)?.int32Value ?? 0
-                            _points.insert(MyPoint(point: pt), at: Int(segment) + 1)
+                            let at = ROIOutlineInsertion.index(tested: i, segments: segments, vertices: _points.count)
+                            // The point is of the slice on screen: the slices stay one per point, or the
+                            // length through the slices would pair each point after this one with the wrong slice.
+                            if _zPositions.count == _points.count {
+                                _zPositions.insert(NSNumber(value: Int32(view?.curImage ?? 0)), at: at)
+                            }
+                            _points.insert(MyPoint(point: pt), at: at)
                             break
                         }
                     }

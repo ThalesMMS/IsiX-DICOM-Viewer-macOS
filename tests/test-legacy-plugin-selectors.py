@@ -526,8 +526,13 @@ static NSString *added(NSArray *objects, NSUInteger count) {
         [shown close];
 
         Class shell = NSClassFromString(@"N2Shell");
-        note(@"+[N2Shell ip], +mac and +userId answer", ([[shell ip] isKindOfClass:[NSString class]] && [[shell mac] isKindOfClass:[NSString class]] && [shell userId] == (int)getuid())
-             ? nil : [NSString stringWithFormat:@"%@ %@ %d", [shell ip], [shell mac], [shell userId]]);
+        // A Mac without an en0, or whose en0 has no hardware address, has none to answer: +mac is nil there.
+        // tests/test-n2shell-mac.py compares what it answers with the interface's own address.
+        NSString *mac = [shell mac];
+        BOOL macAnswers = mac == nil || ([mac isKindOfClass:[NSString class]]
+            && [mac rangeOfString:@"^([0-9a-f]{2}:){5}[0-9a-f]{2}$" options:NSRegularExpressionSearch].location != NSNotFound);
+        note(@"+[N2Shell ip] and +userId answer, and +mac a hardware address or nil", ([[shell ip] isKindOfClass:[NSString class]] && macAnswers && [shell userId] == (int)getuid())
+             ? nil : [NSString stringWithFormat:@"%@ %@ %d", [shell ip], mac, [shell userId]]);
         id date = [NSClassFromString(@"Horos") dateWithYear:2020 month:2 day:29 hour:13 minute:14 second:15 timeZone:[NSTimeZone timeZoneWithName:@"UTC"]];
         note(@"+[Horos dateWithYear:...] answers that date", ([date isKindOfClass:[NSDate class]] && fabs([date timeIntervalSince1970] - 1582982055.0) < 1) ? nil
              : [NSString stringWithFormat:@"%@", date]);

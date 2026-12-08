@@ -127,6 +127,10 @@ public class HorosVolumeLengthROI: ROI {
     public class func validPayload(_ payload: [AnyHashable: Any]!) -> Bool { payload["a"] != nil }
 }
 
+public final class VolumePathROI: HorosVolumeLengthROI {
+    public var path: ROIPatientSpacePath?
+}
+
 public class DicomSeries: NSObject {
     public var name: String! = "Abdomen, portal"
     public var seriesDICOMUID: String! = ""
@@ -215,14 +219,19 @@ alias.isAliased = true; alias.originalIndexForAlias = 1; alias.areaCm2 = 2; alia
 let between = HorosVolumeLengthROI(.tMesure, "3D")
 between.originalIndexForAlias = 2; between.distanceMM = 25
 between.volumeLength = ["a": [1.0, 2.0, 3.0], "b": [4.0, 6.0, 3.0], "id": "x"]
-viewer.rois = NSMutableArray(array: [NSMutableArray(array: [oval, length, layer, alias]),
-                                      NSMutableArray(array: [text, square, alias, between]),
-                                      NSMutableArray(array: [alias, between])])
+let traced = VolumePathROI(.tOPolygon, "path")
+traced.originalIndexForAlias = 2; traced.distanceMM = 170
+traced.path = ROIPatientSpacePath(vertices: [SIMD3(0, 0, 0), SIMD3(30, 40, 0), SIMD3(30, 40, 120)], smoothed: false)
+let pathless = VolumePathROI(.tOPolygon, "no path")
+pathless.originalIndexForAlias = 2
+viewer.rois = NSMutableArray(array: [NSMutableArray(array: [oval, length, layer, alias, traced]),
+                                      NSMutableArray(array: [text, square, alias, between, traced]),
+                                      NSMutableArray(array: [alias, between, traced, pathless])])
 
 check(ViewerROICSVExport.hasROIs(viewer), "the series has ROIs")
 let entries = ViewerROICSVExport.entries(of: viewer)
-check(entries.map(\.name) == ["liver \"left\"", "span", "a, b\nc", "no spacing", "everywhere", "3D"], "the rows are \(entries.map(\.name))")
-check(entries.map(\.image) == [1, 1, 2, 2, 2, 3] && entries.first?.instanceNumber == 10, "the images are \(entries.map(\.image))")
+check(entries.map(\.name) == ["liver \"left\"", "span", "a, b\nc", "no spacing", "everywhere", "3D", "path"], "the rows are \(entries.map(\.name))")
+check(entries.map(\.image) == [1, 1, 2, 2, 2, 3, 3] && entries.first?.instanceNumber == 10, "the images are \(entries.map(\.image))")
 check(entries.allSatisfy { $0.seriesDescription == "Abdomen, portal" && $0.seriesInstanceUID == "1.2.840.99" }, "the series")
 let o = entries[0]
 check(o.area == 12.5 && o.unit == .centimetre && o.statistics?.mean == 25 && o.statistics?.minimum == 10 && o.statistics?.maximum == 40,
@@ -234,6 +243,10 @@ check(entries[2].points.first?.x == 4 && entries[2].points.first?.y == 6, "the t
 check(entries[3].unit == .pixel && entries[3].area == 12 && entries[3].statistics?.mean == 5, "the rectangle without spacing: \(entries[3])")
 check(entries[5].length == 2.5 && entries[5].unit == .centimetre && entries[5].points.map(\.patient) == [[1, 2, 3], [4, 6, 3]]
       && entries[5].points.allSatisfy { $0.x == nil }, "the length between images: \(entries[5])")
+// A path through the volume: its length along the path and its vertices in the patient, once.
+check(entries[6].length == 17 && entries[6].unit == .centimetre && entries[6].area == nil
+      && entries[6].points.map(\.patient) == [[0, 0, 0], [30, 40, 0], [30, 40, 120]]
+      && entries[6].points.allSatisfy { $0.x == nil }, "the path through the volume: \(entries[6])")
 
 let url = work.appendingPathComponent("Abdomen ROIs.csv")
 let pointsURL = try! ViewerROICSVExport.write(entries, to: url, points: true)

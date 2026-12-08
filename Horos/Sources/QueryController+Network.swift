@@ -456,207 +456,37 @@ extension QueryController {
                            "TLSEnabled": NSNumber(value: false)])
     }
 
-    /// A C-ECHO of the node `serverParameters` with echoscu (DICOMweb: its
-    /// verification request); YES when it answered, or when it cannot be asked.
+    /// Whether the node `serverParameters` answered a verification: a C-ECHO
+    /// on an association of this process (DICOMweb: its verification
+    /// request). A node that cannot be asked did not answer.
     @objc(echoServer:)
     public nonisolated class func echoServer(_ serverParameters: [AnyHashable: Any]!) -> Bool {
-        if DICOMwebSources.isDICOMwebServer(serverParameters) {
-            return DCMTKQueryNode.verifyDICOMServer(serverParameters)
-        }
-        let parameters = (serverParameters ?? [:]) as NSDictionary
-        var answered = true
+        return verificationOutcome(ofServer: serverParameters).state == .answered
+    }
 
+    /// The verification of the node `server`, DIMSE or DICOMweb, for the row
+    /// that shows it, here and in Locations: the node is asked from this
+    /// process, on an association of its own, and the outcome says why when
+    /// it failed. A verification that raised, or that could not be made, is
+    /// a failure: it never reads as an answer. A DICOMweb entry says no more
+    /// than whether it answered. The call waits for the node.
+    nonisolated class func verificationOutcome(ofServer server: [AnyHashable: Any]?) -> NodeVerificationOutcome {
+        var evidence: NodeVerificationEvidence? = NodeVerificationEvidence(step: .association)
         do {
             try HorosObjCException.perform {
-                answered = echoWithEchoscu(parameters)
+                if DICOMwebSources.isDICOMwebServer(server) {
+                    evidence = DCMTKQueryNode.verifyDICOMServer(server) ? nil : NodeVerificationEvidence(step: .association)
+                } else {
+                    evidence = DCMTKQueryNode.verificationEvidence(ofServer: server)
+                }
             }
         } catch {
-            log(error, "+[QueryController echoServer:]")
-            answered = true
+            log(error, "+[QueryController verificationOutcomeOfServer:]")
         }
-
-        return answered
+        return NodeVerificationOutcome(evidence: evidence)
     }
 
-    private nonisolated class func echoWithEchoscu(_ serverParameters: NSDictionary) -> Bool {
-        let address = serverParameters.object(forKey: "Address") as? String
-        let port = int32(serverParameters.object(forKey: "Port"))
-        let aet = serverParameters.object(forKey: "AETitle") as? String
-
-        let uniqueStringID = String(format: "%d.%d.%d", getpid(), QueryController.nextEchoIdentifier(), Int32.random(in: 0...Int32.max))
-
-        let resources = Bundle.main.resourcePath ?? ""
-        let echoscu = (resources as NSString).appendingPathComponent("/echoscu")
-        if !FileManager.default.fileExists(atPath: echoscu) {
-            return true
-        }
-
-        let theTask = Process()
-        theTask.executableURL = URL(fileURLWithPath: echoscu)
-        theTask.environment = ["DCMDICTPATH": (resources as NSString).appendingPathComponent("/dicom.dic")]
-
-        // The text of the value, as echoscu takes it; the associations read it as an integer.
-        let timeout = PreferencesSource.process.preferences[NetworkPreferences.dicomTimeout.reading(as: String?.self)] ?? ""
-        var args: [String] = [address ?? "", String(port),
-                              "-aet", UserDefaults.defaultAETitle() ?? "", // set my calling AE title
-                              "-aec", aet ?? "", // set called AE title of peer
-                              "-to", timeout, // timeout for connection requests
-                              "-ta", timeout, // timeout for ACSE messages
-                              "-td", timeout] // timeout for DIMSE messages
-
-        let tlsEnabled = bool(serverParameters.object(forKey: "TLSEnabled"))
-        if tlsEnabled {
-            // TLS support. Options listed here http://support.dcmtk.org/docs/echoscu.html
-
-            if bool(serverParameters.object(forKey: "TLSAuthenticated")) {
-                args.append("--enable-tls") // use authenticated secure TLS connection
-
-                // export certificate/key from the Keychain to the disk
-                DICOMTLS.generateCertificateAndKey(forServerAddress: address, port: port, aeTitle: aet, withStringID: uniqueStringID)
-                args.append(DICOMTLS.keyPath(forServerAddress: address, port: port, aeTitle: aet, withStringID: uniqueStringID)) // [p]rivate key file
-                args.append(DICOMTLS.certificatePath(forServerAddress: address, port: port, aeTitle: aet, withStringID: uniqueStringID)) // [c]ertificate file: string
-
-                args.append("--use-passwd")
-                args.append(DICOMTLS.privateKeyPassword())
-            } else {
-                args.append("--anonymous-tls") // use secure TLS connection without certificate
-            }
-
-            // key and certificate file format options:
-            args.append("--pem-keys")
-
-            // ciphersuite options:
-            for case let suite as NSDictionary in serverParameters.object(forKey: "TLSCipherSuites") as? NSArray ?? [] {
-                if bool(suite.object(forKey: "Supported")) {
-                    args.append("--cipher") // add ciphersuite to list of negotiated suites
-                    args.append((suite.object(forKey: "Cipher") as? String) ?? "")
-                }
-            }
-
-            if bool(serverParameters.object(forKey: "TLSUseDHParameterFileURL")) {
-                args.append("--dhparam") // read DH parameters for DH/DSS ciphersuites
-                args.append((serverParameters.object(forKey: "TLSDHParameterFileURL") as? String) ?? "")
-            }
-
-            // peer authentication options:
-            // An unrecognised value must not mean "do not check the peer".
-            let verification = TLSVerificationPolicy.normalise(Int(int32(serverParameters.object(forKey: "TLSCertificateVerification"))))
-            if verification == TLSVerificationPolicy.require {
-                args.append("--require-peer-cert") // verify peer certificate, fail if absent (default)
-            } else if verification == TLSVerificationPolicy.verify {
-                args.append("--verify-peer-cert") // verify peer certificate if present
-            } else { // IgnorePeerCertificate
-                args.append("--ignore-peer-cert") // don't verify peer certificate
-            }
-
-            // certification authority options:
-            if verification == TLSVerificationPolicy.require || verification == TLSVerificationPolicy.verify {
-                let trustedCertificatesDir = trustedCertificatesDirectory(uniqueStringID)
-                KeychainExport.exportTrustedCertificates(toDirectory: trustedCertificatesDir)
-                let trustedCertificates = (try? FileManager.default.contentsOfDirectory(atPath: trustedCertificatesDir)) ?? []
-
-                // Certificate-directory support would require OpenSSL-compatible certificate filenames.
-                for cert in trustedCertificates {
-                    args.append("--add-cert-file")
-                    args.append((trustedCertificatesDir as NSString).appendingPathComponent(cert))
-                }
-            }
-
-            // pseudo random generator options.
-            // We initialize the pseudo-random number generator with the content
-            // of the screen which is is hardly predictable for an attacker
-            // see http://www.mevis-research.de/~meyer/dcmtk/docs_352/dcmtls/randseed.txt
-            let seed = seedFile()
-            DICOMTLS.writePseudoRandomSeed(toPath: seed)
-            args.append("--seed") // seed random generator with contents of f
-            args.append(seed)
-        }
-
-        theTask.arguments = args
-        do {
-            try theTask.run()
-        } catch {
-            NSLog("%@", LogText.error(error))
-            return true
-        }
-
-        var aborted = false
-        if Thread.isMainThread {
-            let nodeDescription = serverParameters.object(forKey: "Description") as? String
-            aborted = MainActor.assumeIsolated {
-                var description = nodeDescription
-                if description == nil {
-                    description = ""
-                }
-
-                let wait = WaitRendering(String(format: NSLocalizedString("DICOM Echo %@...", comment: ""), description ?? ""))
-                wait?.setCancel(true)
-                wait?.showWindow(self)
-                wait?.start()
-
-                while theTask.isRunning {
-                    Thread.sleep(forTimeInterval: 0.1)
-
-                    _ = wait?.run()
-                    if wait?.aborted() == true {
-                        break
-                    }
-                }
-
-                wait?.end()
-                return wait?.aborted() ?? false
-            }
-        } else {
-            while theTask.isRunning {
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-        }
-
-        if tlsEnabled {
-            try? FileManager.default.removeItem(atPath: DICOMTLS.keyPath(forServerAddress: address, port: port, aeTitle: aet,
-                                                                         withStringID: uniqueStringID))
-            try? FileManager.default.removeItem(atPath: DICOMTLS.certificatePath(forServerAddress: address, port: port, aeTitle: aet,
-                                                                                 withStringID: uniqueStringID))
-            try? FileManager.default.removeItem(atPath: DICOMTLS.trustedCertificatesFolder(withStringID: uniqueStringID))
-        }
-
-        if aborted {
-            return false
-        }
-
-        return theTask.terminationStatus == 0
-    }
-
-    /// TLS_TRUSTED_CERTIFICATES_DIR followed by `identifier`.
-    private nonisolated static func trustedCertificatesDirectory(_ identifier: String) -> String {
-        return DICOMTLS.trustedCertificatesFolder(withStringID: identifier)
-    }
-
-    /// TLS_SEED_FILE.
-    private nonisolated static func seedFile() -> String {
-        return (DICOMTLS.temporaryFolder() as NSString).appendingPathComponent("OsiriXTLSSeed")
-    }
-
-    private nonisolated static let echoCounter = EchoCounter()
-
-    /// The `inc++` of the former echo: one number per echo of the process.
-    private nonisolated static func nextEchoIdentifier() -> Int32 {
-        return echoCounter.next()
-    }
-
-    private final class EchoCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Int32 = 0
-        func next() -> Int32 {
-            lock.lock()
-            defer { lock.unlock() }
-            let current = value
-            value &+= 1
-            return current
-        }
-    }
-
-    /// The node's identity, for -dicomEcho: of the sources table.
+    /// 1 when the node `aServer` answered a verification, 0 when it did not.
     @objc(dicomEcho:)
     public func dicomEcho(_ aServer: [AnyHashable: Any]!) -> Int32 {
         return QueryController.echoServer(aServer) ? 1 : 0

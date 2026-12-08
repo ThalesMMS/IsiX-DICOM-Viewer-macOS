@@ -48,6 +48,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property BOOL presentationContextsRefused;
 /// The E_TransferSyntax the presentation contexts prefer.
 @property NSInteger preferredTransferSyntax;
+/// How a C-GET proposes the storage classes it receives its sub-operations
+/// on: 0, with an SCP/SCU Role Selection item naming this end the SCP (SCU 0,
+/// SCP 1), as the standard asks; 1, with an item naming both roles (SCU 1,
+/// SCP 1); 2, with no item, which leaves the default roles. 0 unless set;
+/// other services do not read it.
+@property NSInteger getStorageRoles;
 @property int acseTimeout;
 @property int dimseTimeout;
 /// When positive, the time allowed to connect, in place of acseTimeout.
@@ -135,6 +141,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Asks the peer for the association; blocks until it answers or times out.
 - (nullable NSError *)request NS_SWIFT_NAME(request());
 @property (readonly) BOOL hasAssociation;
+/// The source and the reason of the A-ASSOCIATE-RJ that -request ended on,
+/// (source << 8) | reason as the PDU numbers them: 0x0107 for a called AE
+/// title the peer does not recognize. 0 when the peer rejected nothing.
+@property (readonly) NSInteger rejectionReason;
 /// Closes the connection without the A-ABORT handshake.
 - (nullable NSError *)closeTransportConnection NS_SWIFT_NAME(closeTransportConnection());
 - (nullable NSError *)releaseAssociation NS_SWIFT_NAME(releaseAssociation());
@@ -145,6 +155,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSError *)invalidate NS_SWIFT_NAME(invalidate());
 
 @property (readonly) NSUInteger acceptedPresentationContextCount;
+/// How many of the storage presentation contexts a C-GET proposed the peer
+/// accepted, whatever role it answered for them; 0 for another service and
+/// before the association. With none, no sub-operation can arrive.
+@property (readonly) NSUInteger acceptedGetStorageContextCount;
 - (BOOL)acceptsAbstractSyntax:(NSString *)abstractSyntax NS_SWIFT_NAME(acceptsAbstractSyntax(_:));
 /// The identifier of a presentation context the peer accepted for
 /// `abstractSyntax`, in `transferSyntax` when given; 0 when there is none.

@@ -86,8 +86,20 @@ public extension ROIEditingSession {
     /// it is drawn on `to` the next one, of the same series, instead of being
     /// finished where it was started.
     static func carriesDrawnROI(_ roi: DrawnROI, from: ImageGrid, to: ImageGrid, sameSeries: Bool) -> Bool {
-        guard roi.mode == ROISelection.drawing, toolsDrawnClickByClick.contains(roi.type),
-              !roi.aliased, !roi.betweenSlices, sameSeries else { return false }
+        guard isDrawnBetweenClicks(roi), sameSeries else { return false }
         return from.samePixels(as: to)
+    }
+
+    /// Whether the ROI being drawn is still being drawn when the image it is
+    /// on is shown again. A wheel event does that when it turns no image: the
+    /// one that begins a trackpad gesture, a movement shorter than a step, the
+    /// end of the series. Stopping the edition there would finish the ROI at
+    /// the first touch of the trackpad, before it could go with any image.
+    static func keepsDrawnROI(_ roi: DrawnROI) -> Bool {
+        isDrawnBetweenClicks(roi)
+    }
+
+    private static func isDrawnBetweenClicks(_ roi: DrawnROI) -> Bool {
+        roi.mode == ROISelection.drawing && toolsDrawnClickByClick.contains(roi.type) && !roi.aliased && !roi.betweenSlices
     }
 }

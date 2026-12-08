@@ -18,8 +18,8 @@ drawn in.
 Two harnesses run the same probe: the revision before the ROI became Swift,
 read from git, and this checkout, both linked with the application's own
 canvas, overlay and label layout (see tests/roi_harness.py). Each runs it under
-two sets of preferences (spline outlines, Cobb angles, label boxes, labels
-only when selected, the brush's edge, the oval's centre). Every value and
+two sets of preferences (spline outlines, label boxes, labels only when
+selected, the brush's edge, the oval's centre). Every value and
 every picture must be the same; pictures are compared by a hash of their
 pixels, and `--dump DIR` writes them as PPM files for a difference to be seen.
 
@@ -29,6 +29,11 @@ like any other ROI's (see LABEL_RULE_CASE below).
 Another did too: a length or an area inside a 2D region of an ultrasound image
 is measured with that region's physical deltas, not with the image's pixel
 spacing, which is that of one region only (see US_REGION_CASES below).
+And the two-line ROI of type 27, now the Cobb's Angle tool, tells as its second
+angle the other angle its lines make, 180° less the first; the reference told
+360° less it (see SECOND_ANGLE below). The angle a Length showed with the
+Length before it, under a preference, is gone with that preference: the probe
+runs the reference with it off, so that two lengths are compared as lengths.
 
 `<git revision>` compares with that revision instead. Needs a Debug build of
 this checkout (HOROS_TEST_CONFIGURATION=Release for a Release one) and a
@@ -42,6 +47,7 @@ five of them four hundred steps each (drag_ms).
 """
 from pathlib import Path
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -286,6 +292,16 @@ static void twoPointTool( NSString *name, ToolMode type)
     step( @"delete a point", ATTEMPT( @([current deleteSelectedPoint])), YES);
 }
 
+/// Where the point the ROI did not have in `before` is now, with the place it is expected at and
+/// whether the outline is smoothed.
+static NSString *placed( NSArray *before, int expected)
+{
+    int at = -1;
+    for( NSUInteger i = 0; i < current.points.count; i++)
+        if( [before indexOfObjectIdenticalTo: current.points[ i]] == NSNotFound) at = (int) i;
+    return [NSString stringWithFormat: @"spline=%d at=%d expected=%d", (int) [current isSpline], at, expected];
+}
+
 static void polygonTool( NSString *name, ToolMode type, double *xy, int count, BOOL close)
 {
     begin( name, newROI( type));
@@ -298,20 +314,24 @@ static void polygonTool( NSString *name, ToolMode type, double *xy, int count, B
         up( p);
     }
     if( close) down( NSMakePoint( xy[ 0] + 0.1, xy[ 1] - 0.1), 0);
-    else down( NSMakePoint( xy[ 2*count-2], xy[ 2*count-1]), 0);
+    // On the slice of the last vertex: over it on another slice, the click of an open
+    // polygon adds a vertex of a path through the slices instead of ending the drawing.
+    else down( NSMakePoint( xy[ 2*count-2], xy[ 2*count-1]), (count - 1) % 3);
     up( NSMakePoint( 0, 0));
     modes();
     hover( NSMakePoint( xy[ 2], xy[ 3]));
     nearMisses( NSMakePoint( xy[ 2], xy[ 3]), NSMakePoint( xy[ 4], xy[ 5]));
     click( @"outline", NSMakePoint( (xy[ 0] + xy[ 2]) / 2, (xy[ 1] + xy[ 3]) / 2), NO);
-    // A click on the outline where it was clicked again adds a point there.
-    NSPoint onEdge = NSMakePoint( (xy[ 2] + xy[ 4]) / 2, (xy[ 3] + xy[ 5]) / 2);
+    // A click on the outline where it was clicked again adds a point there. Both points added
+    // here are on the first segment, where the reference and the current rule agree; the later
+    // segments, where they differ on purpose, have their own steps at the end.
+    NSPoint onEdge = NSMakePoint( xy[ 0] + (xy[ 2] - xy[ 0]) / 4, xy[ 1] + (xy[ 3] - xy[ 1]) / 4);
     click( @"edge", onEdge, NO);
     up( onEdge);
     click( @"vertex", NSMakePoint( xy[ 4], xy[ 5]), NO);
     drag( @"vertex", NSMakePoint( xy[ 4] + 3.25, xy[ 5] - 2.5), 0);
     up( NSMakePoint( xy[ 4] + 3.25, xy[ 5] - 2.5));
-    [current addPointUnderMouse: NSMakePoint( (xy[ 0] + xy[ 2]) / 2, (xy[ 1] + xy[ 3]) / 2) scale: gScale];
+    [current addPointUnderMouse: NSMakePoint( xy[ 0] + (xy[ 2] - xy[ 0]) / 8, xy[ 1] + (xy[ 3] - xy[ 1]) / 8) scale: gScale];
     step( @"add a point under the mouse", nil, YES);
     click( @"vertex", NSMakePoint( xy[ 2], xy[ 3]), NO);
     step( @"delete a point", ATTEMPT( @([current deleteSelectedPoint])), YES);
@@ -319,6 +339,22 @@ static void polygonTool( NSString *name, ToolMode type, double *xy, int count, B
     step( @"delete the last point", ATTEMPT( @([current deleteSelectedPoint])), YES);
     common();
     transform();
+    // The last steps of the case, which nothing follows: a point added on the fourth segment,
+    // and one on the segment that closes the outline.
+    if( current.points.count >= 4)
+    {
+        NSArray *before = [[current.points copy] autorelease];
+        NSPoint a = [before[ 3] point], b = [before[ 4 % before.count] point];
+        [current addPointUnderMouse: NSMakePoint( (a.x + b.x) / 2, (a.y + b.y) / 2) scale: gScale];
+        step( @"add a point on a later segment", placed( before, 4), NO);
+        if( type != tOPolygon)
+        {
+            before = [[current.points copy] autorelease];
+            a = [before.lastObject point]; b = [before[ 0] point];
+            [current addPointUnderMouse: NSMakePoint( (a.x + b.x) / 2, (a.y + b.y) / 2) scale: gScale];
+            step( @"add a point on the closing segment", placed( before, (int) before.count), NO);
+        }
+    }
 }
 
 static void rectangleTool( NSString *name, ToolMode type)
@@ -779,7 +815,8 @@ int main( int argc, const char **argv) { @autoreleasepool {
         @"ROIRegionThickness": @3, @"ROIRegionOpacity": @0.6, @"ROIRegionColorR": @0, @"ROIRegionColorG": @50000, @"ROIRegionColorB": @65535,
         @"ROIArrowThickness": @4, @"ROIColorRotation": @NO, @"ANNOTATIONS": @2,
         @"ROITEXTIFSELECTED": @(second), @"ROITextIfMouseIsOver": @NO, @"ROITEXTNAMEONLY": @NO,
-        @"splineForROI": @(second), @"displayCobbAngle": @(!second), @"ROIDrawPlainEdge": @(second),
+        // Off: the angle between two lengths is gone, the reference's included.
+        @"splineForROI": @(second), @"displayCobbAngle": @NO, @"ROIDrawPlainEdge": @(second),
         @"drawROICircleCenter": @(second), @"NOINTERPOLATION": @(second), @"ROIPRIMARYMEASUREMENTONLY": @NO,
         @"ROILabelBackground": @(second), @"ROILabelBackgroundOpacity": @0.6,
         @"LabelFONTNAME": @"Helvetica", @"LabelFONTSIZE": @12, @"ROIComputeSkewnessAndKurtosis": @YES};
@@ -931,6 +968,152 @@ def with_region_scale(cases, current, seen):
     return cases
 
 
+# Changed on purpose after the reference revision, two rules of the length an
+# open polygon has through the slices its vertices were clicked on:
+# - a point added on the outline of a polygon goes in with the slice on
+#   screen. The reference added the point alone, which left one slice fewer
+#   than points: the length through the slices then paired each later point
+#   with the slice of the one before and left the last vertex out, and a point
+#   deleted afterwards took the slice of another with it, or none;
+# - the 3D length is told for a smoothed outline too, measured along the
+#   spline. The reference told none when the outline was smoothed.
+# The slices are told as the description of an array, one number a line. The
+# picture of a step whose label changed is the current one's.
+POINT_SLICE_CASES = ('closed polygon', 'open polygon', 'pencil')
+THROUGH_SLICES = '3D Length:'
+
+
+def slices_of(description):
+    return re.findall(r'-?\d+', description) if isinstance(description, str) else None
+
+
+def with_length_through_slices(cases, current):
+    """The reference's records with the slices of the current run from the
+    step that adds a point on the outline on, where the current run tells a
+    slice for each point (at that step, the reference's are those without one
+    of them); and with the 3D length the current run tells, where the
+    reference tells another or none. Nothing else is touched."""
+    for name in POINT_SLICE_CASES:
+        now = current.get(name, [])
+        added = False
+        for index, record in enumerate(cases.get(name, [])):
+            if index >= len(now):
+                continue
+            relabelled = False
+            for key in ('state', 'stateAfterDrawing'):
+                before, after = record.get(key), now[index].get(key)
+                if not isinstance(before, dict) or not isinstance(after, dict):
+                    continue
+                old, new = slices_of(before.get('zPositions')), slices_of(after.get('zPositions'))
+                if old is not None and new is not None and old != new and len(new) == len(after.get('points', [])):
+                    if added or (len(new) == len(old) + 1 and any(new[:i] + new[i + 1:] == old for i in range(len(new)))):
+                        added = True
+                        before['zPositions'] = after['zPositions']
+                lines, told = before.get('textualBoxLines'), after.get('textualBoxLines')
+                if not isinstance(lines, list) or not isinstance(told, list):
+                    continue
+                for line, becomes in enumerate(told):
+                    was = lines[line] if line < len(lines) else None
+                    if (isinstance(becomes, str) and becomes.startswith(THROUGH_SLICES) and was != becomes
+                            and (was is None or was == '<nil>' or (isinstance(was, str) and was.startswith(THROUGH_SLICES)))
+                            and line <= len(lines)):
+                        lines[line:line + 1] = [becomes]
+                        relabelled = True
+            if relabelled and isinstance(record.get('picture'), dict):
+                for field in LABEL_PICTURE_FIELDS:
+                    if field in now[index].get('picture', {}):
+                        record['picture'][field] = now[index]['picture'][field]
+    return cases
+
+
+# Changed on purpose after the reference revision: the second angle of the
+# two-line ROI of type 27 (the dynamic angle, now the Cobb's Angle tool) is the
+# other angle its lines make, 180° less the acute one its first line tells; the
+# reference told 360° less it. The line is taken from the current run where
+# both runs tell the second angle and each value is the one its rule gives for
+# the first angle the current run tells; the picture of a step whose label
+# changed is the current one's.
+FIRST_ANGLE = 'Angle: '
+SECOND_ANGLE = 'Angle 2: '
+
+
+def degrees(line, prefix):
+    told = re.fullmatch(re.escape(prefix) + r'(-?\d+(?:\.\d+)?)\u00b0', line) if isinstance(line, str) else None
+    return float(told.group(1)) if told else None
+
+
+def with_supplementary_angle(cases, current, seen):
+    """The reference's records with the second angle of a two-line ROI as the
+    current run tells it, where both runs tell it and their values are 360° and
+    180° less the first angle; `seen` collects the cases where that happened.
+    Nothing else is touched."""
+    for name, records in cases.items():
+        now = current.get(name, [])
+        for index, record in enumerate(records):
+            if index >= len(now):
+                continue
+            relabelled = False
+            for key in ('state', 'stateAfterDrawing'):
+                before, after = record.get(key), now[index].get(key)
+                if not isinstance(before, dict) or not isinstance(after, dict):
+                    continue
+                lines, told = before.get('textualBoxLines'), after.get('textualBoxLines')
+                if not isinstance(lines, list) or not isinstance(told, list) or len(lines) != len(told):
+                    continue
+                acute = next((degrees(line, FIRST_ANGLE) for line in told if degrees(line, FIRST_ANGLE) is not None), None)
+                for line, (was, becomes) in enumerate(zip(lines, told)):
+                    old, new = degrees(was, SECOND_ANGLE), degrees(becomes, SECOND_ANGLE)
+                    if acute is None or old is None or new is None or was == becomes:
+                        continue
+                    if abs(old - (360 - acute)) <= 0.011 and abs(new - (180 - acute)) <= 0.011:
+                        lines[line] = becomes
+                        relabelled = True
+                        seen.add(name)
+            if relabelled and isinstance(record.get('picture'), dict):
+                for field in LABEL_PICTURE_FIELDS:
+                    if field in now[index].get('picture', {}):
+                        record['picture'][field] = now[index]['picture'][field]
+    return cases
+
+
+# Changed on purpose after the reference revision: a point added on an outline
+# that is not smoothed goes after the segment clicked, and a closed outline is
+# tested on its closing segment too, where the point goes last. The reference
+# knew no segment without the spline: the point went second wherever the click
+# was, and the closing segment added none. These are the last steps of their
+# cases, told apart by their names; the reference's are not compared.
+LATER_SEGMENT_STEPS = ('add a point on a later segment', 'add a point on the closing segment')
+
+
+def without_later_segments(cases):
+    return {name: [record for record in records if record.get('step') not in LATER_SEGMENT_STEPS]
+            for name, records in cases.items()}
+
+
+def later_segment_failures(profile, cases, exercised):
+    """What the current run answers at the steps of the later segments: the
+    point is at the place expected, or, on a smoothed outline, the chord's
+    middle may be off the curve and add none. `exercised` collects the steps
+    an outline that is not smoothed placed right."""
+    failures = []
+    for name, records in cases.items():
+        for record in records:
+            if record.get('step') not in LATER_SEGMENT_STEPS:
+                continue
+            told = re.fullmatch(r'spline=(\d) at=(-?\d+) expected=(\d+)', record.get('answer', ''))
+            if not told:
+                failures.append(f'{profile} preferences: {name}: {record["step"]} answers {record.get("answer")!r}')
+                continue
+            smoothed, at, expected = (int(group) for group in told.groups())
+            if at == expected:
+                if not smoothed:
+                    exercised.add(record['step'])
+            elif not (smoothed and at == -1):
+                failures.append(f'{profile} preferences: {name}: {record["step"]}: the point is at {at}, not {expected} '
+                                f'({"smoothed" if smoothed else "not smoothed"})')
+    return failures
+
+
 def main():
     failures = []
     log = []
@@ -971,9 +1154,14 @@ def main():
                 outputs[(label, profile)] = json.loads(result.stdout)['cases']
         steps = 0
         region_lines = {}
+        later_segments = set()
+        second_angles = set()
         for profile in PROFILES:
             b = outputs[('current', profile)]
-            a = with_region_scale(with_label_rule(outputs[('reference', profile)]), b, region_lines)
+            failures += later_segment_failures(profile, b, later_segments)
+            a = without_later_segments(with_supplementary_angle(with_length_through_slices(
+                with_region_scale(with_label_rule(outputs[('reference', profile)]), b, region_lines), b), b, second_angles))
+            b = without_later_segments(b)
             steps += sum(len(v) for v in a.values())
             for problem in roi_harness.diff(a, b):
                 failures.append(f'{profile} preferences: differs from the reference: {problem}')
@@ -981,6 +1169,11 @@ def main():
             lit = [s for v in b.values() for s in v if isinstance(s, dict) and s.get('picture', {}).get('lit')]
             if len(lit) < 300:
                 failures.append(f'{profile} preferences: only {len(lit)} steps drew anything')
+    for step in LATER_SEGMENT_STEPS:
+        if step not in later_segments:
+            failures.append(f'no outline that is not smoothed placed a point right at the step «{step}»')
+    if not second_angles:
+        failures.append('no two-line ROI told its second angle as 180\u00b0 less the first')
     for name, line in US_REGION_EXPECTED.items():
         if line not in region_lines.get(name, set()):
             failures.append(f'the {name} case does not tell {line}, its measure by the region\'s own scale')

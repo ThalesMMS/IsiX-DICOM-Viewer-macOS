@@ -14,6 +14,17 @@ unsafe = loader[loader.index('case .failure(.unsafeDimensions):'):]
 unsafe = unsafe[:unsafe.index('stop = true')]
 assert 'The selected image dimensions cannot be loaded safely.' in unsafe and unsafe.count('HorosAlertPanel.run') == 1, \
     'the opening no longer refuses unsafe dimensions with an alert'
+# The volume is on pages of its own and gives them back when it is released:
+# a series reloaded as it arrives frees one volume with every reload, and a
+# block that size freed to the allocator stays charged to the application.
+volume = loader[loader.index('let length = block * MemoryLayout<Float>.size'):]
+volume = volume[:volume.index('multiFrame = self.load(')]
+assert 'vm_allocate(mach_task_self_, &address' in volume and 'deallocator: releaseVolumePages' in volume and 'malloc(' not in volume, \
+    'the volume of a viewer is no longer on pages of its own'
+release = loader[loader.index('private func releaseVolumePages('):]
+assert 'vm_deallocate(mach_task_self_' in release[:release.index('\n}\n')], 'the pages of a released volume are not handed back to the system'
+assert '@MainActor' not in loader[loader.index('/// Hands the pages of a viewer'):loader.index('private func releaseVolumePages(')], \
+    'the release of a volume is tied to the main thread, while the data is dropped on any'
 code = r'''
 import Foundation
 func check(_ condition: Bool, _ message: String) { if !condition { print("FAIL: " + message); exit(1) } }

@@ -111,7 +111,7 @@ extension DCMView {
                     ROIEventEmitter.removedFromList()
                 }
 
-                self.horos_curROI = nil
+                ViewROIEditing.editingEnded(current, in: self)
             }
         }
 

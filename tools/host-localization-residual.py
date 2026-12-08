@@ -37,7 +37,10 @@ PRODUCT = {
     "iPhoto", "Photos", "iChat", "QuickTime", "QuickTime VR", "Quicktime Export",
     "Microsoft Word", "Mac OS X", "macOS", "macOS Version", "MacOS Version",
     "Mac OS Version",
+    "macOS Sequoia",
     "Pages", "LibreOffice",
+    # Names of the native filters, which the menus show untranslated.
+    "T1 Fit Map", "T2 Fit Map",
 }
 
 TECHNICAL = {
@@ -177,6 +180,8 @@ EXACT = (
         # The predefined values of a surface: one is the name of a window level preset, and the two
         # beside it in the menu are written the same way.
         "CT - Bone", "CT - Skin", "CT - Metal",
+        # A node setting switched off: Spanish and Italian write «no» as English does.
+        "no (node setting)",
     }
 )
 
@@ -185,6 +190,38 @@ FORMAT = re.compile(
     r"%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztLq])?"
     r"[@diuoxXfFeEgGaAcCsSpn%]"
 )
+NUMBERED_FORMAT = re.compile(
+    r"%(?:(\d+)\$)?([-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztLq])?"
+    r"[@diuoxXfFeEgGaAcCsSpn%])|%\{[^}]+\}@"
+)
+
+
+def format_arguments(text):
+    """What a format reads, to compare a translation with its English text.
+
+    A numbered conversion (`%2$@`) reads the argument of its number, so a
+    language that puts the arguments in another order still reads the same
+    ones; an unnumbered conversion reads the next argument, so unnumbered ones
+    must keep the English order. The result is each argument's position with
+    its conversion, then the `%%` and the `%{value1}@` of a binding, which read
+    no argument. A text that numbers some conversions and not others gives
+    None: the unnumbered ones would read what the numbered ones already read.
+    """
+    arguments, others = [], []
+    numbered = unnumbered = 0
+    for match in NUMBERED_FORMAT.finditer(text):
+        number, conversion = match.groups()
+        if conversion is None or conversion.endswith("%"):
+            others.append(match.group(0))
+        elif number:
+            numbered += 1
+            arguments.append((int(number), conversion))
+        else:
+            unnumbered += 1
+            arguments.append((unnumbered, conversion))
+    if numbered and unnumbered:
+        return None
+    return sorted(arguments), sorted(others)
 
 
 def is_format_or_token(text):

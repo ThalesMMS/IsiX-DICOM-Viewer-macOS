@@ -16,7 +16,11 @@ pane. What is checked, with the helper compiled as the app compiles it:
   no view leaves the view it is in, and every checkbox has its box on the
   side the direction gives it;
 - the loader of the panes mirrors the windows of a nib, and the pane that
-  lays its own rows out afterwards asks it not to.
+  lays its own rows out afterwards asks it not to;
+- a row a pane builds in code, placed from the left as the pane places it, goes
+  to the right with the rest; the Viewers panes build theirs after the nib is
+  loaded, so they load it without the mirror and mirror every window once the
+  rows are there.
 """
 from pathlib import Path
 import subprocess
@@ -74,6 +78,21 @@ expect(popUp.userInterfaceLayoutDirection == .rightToLeft && label.userInterface
 PaneMirror.mirror(contentsOf: root)
 expect(root.subviews.map(\.frame) == before, "mirrored twice, the frames are those it had")
 
+// A row built in code before the mirror, as the pane of the ROIs builds its checks.
+let host = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 40))
+let built = NSButton(checkboxWithTitle: "Built", target: nil, action: nil)
+built.sizeToFit(); built.setFrameOrigin(NSPoint(x: 12, y: 10)); built.autoresizingMask = [.maxXMargin]
+let builtNote = NSTextField(labelWithString: "Beside it")
+builtNote.sizeToFit(); builtNote.setFrameOrigin(NSPoint(x: built.frame.maxX + 8, y: 10)); builtNote.autoresizingMask = [.maxXMargin]
+let builtSize = built.frame.size
+host.addSubview(built); host.addSubview(builtNote)
+PaneMirror.mirror(contentsOf: host)
+expect(built.frame.maxX == 288 && built.frame.size == builtSize, "a check built in code goes to the right: \(built.frame)")
+expect(builtNote.frame.maxX == built.frame.minX - 8, "what was built after it stands on its left: \(builtNote.frame)")
+expect(built.autoresizingMask == [.minXMargin] && builtNote.autoresizingMask == [.minXMargin], "what was built holds to the right side")
+expect(built.userInterfaceLayoutDirection == .rightToLeft && built.imagePosition != .imageLeft && built.imagePosition != .imageRight,
+       "the box of a check built in code follows the direction")
+
 // The Arabic copy of a pane. Its bindings ask its owner for the pane's values: this one has none.
 final class Owner: NSObject {
     override func value(forUndefinedKey key: String) -> Any? { nil }
@@ -121,6 +140,14 @@ if 'if mirrors && PaneMirror.isNeeded() { PaneMirror.mirror(contentsOf: content)
 annotations = (root / 'Preference Panes/OSICustomImageAnnotations/OSICustomImageAnnotations.swift').read_text(encoding='utf-8')
 if 'instantiatePaneNib(named: "OSICustomImageAnnotations", mirrors: false' not in annotations:
     failures.append('the Annotation Layout pane, which lays its rows out after the load, is mirrored before it does')
+viewers = (root / 'Preference Panes/OSIViewerPreferencePane/OSIViewerPreferencePanePref.swift').read_text(encoding='utf-8')
+steps = [viewers.find(piece) for piece in ('instantiatePaneNib(named: "OSIViewerPreferencePanePref", mirrors: false',
+                                           '{ addROIStatisticsChecks() }',
+                                           'if let content = window.contentView { PaneMirror.mirror(contentsOf: content) }')]
+if -1 in steps or steps != sorted(steps):
+    failures.append('the Viewers panes are not mirrored after the rows they build in code are there')
+if viewers.count('.autoresizingMask = [.maxXMargin]') != 4:
+    failures.append('a row the Viewers panes build in code does not hold to the side the mirror turns over')
 
 with tempfile.TemporaryDirectory(prefix='horos-pane-mirror-') as directory:
     path = Path(directory)

@@ -1,0 +1,184 @@
+/* IsiX AI Chat: the texts the user reads. The key is the English text; every key is also in
+   pt-BR.lproj. What goes to the model (system prompt, tool definitions and results) is not here. */
+
+/* The plug-in's commands and windows. */
+"%@ Settings…" = "%@ Settings…";
+"%@ Settings" = "%@ Settings";
+"The plugin is not active." = "The plugin is not active.";
+"IsiX local database" = "IsiX local database";
+
+/* Chat window: header and transcript. */
+"New Chat" = "New Chat";
+"Start a new conversation" = "Start a new conversation";
+"Results" = "Results";
+"Show or hide the results table" = "Show or hide the results table";
+"Settings" = "Settings";
+"LLM endpoint settings" = "LLM endpoint settings";
+"no model configured" = "no model configured";
+"local database" = "local database";
+"%@ · %@ · local studies only" = "%@ · %@ · local studies only";
+"Show in %@" = "Show in %@";
+"Show the tool call" = "Show the tool call";
+"Retry" = "Retry";
+"Stop" = "Stop";
+"Stopped." = "Stopped.";
+"Thinking…" = "Thinking…";
+"Thinking… %ld s" = "Thinking… %ld s";
+"Ask about the studies in your local %@ database. The assistant can search any database column, list results and create albums. It never queries PACS." = "Ask about the studies in your local %@ database. The assistant can search any database column, list results and create albums. It never queries PACS.";
+"Ask about studies…" = "Ask about studies…";
+"Send (⌘↩)" = "Send (⌘↩)";
+
+/* Example questions, sent as the user's message when clicked. */
+"List the CT studies from last week" = "List the CT studies from last week";
+"Which studies does patient Silva have?" = "Which studies does patient Silva have?";
+"How many studies per modality are in the database?" = "How many studies per modality are in the database?";
+"Create an album “Chest CT 2026” with every chest CT from 2026" = "Create an album “Chest CT 2026” with every chest CT from 2026";
+
+/* Results table. */
+"Patient" = "Patient";
+"Patient ID" = "Patient ID";
+"Date" = "Date";
+"Mod." = "Mod.";
+"Description" = "Description";
+"Images" = "Images";
+"Show in %@ Database" = "Show in %@ Database";
+"Open in Viewer" = "Open in Viewer";
+"Copy Study UID" = "Copy Study UID";
+"Search results appear here." = "Search results appear here.";
+"1 study" = "1 study";
+"%ld studies" = "%ld studies";
+"%@ (showing %ld)" = "%@ (showing %ld)";
+
+/* What a tool is doing, and what it did, in the transcript. */
+"Searching studies…" = "Searching studies…";
+"Listing values…" = "Listing values…";
+"Listing albums…" = "Listing albums…";
+"Creating album…" = "Creating album…";
+"Adding studies to album…" = "Adding studies to album…";
+"Showing in %@…" = "Showing in %@…";
+"Opening in %@…" = "Opening in %@…";
+"Running %@…" = "Running %@…";
+"all studies" = "all studies";
+" OR " = " OR ";
+"Searched %@ → 1 study" = "Searched %@ → 1 study";
+"Searched %@ → %ld studies" = "Searched %@ → %ld studies";
+"Listed 1 distinct value of %@" = "Listed 1 distinct value of %@";
+"Listed %ld distinct values of %@" = "Listed %ld distinct values of %@";
+"Listed 1 album" = "Listed 1 album";
+"Listed %ld albums" = "Listed %ld albums";
+"Created album “%@” with 1 study" = "Created album “%@” with 1 study";
+"Created album “%@” with %ld studies" = "Created album “%@” with %ld studies";
+"Added 1 study to “%@”" = "Added 1 study to “%@”";
+"Added %ld studies to “%@”" = "Added %ld studies to “%@”";
+"Created smart album “%@” (1 study now)" = "Created smart album “%@” (1 study now)";
+"Created smart album “%@” (%ld studies now)" = "Created smart album “%@” (%ld studies now)";
+"Showed album “%@” in %@" = "Showed album “%@” in %@";
+"Opened %@ in %@" = "Opened %@ in %@";
+"Revealed %@ in %@" = "Revealed %@ in %@";
+"%@ could not select that study in the database window." = "%@ could not select that study in the database window.";
+"%@ could not open that study." = "%@ could not open that study.";
+"%@ could not select that study." = "%@ could not select that study.";
+"%@ could not select the album “%@”." = "%@ could not select the album “%@”.";
+"Stopped after %ld tool rounds without a final answer." = "Stopped after %ld tool rounds without a final answer.";
+
+/* Tool errors. The model reads them in English; tool and argument names stay as they are. */
+"The arguments are not valid JSON: %@" = "The arguments are not valid JSON: %@";
+"Unknown tool '%@'." = "Unknown tool '%@'.";
+"`filters` must be a list of {field, op, value} objects." = "`filters` must be a list of {field, op, value} objects.";
+"Each filter needs a `field`: %@" = "Each filter needs a `field`: %@";
+"Unknown result_id '%@'. Run search_studies again and use the result_id it returns." = "Unknown result_id '%@'. Run search_studies again and use the result_id it returns.";
+"No study with UID %@ in the local database." = "No study with UID %@ in the local database.";
+"No studies selected: pass result_id from search_studies or study_uids." = "No studies selected: pass result_id from search_studies or study_uids.";
+"None of the selected studies is left: they were all excluded or are no longer in the database." = "None of the selected studies is left: they were all excluded or are no longer in the database.";
+"`%@` is required." = "`%@` is required.";
+"Cannot list the values of %@: '%@' has no inverse relationship." = "Cannot list the values of %@: '%@' has no inverse relationship.";
+"Album names are limited to 128 characters." = "Album names are limited to 128 characters.";
+"An album named '%@' already exists (smart album). Ask the user whether to add the studies to it (add_studies_to_album) or to choose another name." = "An album named '%@' already exists (smart album). Ask the user whether to add the studies to it (add_studies_to_album) or to choose another name.";
+"An album named '%@' already exists (%ld studies). Ask the user whether to add the studies to it (add_studies_to_album) or to choose another name." = "An album named '%@' already exists (%ld studies). Ask the user whether to add the studies to it (add_studies_to_album) or to choose another name.";
+"An album named '%@' already exists. Ask the user for another name." = "An album named '%@' already exists. Ask the user for another name.";
+"Could not save the album: %@" = "Could not save the album: %@";
+"There is no album named '%@'." = "There is no album named '%@'.";
+"There is no album named '%@'. Existing albums: %@." = "There is no album named '%@'. Existing albums: %@.";
+"'%@' is a smart album: its studies come from its filters and cannot be added by hand." = "'%@' is a smart album: its studies come from its filters and cannot be added by hand.";
+"A smart album needs at least one filter." = "A smart album needs at least one filter.";
+"These filters cannot be stored as a smart album." = "These filters cannot be stored as a smart album.";
+"The %@ database window is not available." = "The %@ database window is not available.";
+"%@ did not select the album '%@'." = "%@ did not select the album '%@'.";
+"Pass `album` or `study_uid`." = "Pass `album` or `study_uid`.";
+"%@ cannot open viewers from this window." = "%@ cannot open viewers from this window.";
+"%@ does not let plugins create smart albums. Create a regular album instead." = "%@ does not let plugins create smart albums. Create a regular album instead.";
+"%@ created the album “%@” but did not add its studies: %@" = "%@ created the album “%@” but did not add its studies: %@";
+"The search raised %@ while trying to %@: %@" = "The search raised %@ while trying to %@: %@";
+"use the local database" = "use the local database";
+"run search_studies" = "run search_studies";
+"run distinct_values" = "run distinct_values";
+"run list_albums" = "run list_albums";
+"run create_album" = "run create_album";
+"run add_studies_to_album" = "run add_studies_to_album";
+"run create_smart_album" = "run create_smart_album";
+"run show_in_browser" = "run show_in_browser";
+"run open_in_viewer" = "run open_in_viewer";
+
+/* Filter errors. The model reads them in English; field and operator names stay as they are. */
+"Unknown field '%@'. Valid fields: %@." = "Unknown field '%@'. Valid fields: %@.";
+"Operator '%@' cannot be used with %@ field '%@'. Valid operators for %@ fields: %@." = "Operator '%@' cannot be used with %@ field '%@'. Valid operators for %@ fields: %@.";
+"Invalid value '%@' for field '%@': expected %@." = "Invalid value '%@' for field '%@': expected %@.";
+"Invalid value '%ld values' for field '%@': expected %@." = "Invalid value '%ld values' for field '%@': expected %@.";
+"Invalid value '%@' for field '%@': expected one of %@." = "Invalid value '%@' for field '%@': expected one of %@.";
+"Filter on '%@' with operator '%@' needs a value." = "Filter on '%@' with operator '%@' needs a value.";
+"text" = "text";
+"a number" = "a number";
+"true or false" = "true or false";
+"two numbers [min, max]" = "two numbers [min, max]";
+"a date like 2026-01-31, 2026-01, 2026 or 2026-01-31T14:30" = "a date like 2026-01-31, 2026-01, 2026 or 2026-01-31T14:30";
+"an unambiguous date: it reads as day/month or month/day, so write it as YYYY-MM-DD" = "an unambiguous date: it reads as day/month or month/day, so write it as YYYY-MM-DD";
+"two dates [from, to], both inclusive" = "two dates [from, to], both inclusive";
+
+/* Connection to the LLM endpoint. */
+"The LLM endpoint is not configured. Open %@ Settings and fill in the endpoint URL and model." = "The LLM endpoint is not configured. Open %@ Settings and fill in the endpoint URL and model.";
+"Invalid endpoint URL: %@. Use https:// with a host, e.g. https://llm.example.org/v1, or http:// for a server on this Mac, e.g. http://localhost:8000/v1." = "Invalid endpoint URL: %@. Use https:// with a host, e.g. https://llm.example.org/v1, or http:// for a server on this Mac, e.g. http://localhost:8000/v1.";
+"The endpoint %@ uses http://, which would send your messages and the study data unencrypted. Use https://. Only a server on this Mac (localhost, 127.0.0.1 or ::1) may be reached with http://." = "The endpoint %@ uses http://, which would send your messages and the study data unencrypted. Use https://. Only a server on this Mac (localhost, 127.0.0.1 or ::1) may be reached with http://.";
+"The LLM endpoint answered HTTP %ld: %@" = "The LLM endpoint answered HTTP %ld: %@";
+"Unexpected response from the LLM endpoint: %@" = "Unexpected response from the LLM endpoint: %@";
+"The LLM endpoint did not answer in time (%@). Increase the timeout in Settings or try again." = "The LLM endpoint did not answer in time (%@). Increase the timeout in Settings or try again.";
+"Cannot reach the LLM endpoint: %@" = "Cannot reach the LLM endpoint: %@";
+"Keychain: %@" = "Keychain: %@";
+
+/* Consent before data go to an endpoint. */
+"Send your messages and study data to %@?" = "Send your messages and study data to %@?";
+"%@ sends what you type to the assistant at %@." = "%@ sends what you type to the assistant at %@.";
+"That server runs on this Mac: the data leave this Mac only if the server passes them on." = "That server runs on this Mac: the data leave this Mac only if the server passes them on.";
+"The data leave this Mac and go to %@ over an encrypted (HTTPS) connection." = "The data leave this Mac and go to %@ over an encrypted (HTTPS) connection.";
+"To answer, the assistant searches your local %@ database and sends what it finds to the same server: patient name, patient ID, birth date and sex; study date, modality, description, accession number, institution, referring physician, comment, number of images and Study Instance UID; the values of the database fields it counts or lists, such as series descriptions; and album names." = "To answer, the assistant searches your local %@ database and sends what it finds to the same server: patient name, patient ID, birth date and sex; study date, modality, description, accession number, institution, referring physician, comment, number of images and Study Instance UID; the values of the database fields it counts or lists, such as series descriptions; and album names.";
+"Whoever runs that server receives these data. Use only a server you run or trust, and follow your institution's rules for patient data. You are asked once for each endpoint; you can withdraw your consent in %@ Settings." = "Whoever runs that server receives these data. Use only a server you run or trust, and follow your institution's rules for patient data. You are asked once for each endpoint; you can withdraw your consent in %@ Settings.";
+"Allow and Send" = "Allow and Send";
+"Don’t Send" = "Don’t Send";
+"Nothing was sent. The chat asks again before your next message; Settings can change the endpoint." = "Nothing was sent. The chat asks again before your next message; Settings can change the endpoint.";
+
+/* Settings window. */
+"OpenAI-compatible endpoint" = "OpenAI-compatible endpoint";
+"Endpoint URL" = "Endpoint URL";
+"Model" = "Model";
+"model id" = "model id";
+"Choose" = "Choose";
+"API key" = "API key";
+"using $%@ from the environment" = "using $%@ from the environment";
+"optional" = "optional";
+"Set temperature" = "Set temperature";
+"Disable model reasoning (enable_thinking = false; Qwen on sglang/vLLM)" = "Disable model reasoning (enable_thinking = false; Qwen on sglang/vLLM)";
+"Request timeout: %ld s" = "Request timeout: %ld s";
+"Context window (tokens)" = "Context window (tokens)";
+"How many tokens the model accepts per request. Older turns are dropped to stay within it. Test Connection fills it in when the server reports it." = "How many tokens the model accepts per request. Older turns are dropped to stay within it. Test Connection fills it in when the server reports it.";
+"Your messages, and the patient names, IDs and other columns of the local database the assistant finds, are sent to this endpoint. The chat asks before it first sends anything to an endpoint. Only https:// is accepted, or http:// for a server on this Mac (localhost). Use a server you run or trust. The API key is kept in the keychain." = "Your messages, and the patient names, IDs and other columns of the local database the assistant finds, are sent to this endpoint. The chat asks before it first sends anything to an endpoint. Only https:// is accepted, or http:// for a server on this Mac (localhost). Use a server you run or trust. The API key is kept in the keychain.";
+"No endpoint has your consent yet." = "No endpoint has your consent yet.";
+"You agreed to send data to: %@" = "You agreed to send data to: %@";
+"Withdraw Consent" = "Withdraw Consent";
+"Consent withdrawn. The chat asks again before it sends anything." = "Consent withdrawn. The chat asks again before it sends anything.";
+"Test Connection" = "Test Connection";
+"Connected. 1 model available." = "Connected. 1 model available.";
+"Connected. %ld models available." = "Connected. %ld models available.";
+"Connected. 1 model available; “%@” is not among them." = "Connected. 1 model available; “%@” is not among them.";
+"Connected. %ld models available; “%@” is not among them." = "Connected. %ld models available; “%@” is not among them.";
+"Context window: %ld tokens." = "Context window: %ld tokens.";
+"Cancel" = "Cancel";
+"Save" = "Save";

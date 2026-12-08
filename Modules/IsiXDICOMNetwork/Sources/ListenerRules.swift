@@ -175,14 +175,68 @@ public enum ListenerAcceptance {
 /// Where the listener sends what a C-MOVE asks for.
 public enum MoveDestinationRule {
 
-    /// The index of the node the move destination `title` names: the first
-    /// whose AE title is `title`, or, when none is, the first whose name is.
-    /// Titles and names are compared as Foundation strings compare them
-    /// (code unit by code unit).
-    public static func index(of title: String, aeTitles: [Any?], names: [Any?]) -> Int? {
+    /// The node a move destination names, and what it was told apart by.
+    public struct Choice: Equatable, Sendable {
+        /// The index of the node in the list.
+        public let index: Int
+        /// How many nodes have the move destination as their AE title; 0 when
+        /// none has and the node was found by its name.
+        public let nodesWithTitle: Int
+        /// The node is the one, among those with the title, at the address of
+        /// the peer that asked for the C-MOVE.
+        public let isAtPeerAddress: Bool
+
+        public init(index: Int, nodesWithTitle: Int, isAtPeerAddress: Bool) {
+            self.index = index
+            self.nodesWithTitle = nodesWithTitle
+            self.isAtPeerAddress = isAtPeerAddress
+        }
+
+        /// More than one node has the title: the AE title alone does not say
+        /// which node the peer meant.
+        public var isAmbiguous: Bool { nodesWithTitle > 1 }
+    }
+
+    /// The node the move destination `title` names. The node whose AE title is
+    /// `title`. When more than one has it, the first of them whose address
+    /// (`addresses`, a host name or a numeric address) is an address of
+    /// `peerAddress`, the peer that asked, or else the first of them: the
+    /// title alone left the choice arbitrary, and a peer that asks for a
+    /// C-MOVE to its own title is the usual case. When none has it, the first
+    /// node whose name is `title`. Titles and names are compared as Foundation
+    /// strings compare them (code unit by code unit). `resolve` gives the
+    /// numeric addresses of a host name; it is asked only when the title is
+    /// ambiguous.
+    public static func choice(of title: String, aeTitles: [Any?], names: [Any?], addresses: [String?],
+                              peerAddress: String?, resolve: (String) -> [String] = HostAddresses.resolve) -> Choice? {
         func equal(_ value: Any?) -> Bool { (value as? NSObject)?.isEqual(title as NSString) == true }
-        if let found = aeTitles.firstIndex(where: equal) { return found }
-        return names.firstIndex(where: equal)
+        let withTitle = aeTitles.indices.filter { equal(aeTitles[$0]) }
+        guard let first = withTitle.first else {
+            return names.firstIndex(where: equal).map { Choice(index: $0, nodesWithTitle: 0, isAtPeerAddress: false) }
+        }
+        guard withTitle.count > 1, let peerAddress else {
+            return Choice(index: first, nodesWithTitle: withTitle.count, isAtPeerAddress: false)
+        }
+        let peer = HostAddresses.numericAddresses(of: peerAddress, resolve: resolve)
+        let atPeer = peer.isEmpty ? nil : withTitle.first { index in
+            guard index < addresses.count, let address = addresses[index] else { return false }
+            return !HostAddresses.numericAddresses(of: address, resolve: resolve).isDisjoint(with: peer)
+        }
+        return Choice(index: atPeer ?? first, nodesWithTitle: withTitle.count, isAtPeerAddress: atPeer != nil)
+    }
+
+    /// What the log says of a move destination that more than one node has
+    /// as its AE title: how many have it, the address of the peer that asked,
+    /// and the node the C-MOVE goes to (its name, host and port). Nil when the
+    /// title is not ambiguous.
+    public static func ambiguityLogLine(title: String, choice: Choice, peerAddress: String?,
+                                        nodeName: String?, host: String, port: Int) -> String? {
+        guard choice.isAmbiguous else { return nil }
+        let peer = peerAddress.flatMap { $0.isEmpty ? nil : $0 } ?? "an unknown address"
+        let used = choice.isAtPeerAddress ? "sent to the node at that address"
+                                          : "no node with that title is at that address, sent to the first"
+        return "DICOM listener: C-MOVE destination \"\(title)\" is the AE title of \(choice.nodesWithTitle) nodes; "
+            + "the peer that asked is at \(peer); \(used): \"\(nodeName ?? "")\" \(host):\(port)"
     }
 }
 

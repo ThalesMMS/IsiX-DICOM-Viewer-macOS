@@ -31,8 +31,8 @@
       "consumer": "Release AppController bootstrap via HorosApplicationInstaller.moveToApplicationsFolderIfNecessary; independent database aliases",
       "files": {
         "Horos/Sources/HorosApplicationInstaller.swift": {
-          "size": 20580,
-          "sha256": "09feb6b76ebcdca689fd8676ea74f25a502a42cd1aafb85f95859843a3df658e"
+          "size": 22321,
+          "sha256": "0b2cdf5d212a1280fb62d34e8aa9f360b29109e082a2fa29c98d369e74cc59c9"
         },
         "Horos/Sources/HorosApplicationInstaller+Move.swift": {
           "size": 3727,
@@ -43,8 +43,8 @@
           "sha256": "c1b7aa685e57fd6d3f91cae34e209a3db6b9ab1ffede6cdf606330666c07b720"
         },
         "Modules/IsiXInstallation/Sources/ApplicationLocation.swift": {
-          "size": 4032,
-          "sha256": "8a9a42a299400f22e6d1782ea0ebbfe52dc1183c6602cf6b74b4813b88b5d381"
+          "size": 4390,
+          "sha256": "3d09d915d0e5fbee4a8a72e91562e83ad4aaeb839f9162ca3cc3b1e96cced83e"
         },
         "Modules/IsiXInstallation/Sources/DockTile.swift": {
           "size": 3662,
@@ -1197,24 +1197,27 @@
         "runtime",
         "resource"
       ],
-      "consumer": "Horos DICOMweb adapter selects DicomWebClient and DicomWebOIDC, with transitive DicomData; embedded client source removed",
+      "consumer": "Horos DICOMweb adapter selects DicomWebClient and DicomWebOIDC, and the mask layers select DicomSEG, with transitive DicomData, DicomCodecs and DicomObjects; embedded client source removed",
       "source_manifest": "Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
       "selected_pin": {
         "identity": "dicom-swift",
         "kind": "remoteSourceControl",
         "location": "https://github.com/ThalesMMS/DICOM-Swift.git",
         "state": {
-          "revision": "1fc34e5a20ad9bc09cdbe2a4e6ba5da09b95567b",
-          "version": "4.0.0"
+          "revision": "795b9e0998b0583ecc26a6dde10011a051621374",
+          "version": "4.1.1"
         }
       },
-      "public_tree": "235371446712b814eecd8994a7d59d3320b23bf6",
+      "public_tree": "43b0f00cdee2e59aaeabb45e5dde55908588669b",
       "direct_products": [
+        "DicomSEG",
         "DicomWebClient",
         "DicomWebOIDC"
       ],
       "transitive_products": [
-        "DicomData"
+        "DicomCodecs",
+        "DicomData",
+        "DicomObjects"
       ],
       "resolved_only_dependencies": [
         {
@@ -1237,7 +1240,7 @@
         }
       ],
       "resolved_only_scope": "swift-argument-parser and ZIPFoundation resolve in the consumer lock, but their products are not selected by the Horos target; resolution/download is distinct from runtime linkage",
-      "unselected_product_scope": "Optional public-package codec, UI, server and ZIP products are not selected by this dependency; native host libraries are separate selections",
+      "unselected_product_scope": "Optional public-package image codec (DicomJPEG, DicomJPEGLS, DicomJPEG2000, DicomJPEGXL), UI, server and ZIP products are not selected by this dependency; DicomCodecs, reached through DicomSEG, is the package's own Swift frame code (RLE and frame inspection) without native libraries; native host libraries are separate selections",
       "package_notice_files": {
         "Binaries/Splash/DICOM-Swift-LICENSE.txt": "LICENSE",
         "Binaries/Splash/ThirdParty/DICOMSwift/ThirdPartyNotices.txt": "ThirdPartyNotices.txt",
@@ -1266,7 +1269,7 @@
         },
         "Binaries/Splash/ThirdParty/DICOMSwift/DistributionProvenance.json": {
           "size": 74447,
-          "sha256": "3aa1e1e5cd12fb27fdaad3e59c8855c2975c35a3488cf676d11b9d0cdf0b6109"
+          "sha256": "7c4f9ad661eea94e4ab65fa3ef509aad7a88fdcfe69a54def828101a0d18d9e9"
         },
         "Binaries/Splash/ThirdParty/DICOMSwift/pydicom/LICENSE": {
           "size": 3140,
@@ -1286,7 +1289,7 @@
         },
         "Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved": {
           "size": 2337,
-          "sha256": "67846e72d21928e80f0dfebf8b1272f2d8bfd619565c34fa63611104fbd32fdd"
+          "sha256": "19c135f66d85d092d01fa7c0fc1dbd97a7b38ce408abfaf482571666b006cdb3"
         }
       }
     },

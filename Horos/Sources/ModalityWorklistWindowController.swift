@@ -27,9 +27,10 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
 
     private static var shared: ModalityWorklistWindowController?
 
-    /// Shows the window, made the first time, and asks its nodes.
+    /// Shows the window, made the first time with the graph of the process,
+    /// and asks its nodes.
     static func show() {
-        let controller = shared ?? ModalityWorklistWindowController()
+        let controller = shared ?? ModalityWorklistWindowController(processGraph: ProcessGraph.process)
         shared = controller
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
@@ -83,6 +84,8 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
     private var timer: Timer?
     private var timerInterval: TimeInterval?
     private var observers: [any NSObjectProtocol] = []
+    /// The database window a received study opens in, and the preferences.
+    private let processGraph: ProcessGraph
 
     private let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -98,7 +101,8 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
         return formatter
     }()
 
-    private init() {
+    private init(processGraph: ProcessGraph) {
+        self.processGraph = processGraph
         // Wide enough for the nine columns of the list, 996 points with their spacing, inside its margins.
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1030, height: 460),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -263,22 +267,28 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
             parts.append(String(format: NSLocalizedString("Updated at %@", comment: "Modality Worklist window, time of the last answer"),
                                 DateFormatter.localizedString(from: lastUpdate, dateStyle: .none, timeStyle: .medium)))
         }
-        for failure in answer.failures {
-            parts.append(String(format: NSLocalizedString("%1$@ did not answer: %2$@", comment: "Modality Worklist window, a node that failed, and why"),
-                                failure.node, failure.reason))
+        // A node that did not answer: the line gives the first sentence of
+        // why, what was found, and the tooltip the whole reason.
+        func failed(_ failure: ModalityWorklistAnswer.Failure, reason: String) -> String {
+            String(format: NSLocalizedString("%1$@ did not answer: %2$@", comment: "Modality Worklist window, a node that failed, and why"),
+                   failure.node, reason)
         }
-        showStatus(parts.joined(separator: "   "))
+        let line = parts + answer.failures.map { failed($0, reason: ModalityWorklistStatus.firstSentence(of: $0.reason)) }
+        let whole = parts + answer.failures.map { failed($0, reason: $0.reason) }
+        showStatus(line.joined(separator: "   "), toolTip: whole.joined(separator: "\n"))
     }
 
-    private func showStatus(_ text: String) {
+    /// `text` on the status line; `toolTip`, the whole of it, when the line
+    /// shortens something.
+    private func showStatus(_ text: String, toolTip: String? = nil) {
         status.stringValue = text
-        status.toolTip = text
+        status.toolTip = toolTip ?? text
     }
 
     /// The timer of the automatic refresh, as Settings > Locations sets it;
     /// none while the window is closed.
     private func scheduleTimer() {
-        let stored = PreferencesSource.process.preferences[NetworkPreferences.modalityWorklistRefreshMinutes]
+        let stored = processGraph.preferences[NetworkPreferences.modalityWorklistRefreshMinutes]
         let interval = (window?.isVisible ?? false) ? ModalityWorklistRefresh.interval(fromStored: stored) : nil
         guard interval != timerInterval || (interval != nil && timer == nil) else { return }
         timer?.invalidate()
@@ -337,7 +347,7 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
             updateMatches()
             return
         }
-        let browser = ProcessGraph.process.currentBrowser
+        let browser = processGraph.currentBrowser
         browser?.lastStudyNotOpenedReason = nil
         if browser?.display(study, object: study, command: "Open") != true {
             NSSound.beep()

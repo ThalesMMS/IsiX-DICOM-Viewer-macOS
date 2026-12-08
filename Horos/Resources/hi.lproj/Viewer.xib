@@ -377,7 +377,7 @@
                                         <action selector="setROITool:" target="-2" id="2004"/>
                                     </connections>
                                 </menuItem>
-                                <menuItem title="गतिशील कोण" tag="27" id="2003">
+                                <menuItem title="कोब का कोण" tag="27" id="2003">
                                     <modifierMask key="keyEquivalentModifierMask"/>
                                     <connections>
                                         <action selector="setROITool:" target="-2" id="2005"/>
@@ -1416,9 +1416,9 @@
                         <menu key="menu" title="अन्य दृश्य" id="1054">
                             <items>
                                 <menuItem title="खाली" id="1057"/>
-                                <menuItem title="अपठित ग" tag="1" id="1056"/>
-                                <menuItem title="की समीक्षा" tag="2" id="1055"/>
-                                <menuItem title="तय" tag="3" id="1058"/>
+                                <menuItem title="अपठित" tag="1" id="1056"/>
+                                <menuItem title="समीक्षित" tag="2" id="1055"/>
+                                <menuItem title="श्रुतलेखित" tag="3" id="1058"/>
                                 <menuItem title="मान्य" tag="4" id="2535"/>
                             </items>
                         </menu>

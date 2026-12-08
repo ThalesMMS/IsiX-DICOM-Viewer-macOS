@@ -45,16 +45,22 @@ import Testing
         """
         let newer = Failure(linkError(reason))
         #expect(newer.missesKitSymbol)
-        let shown = newer.version1Reason(description: "The bundle “PIRADS” couldn’t be loaded.")
-        #expect(shown.hasPrefix("The plugin was made with a newer plugin SDK than this application has. Update the application"))
-        #expect(shown.hasSuffix("(Symbol not found: _$s13IsiXPluginKit0A8XCommandV9PlacementO6reportyA2EmFWC)"))
+        // The sentence is the caller's, in the user's language: what dyld missed goes where it says.
+        let sentence = "O plugin foi feito com um SDK mais novo. (%@)"
+        let shown = newer.version1Reason(description: "The bundle “PIRADS” couldn’t be loaded.", newerKitFormat: sentence)
+        #expect(shown == "O plugin foi feito com um SDK mais novo. (Symbol not found: _$s13IsiXPluginKit0A8XCommandV9PlacementO6reportyA2EmFWC)")
+        // Without what dyld said, the error's own sentence stands in for it; a percent sign in either is text.
+        let silent = Failure(domain: NSCocoaErrorDomain, code: NSExecutableLinkError,
+                             dyldReason: "dlopen(/P/A.isixplugin/Contents/MacOS/A, 0x0109): symbol not found in flat namespace '_100%IsiXPluginKit'")
+        #expect(silent.missesKitSymbol)
+        #expect(silent.version1Reason(description: "unused", newerKitFormat: "(%@)") == "(symbol not found in flat namespace '_100%IsiXPluginKit')")
 
         let other = Failure(linkError("dlopen(/Plugins/A.isixplugin/Contents/MacOS/A, 0x0109): Library not loaded: @rpath/Missing.framework/Missing"))
         #expect(!other.missesKitSymbol)
-        #expect(other.version1Reason(description: "The bundle couldn’t be loaded.")
+        #expect(other.version1Reason(description: "The bundle couldn’t be loaded.", newerKitFormat: sentence)
                 == "The bundle couldn’t be loaded. Library not loaded: @rpath/Missing.framework/Missing")
         let plain = Failure(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError, dyldReason: nil)
-        #expect(plain.version1Reason(description: "The file is missing.") == "The file is missing.")
+        #expect(plain.version1Reason(description: "The file is missing.", newerKitFormat: sentence) == "The file is missing.")
     }
 
     // A two-level namespace import: the symbol, then the lines naming the

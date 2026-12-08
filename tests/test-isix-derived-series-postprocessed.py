@@ -31,6 +31,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+import isix_modules  # noqa: E402
+
 ADAPTER = ROOT / 'Horos/Sources/IsiXViewerAdapter.swift'
 KIT = sorted((ROOT / 'IsiXPluginKit/Sources').glob('*.swift'))
 
@@ -149,6 +152,12 @@ DOUBLE = r'''
 '''
 
 STUBS = '''
+// What the app's ROI holds of its identity; no ROI is made in this harness.
+extension ROI {
+    var persistentID: UUID? { get { nil } set {} }
+    var ratioLink: ROIRatioLink { .none }
+}
+
 // The backend's other requirements, which openDerivedSeries does not use.
 extension IsiXViewerAdapter {
     private static var absent: IsiXPluginError { .hostFailure("Not in the harness.") }
@@ -243,12 +252,13 @@ with tempfile.TemporaryDirectory(prefix='horos-derived-series-') as tmp:
     folder = Path(tmp)
     (folder / 'Harness.h').write_text(HEADER)
     (folder / 'Double.m').write_text(DOUBLE)
-    (folder / 'Harness.swift').write_text('import AppKit\n\n' + identities + '\n' + head + opening + '}\n' + STUBS + MAIN)
+    (folder / 'Harness.swift').write_text('import AppKit\nimport IsiXROI\n\n' + identities + '\n' + head + opening + '}\n' + STUBS + MAIN)
     target = ['-target', 'arm64-apple-macos15.0']
     subprocess.run(['xcrun', 'clang', '-c', '-fno-objc-arc', *target, '-I', str(folder), str(folder / 'Double.m'),
                     '-o', str(folder / 'Double.o')], check=True)
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-swift-version', '6', '-module-name', 'DerivedSeriesHarness', *target,
                     '-import-objc-header', str(folder / 'Harness.h'), *map(str, KIT), str(folder / 'Harness.swift'),
+                    *isix_modules.module_flags('IsiXROI', folder / 'modules', extra=target),
                     str(folder / 'Double.o'), '-framework', 'AppKit', '-o', str(folder / 'harness')], check=True)
     result = subprocess.run([str(folder / 'harness')], capture_output=True, text=True, timeout=60)
     sys.stdout.write(result.stdout)

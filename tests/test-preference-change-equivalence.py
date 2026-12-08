@@ -246,6 +246,11 @@ enum ROILabelContrast {
     static let backgroundOpacityKey = ViewerPreferences.roiLabelBackgroundOpacity.name
 }
 enum PreviousStudyMark { static let defaultsKey = ViewerPreferences.showPreviousExamLabel.name }
+// What a previous exam is compared with and the colours of a window alone on
+// screen, settings made after the reference: no change here writes them.
+enum ViewerStudyColouring {
+    static func previousStudySettingsChanged(among viewers: [ViewerController]) { record("viewers previousStudySettingsChanged") }
+}
 enum XMLRPCServerAccess { static let httpsKey = NetworkPreferences.xmlrpcServerHTTPS.name }
 let OsirixCanActivateDefaultDatabaseOnlyDefaultsKey = "addNewIncomingFilesToDefaultDBOnly"
 

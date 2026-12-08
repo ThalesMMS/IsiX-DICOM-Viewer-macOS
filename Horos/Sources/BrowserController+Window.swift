@@ -177,7 +177,7 @@ extension BrowserController {
                                  raised.description, raised.printStackTrace() ?? "")
             HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""), message: message,
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            exit(0)
+            ApplicationLifecycle.abandonLaunch()
         }
 
         wait?.close()
@@ -346,8 +346,8 @@ extension BrowserController {
 
         initContextualMenus()
 
-        // opens a port for interapplication communication
-        BrowserController.horos_registerLegacyDistributedBrowser(self)
+        // opens a port for interapplication communication, in the channels whose sandbox allows it
+        if DistributionChannel.opensDistributedObjectsPort { BrowserController.horos_registerLegacyDistributedBrowser(self) }
         // start timer for monitoring incoming logs on main thread
         _ = LogManager.currentLogManager()
 

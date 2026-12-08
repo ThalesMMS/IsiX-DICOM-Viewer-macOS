@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 import IsiXPreferences
 
 /// Window with only a toolbar
@@ -106,10 +107,30 @@ public final class ToolBarNSWindow: NSPanel {
 
     public override func orderBack(_ sender: Any?) {
         let v = self.toolbar?.delegate as? ViewerController
+        let viewerScreen = v?.window?.screen
 
-        if v?.window?.isVisible == true {
+        // The one way the panel comes on screen, whatever asked for it: the
+        // front viewer of a screen, a tiling, a window back from the Dock,
+        // another desktop in view, a display that changed.
+        let step = DetachedToolbarPanelPlacement.step(viewerVisible: v?.window?.isVisible == true,
+                                                      viewerOnActiveSpace: v?.window?.isOnActiveSpace == true,
+                                                      viewerHasScreen: viewerScreen != nil,
+                                                      panelVisible: isVisible, panelOnActiveSpace: isOnActiveSpace,
+                                                      panelOnViewerScreen: self.screen == viewerScreen)
+        if step != .leaveAsItIs {
+            // Placed on its viewer's screen before it comes on screen. A new
+            // panel has no place yet, and the panel of a viewer that changed
+            // screens has its place on the screen it left: ordered in there
+            // and then placed, it was carried from one display to the other
+            // while visible. A panel that shows on another display or another
+            // desktop than its viewer is taken out before it is placed, for
+            // the same reason.
+            if step == .takeOutThenOrderIn {
+                orderOutLeavingFrontViewer()
+            }
+            v?.toolbarPanel?.frameOnViewerScreen()
             super.orderBack(self)
-            v?.toolbarPanel?.applicationDidChangeScreenParameters(nil)
+            v?.toolbarPanel?.frameOnViewerScreen()
             self.order(.above, relativeTo: v?.window?.windowNumber ?? 0)
             hideOtherToolbarsOfScreen()
         }

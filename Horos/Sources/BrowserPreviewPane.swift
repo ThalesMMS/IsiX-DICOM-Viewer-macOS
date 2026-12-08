@@ -89,10 +89,27 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         self.preferences = preferences
     }
 
-    /// Whether the browser's database is not a local one: frames are then
-    /// decoded as Bonjour frames.
+    /// The database of the row whose thumbnails are shown, when it is not the
+    /// browser's: a search across the local databases lists studies of the
+    /// others. The study list keeps it open while it lists them.
+    private weak var thumbnailsOrigin: DicomDatabase?
+
+    /// Saves the database of the row shown when it is not the browser's and
+    /// holds changes: the thumbnails stored with its series, or forgotten to
+    /// be made anew. The window saves the database it shows, when it closes
+    /// and when the application quits; another one was saved only when it
+    /// closed, and what it held was lost by quitting first. A row of the
+    /// browser's database costs the test of the origin.
+    private func saveThumbnailsOrigin() {
+        guard let origin = thumbnailsOrigin, origin.managedObjectContext?.hasChanges == true else { return }
+        _ = origin.save(nil)
+    }
+
+    /// Whether the database of the thumbnails, the browser's or the one of
+    /// the row shown, is not a local one: frames are then decoded as Bonjour
+    /// frames.
     private var isRemote: Bool {
-        !(browser.database?.isLocal() ?? false)
+        !((thumbnailsOrigin ?? browser.database)?.isLocal() ?? false)
     }
 
     // MARK: - The window of the preview
@@ -731,6 +748,8 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         }) {
             BrowserObjC.log(raised, stack: true, "-[BrowserController matrixDisplayIcons:]")
         }
+        // The thumbnails just shown may have been stored with their series.
+        saveThumbnailsOrigin()
     }
 
     /// Lays the matrix out for its width: as many columns as fit, the rows
@@ -775,13 +794,18 @@ private func selectedCell(of sender: Any?) -> NSCell? {
     }
 
     /// Forgets the thumbnails stored for the selected studies and series, and
-    /// shows the matrix again, which makes them anew.
+    /// shows the matrix again, which makes them anew. The rows a search
+    /// brought from other local databases are forgotten in their databases,
+    /// which are saved as the browser's is: the thumbnails are made anew from
+    /// what is stored, and an unsaved database still stored the former ones.
     func rebuildThumbnails() {
         if let raised = HorosObjCException.caught({
             let outline = self.browser.horos_databaseOutline
+            var selected: [Any] = []
             if (outline?.selectedRow ?? 0) >= 0 {
                 for row in outline?.selectedRowIndexes ?? [] {
                     let item = outline?.item(atRow: row)
+                    if let item { selected.append(item) }
                     if isRowType(item, "Study") {
                         for case let series as DicomSeries in self.browser.childrenArray(item) ?? [] { series.thumbnail = nil }
                     }
@@ -791,6 +815,10 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                 }
             }
             _ = self.browser.database?.save(nil)
+            let shown = self.browser.horos_databaseIvar
+            for origin in FederatedListOrigins.kept(rows: selected, origin: { FederatedStudySearch.origin(of: $0, besides: shown) }) {
+                _ = origin.save(nil)
+            }
         }) {
             BrowserObjC.log(raised, stack: true, "-[BrowserController rebuildThumbnails:]")
         }
@@ -805,6 +833,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
     /// nothing selected after it, left its placeholders in the matrix, each
     /// still retrieving its series at a click.
     func showNoThumbnails() {
+        thumbnailsOrigin = nil
         browser.horos_matrixViewArray = []
         browser.horosPrepareExcludedSeries(of: nil)
         matrixInit(0)
@@ -820,7 +849,15 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         var imageLevel = false
         let matrix = browser.horos_oMatrix
 
-        N2ManagedObjectContextPerformAndWait(browser.database?.managedObjectContext) {
+        // A row a search brought from another local database is read in that
+        // database, and its thumbnails are made there: the identifiers of its
+        // images name nothing in the database shown, where the load ended at
+        // the first one with nothing made, the cells left on "loading..." and
+        // the preview empty.
+        let origin = FederatedStudySearch.origin(of: item, besides: browser.horos_databaseIvar)
+        thumbnailsOrigin = origin
+
+        N2ManagedObjectContextPerformAndWait((origin ?? browser.database)?.managedObjectContext) {
             if let raised = HorosObjCException.caught({
                 self.disableAnimation(self.browser.horos_animationSlider)
 
@@ -871,7 +908,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
             browser.horos_matrixLoadIconsThread = nil
 
             let request = ThumbnailRequest(objectIDs: files.compactMap { ($0 as? NSManagedObject)?.objectID },
-                                           imageLevel: imageLevel, database: browser.horos_databaseIvar,
+                                           imageLevel: imageLevel, database: origin ?? browser.horos_databaseIvar,
                                            list: browser.horos_previewPix, generation: browser.horos_previewPixGeneration,
                                            notFound: browser.horos_notFoundImage ?? NSImage(), browser: browser)
             if onLoader {

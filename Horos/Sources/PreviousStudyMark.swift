@@ -11,15 +11,25 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXImaging
 import IsiXPreferences
 
-/// "Previous" at the bottom of a 2D viewer whose study is older than
-/// another study of the same patient open in a 2D viewer, so that the older
-/// exam is never read as the current one.
+/// "Previous" at the bottom of a 2D viewer that shows a previous exam of its
+/// patient, so that the older exam is never read as the current one.
 ///
-/// Studies are compared by calendar day: two studies of the same day are not
-/// previous to each other. A study without a date, or without a patient to
-/// compare, is never marked.
+/// Which studies are previous exams is PreviousStudyRule's (IsiXImaging): a
+/// study older than the newest one of the same patient, in the database the
+/// study is in or among the studies open in 2D viewers, as the Viewers pane
+/// has it. Studies are compared by calendar day: two studies of the same day
+/// are not previous to each other. A study without a date, or without a
+/// patient to compare, is never marked.
+///
+/// The mark is recorded here for each displayed viewer. What a window draws
+/// goes by WindowFrameRule (IsiXImaging) over that mark: the label
+/// (`SeriesListPresenter.showsPreviousStudy(in:)`), and the colours of the
+/// study the window stands for (`SeriesListPresenter.windowStudy(of:)`), which
+/// a window alone on screen has for a previous exam only when the Viewers pane
+/// asks for them.
 @MainActor
 @objc(HorosPreviousStudyMark)
 public final class PreviousStudyMark: NSObject {
@@ -29,37 +39,33 @@ public final class PreviousStudyMark: NSObject {
 
     @objc public static var isEnabled: Bool { PreferencesSource.process.preferences[ViewerPreferences.showPreviousExamLabel] }
 
+    /// What a study is compared with to be a previous exam, as the Viewers
+    /// pane has it: the newest study of the patient in the database unless
+    /// the open windows were chosen.
+    static var reference: PreviousStudyRule.Reference {
+        PreviousStudyRule.Reference(stored: PreferencesSource.process.preferences[ViewerPreferences.previousExamReference])
+    }
+
+    /// Whether a window alone on screen that shows a previous exam has that
+    /// study's frame and fill: the Viewers pane's check, off by default.
+    static var coloursLoneWindow: Bool {
+        PreferencesSource.process.preferences[ViewerPreferences.previousExamColoursLoneWindow]
+    }
+
     private static let previousViewers = NSHashTable<AnyObject>.weakObjects()
     private static var box: AnnotationBox?
     private static var boxTitle = ""
 
     /// The indices of the entries older than the newest entry of their patient.
     /// `patients` and `dates` are parallel; a date is an `NSDate` or `NSNull`.
+    /// The entries are compared with each other only, as the studies open in
+    /// 2D viewers are when they are the reference.
     @objc(previousIndicesForPatients:dates:)
     public nonisolated static func previousIndices(patients: [String], dates: [Any]) -> IndexSet {
-        let calendar = Calendar(identifier: .gregorian)
-        func patient(_ index: Int) -> String? {
-            let value = patients[index].trimmingCharacters(in: .whitespaces)
-            guard !value.isEmpty, value != "0" else { return nil }
-            return value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        let studies = patients.enumerated().map { index, patient in
+            PreviousStudyRule.OpenStudy(patient: patient, date: index < dates.count ? dates[index] as? Date : nil)
         }
-        func day(_ index: Int) -> Date? {
-            guard index < dates.count, let date = dates[index] as? Date else { return nil }
-            return calendar.startOfDay(for: date)
-        }
-        var newest: [String: Date] = [:]
-        for index in patients.indices {
-            guard let key = patient(index), let date = day(index) else { continue }
-            // Not `>=`: between two dates it is a Foundation symbol only macOS 27.2 has.
-            if let known = newest[key], !(known < date) { continue }
-            newest[key] = date
-        }
-        var previous = IndexSet()
-        for index in patients.indices {
-            guard let key = patient(index), let date = day(index), let latest = newest[key] else { continue }
-            if date < latest { previous.insert(index) }
-        }
-        return previous
+        return PreviousStudyRule.previousIndices(among: studies, reference: .openWindows)
     }
 
     /// Records which of the displayed viewers show a previous exam.

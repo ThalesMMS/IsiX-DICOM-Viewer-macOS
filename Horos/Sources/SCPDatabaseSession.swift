@@ -136,6 +136,11 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
                      status: UInt16) {
         NotificationCenter.default.post(name: Notification.Name("HorosDICOMStoreCompleted"), object: nil, userInfo: [
             "uid": sopInstanceUID, "study": studyInstanceUID, "series": seriesInstanceUID, "status": NSNumber(value: status)])
+        // A viewer that shows this study gets the instance without waiting for
+        // the importer's timer.
+        if status == 0 {
+            DatabaseIngest.process.instanceQueued(ofStudy: studyInstanceUID)
+        }
     }
 
     /// One network log entry per association: what it received, and from whom.

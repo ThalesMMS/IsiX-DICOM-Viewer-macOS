@@ -77,7 +77,10 @@ import IsiXStorage
                 }
                 break waiting
             case .wait:
-                continue
+                // A modal session returns at once when there is no event:
+                // without a pause the wait would take a whole core for as
+                // long as ten minutes.
+                Thread.sleep(forTimeInterval: 0.02)
             }
         }
         NSApp.endModalSession(session)
@@ -108,6 +111,11 @@ import IsiXStorage
     /// Whether the launch has ended, which `LaunchEnd` keeps with what waits for it.
     var launchFinished: Bool { LaunchEnd.reached }
     private(set) var quitting = false
+    /// Whether the application opens again as soon as the quit under way has
+    /// ended: a copy just moved to Applications, a restart for a setting, an
+    /// update. The copy that opens does so on the same database and imports
+    /// what waits in the incoming folder, which any other quit puts in the Trash.
+    private var reopensAtOnce = false
     /// The stops before the process exits, the same for every orderly end.
     private lazy var quit = makeQuit()
     /// Whether the system is ending the session, which a quit asked for then
@@ -145,11 +153,6 @@ import IsiXStorage
         Once.initialized = true
 
         srandom(UInt32(truncatingIfNeeded: time(nil)))
-
-        if AppController.hasMacOSXElCapitan() == false {
-            _ = HorosAlertPanel.runCritical(title: NSLocalizedString("macOS", comment: ""), message: NSLocalizedString("This application requires macOS 10.11 or higher. Please upgrade your operating system.", comment: ""), defaultButton: NSLocalizedString("Quit", comment: ""), alternateButton: nil, otherButton: nil)
-            exit(0)
-        }
 
         logMachine()
         ApplicationPreferencesSetup.adoptLayoutDebugging()
@@ -460,6 +463,8 @@ import IsiXStorage
         SyntheticDWICommand.install(in: processGraph.applicationMenus.exportMenu())
         BrowserController.installAutomaticCleanupPreviewMenu()
         BrowserController.installSurgicalProcedureImportMenu()
+        DatabaseStudyCommands.installMenuItem()
+        ViewerMasksCommands.installMenuItems()
 
         // The progress of the running activities on the Dock icon.
         DockProgress.shared.start()
@@ -501,14 +506,18 @@ import IsiXStorage
 
         ROI.loadDefaultSettings()
 
+        // The offer to move to Applications is not made over an import, and a
+        // move that was accepted ends this copy as the Quit command does: an
+        // import may begin while the offer is on screen.
+        HorosApplicationInstaller.importsUnderWay = { IncomingImportGate.shared.isImporting }
+        HorosApplicationInstaller.awaitImports = { [unowned self] in self.waitForImportsBeforeTheMove() }
+        HorosApplicationInstaller.resumeImports = { [unowned self] in
+            if self.quit.phase == .idle { IncomingImportGate.shared.reopen() }
+        }
+        HorosApplicationInstaller.leave = { [unowned self] in self.leaveForTheCopyInApplications() }
         #if !DEBUG
         HorosApplicationInstaller.moveToApplicationsFolderIfNecessary()
         #endif
-
-        if AppController.hasMacOSXElCapitan() == false {
-            _ = HorosAlertPanel.runCritical(title: NSLocalizedString("macOS Version", comment: ""), message: NSLocalizedString("IsiX DICOM Viewer requires macOS 10.11 or higher. Please update your OS: Apple Menu - Software Update...", comment: ""), defaultButton: NSLocalizedString("Quit", comment: ""), alternateButton: nil, otherButton: nil)
-            exit(0)
-        }
 
         if preferences[ApplicationPreferences.syncsPreferencesFromURL] {
             // A plain http: address is refused where the list is read, and said so.
@@ -627,7 +636,82 @@ import IsiXStorage
         return ApplicationRestart(
             agree: agree,
             reopen: { try HorosNativeInstallOperations().relaunch(Bundle.main.bundleURL, diskImage: nil, arguments: arguments) },
-            quit: { self.finishTermination(sender) }).run()
+            quit: { self.finishTerminationToReopen(sender) }).run()
+    }
+
+    /// The rest of quitting for an application that opens again as soon as
+    /// this process has ended, the reopening being scheduled already: what
+    /// waits in the incoming folder is left where it is, for the copy that
+    /// opens to import. In the Trash, where any other quit puts it, nothing
+    /// would bring it back to a database that is closed for a moment only.
+    func finishTerminationToReopen(_ sender: Any?) {
+        reopensAtOnce = true
+        finishTermination(sender)
+        // Back here, AppKit did not terminate.
+        reopensAtOnce = false
+    }
+
+    /// Waits for the imports under way once the move to Applications is
+    /// accepted, with a notice of the wait, and closes their gate at the
+    /// moment it is empty: none is cut short, and none begins behind the move
+    /// and the exit that follows it.
+    ///
+    /// The offer is not made over an import, but one may begin while it is on
+    /// screen. This runs before the move touches this copy: the notice comes
+    /// from a nib of its bundle, which is in the Trash once the move is done.
+    /// The wait serves the main run loop, which the imports need to go on.
+    private func waitForImportsBeforeTheMove() {
+        let gate = IncomingImportGate.shared
+        if gate.stopWhenIdle() { return }
+        let notice = WaitRendering(NSLocalizedString("Waiting for the import to finish before reopening from Applications...", comment: "Shown after the move to the Applications folder was accepted, while files are still being imported"))
+        notice?.showWindow(nil)
+        let session = notice?.window.map { NSApp.beginModalSession(for: $0) }
+        while !gate.stopWhenIdle() {
+            if let session {
+                _ = NSApp.runModalSession(session)
+                Thread.sleep(forTimeInterval: 0.02)
+            } else {
+                // No window to show: the imports are served all the same.
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+            }
+        }
+        if let session { NSApp.endModalSession(session) }
+        notice?.close()
+    }
+
+    /// Ends this copy once the one in Applications is ready to open, which it
+    /// does when this process has ended.
+    ///
+    /// The gate of the imports was closed, empty, before the move, and stays
+    /// closed through the quit: nothing is waited for here, and nothing here
+    /// is built from the bundle of this copy, which the move may have put in
+    /// the Trash.
+    private func leaveForTheCopyInApplications() {
+        let gate = IncomingImportGate.shared
+        if !gate.stopWhenIdle() {
+            NSLog("******** an import began behind the move to Applications: waiting for it without a notice")
+            while !gate.stopWhenIdle() {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+            }
+        }
+        finishTerminationToReopen(nil)
+        // Back here, AppKit did not terminate. The copy in Applications
+        // opens when this one ends, whenever that is; until then this one
+        // imports again, unless a quit of its own is under way.
+        if quit.phase == .idle { gate.reopen() }
+        NSLog("******** the application moved to Applications and could not quit: a quit is under way or a modal window is open")
+    }
+
+    /// Ends the process for a launch that cannot go on, once the database is
+    /// open: the listener and an import of the incoming folder may be running
+    /// by then, an alert having served the main run loop, and `exit()` would
+    /// destroy the static objects of the DICOM library under them. Nothing of
+    /// this launch is worth an orderly quit, which would also put what waits
+    /// in the incoming folder in the Trash: the process ends at once, without
+    /// running static destructors, and the next launch finds the folder as it was.
+    static func abandonLaunch() -> Never {
+        PreferencesSource.process.processGraph.preferences.synchronize()
+        _exit(0)
     }
 
     /// The rest of quitting, once the browser has agreed to it: AppKit asks
@@ -758,7 +842,7 @@ import IsiXStorage
         let database = processGraph.activeLocalDatabase
         ApplicationLifecycle.empty(database?.dumpDirPath(), named: "dumpDirectory")
 
-        let keepsIncoming = preferences[DatabasePreferences.keepsIncomingFolderFiles]
+        let keepsIncoming = preferences[DatabasePreferences.keepsIncomingFolderFiles] || reopensAtOnce
         if !keepsIncoming {
             ApplicationLifecycle.empty(database?.tempDirPath(), named: "tempDirectory")
             ApplicationLifecycle.empty(database?.decompressionDirPath(), named: "decompressionDirectory")

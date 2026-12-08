@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 
 //static int MacOSVersion109orHigher = -1;
 
@@ -134,14 +135,45 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
         }
     }
 
+    /// The screens changed, the toolbar's items changed, or the panel is new:
+    /// nothing asked the panel on screen, and its frame may have to follow.
     @objc(applicationDidChangeScreenParameters:)
     public func applicationDidChangeScreenParameters(_ aNotification: Notification?) {
+        let panel = self.window
+        let viewerScreen = viewer?.window?.screen
+        switch DetachedToolbarPanelPlacement.framing(viewerHasScreen: viewerScreen != nil, panelVisible: panel?.isVisible == true,
+                                                     panelOnViewerScreen: panel?.screen == viewerScreen) {
+        case .keepFrame:
+            break
+        case .setFrame:
+            frameOnViewerScreen()
+        case .takeOut:
+            // On screen, and its viewer is now on another display: the panel
+            // is not carried there while it shows. It leaves the display its
+            // viewer left, and the front viewer of each screen is asked for
+            // its panel, the way every panel comes on screen: this one is
+            // given its frame there, while it is out, if its viewer is one
+            // of them.
+            if !(panel?.toolbar?.customizationPaletteIsRunning ?? false) {
+                panel?.orderOut(self)
+                ToolbarPanelController.checkForValidToolbar()
+            }
+        }
+    }
+
+    /// Gives the panel its frame: a strip along the top of the area its
+    /// viewer's screen may hold the windows on. A viewer whose window is on no
+    /// screen has no such area, and the panel keeps the frame it has: framed
+    /// from no screen, it was a strip of no width at the origin of the main
+    /// screen. Only the panel's own -orderBack: and the method above call
+    /// this; they decide whether the panel may be framed as it is.
+    func frameOnViewerScreen() {
         // Confined to the area this screen may hold Horos windows on, for the same
         // reason as the thumbnails list: a strip across the whole display would cross
         // whatever the reserved part is for.
-        let thisScreen = viewer?.window?.screen
-        if let thisScreen, let place = NSScreen.screens.firstIndex(of: thisScreen) { screen = place }
-        let screenRect = TilingArea.rect(for: thisScreen, visibleFrame: thisScreen?.visibleFrame ?? NSZeroRect)
+        guard let thisScreen = viewer?.window?.screen else { return }
+        if let place = NSScreen.screens.firstIndex(of: thisScreen) { screen = place }
+        let screenRect = TilingArea.rect(for: thisScreen, visibleFrame: thisScreen.visibleFrame)
 
         var dstframe = NSZeroRect
         dstframe.size.height = CGFloat(self.fixedHeight())
@@ -152,6 +184,14 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
         if !NSEqualRects(dstframe, self.window?.frame ?? NSZeroRect) {
             self.window?.setFrame(dstframe, display: true)
         }
+    }
+
+    /// Another desktop came into view: a panel is left as it is while its
+    /// viewer's desktop is out of view, so the viewers of the desktop now in
+    /// view get theirs.
+    @objc(activeSpaceDidChange:)
+    public func activeSpaceDidChange(_ aNotification: Notification?) {
+        ToolbarPanelController.checkForValidToolbar()
     }
 
     @objc(toolbarDidChange:)
@@ -193,6 +233,7 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
         NotificationCenter.default.addObserver(self, selector: #selector(toolbarDidChange(_:)), name: NSToolbar.didRemoveItemNotification, object: toolbar)
         NotificationCenter.default.addObserver(self, selector: #selector(toolbarDidChange(_:)), name: NSToolbar.willAddItemNotification, object: toolbar)
         NotificationCenter.default.addObserver(self, selector: #selector(windowDidEndSheet(_:)), name: NSWindow.didEndSheetNotification, object: self.window)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(activeSpaceDidChange(_:)), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
 
         self.window?.safelySetMovable(false)
         self.window?.showsToolbarButton = false
@@ -213,6 +254,7 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     @objc(windowDidBecomeKey:)

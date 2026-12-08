@@ -153,10 +153,12 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
         var reloads = 0
     }
 
-    /// Guards `entries` and `lastImportNudge`.
+    /// Guards `entries`, `lastImportNudge` and `lastShownStudyChecks`.
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     private var lastImportNudge: TimeInterval = 0
+    /// When the main thread was last asked whether a viewer shows each study.
+    private var lastShownStudyChecks: [String: TimeInterval] = [:]
 
     private static func key(_ study: String, _ series: String) -> String { study + "|" + series }
 
@@ -340,6 +342,22 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
         let live = entries.contains { $0.key.hasPrefix(studyUID + "|") && $0.value.finishedAt == nil }
         guard live, now - lastImportNudge >= 0.5 else { return false }
         lastImportNudge = now
+        return true
+    }
+
+    /// An instance arrived for a study no item waits for: a retrieve asked by a
+    /// link or by the plain Retrieve command, or a peer sending on its own. A
+    /// viewer may show that study all the same, which only the main thread can
+    /// tell. True when it is time to ask there: at most twice a second for each
+    /// study, so a burst of arrivals asks once, and a study arriving in the
+    /// background does not take the turn of the one on screen.
+    @objc(shownStudyCheckWantedForStudyUID:at:)
+    public func shownStudyCheckWanted(studyUID: String, at now: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if let last = lastShownStudyChecks[studyUID], now - last < 0.5 { return false }
+        // Studies that stopped arriving are forgotten, so the list stays short.
+        lastShownStudyChecks = lastShownStudyChecks.filter { now - $0.value < 60 }
+        lastShownStudyChecks[studyUID] = now
         return true
     }
 

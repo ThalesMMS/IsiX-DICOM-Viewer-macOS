@@ -64,6 +64,13 @@ MARK = '+ (NSMutableArray*) getDisplayed2DViewers'
 # now told apart by study, number and active window
 # (tests/test-series-list-identification.py), and these records are left out.
 GONE = re.compile(r'(colorForViewer|releaseViewer) ')
+# What the Objective-C did and the application does another way: the toolbar
+# panel of a window that came back from the Dock was ordered front directly,
+# where it had last been placed. It comes in by the panel's own -orderBack:,
+# the one way a panel is placed on its viewer's screen and desktop before it
+# shows (tests/test-toolbar-panel-active-appearance.py). The reference's
+# record is read as that one; nothing else orders the panel front.
+CHANGED = {'toolbarPanel.window orderFront': 'toolbarPanel.window orderBack'}
 
 SWIFT_FILES = ['ViewerController+%s.swift' % name for name in
                ('ViewerRegistry', 'WindowsState', 'WindowLifecycle', 'WindowLayout', 'FullScreen')]
@@ -1823,6 +1830,10 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-windows-') as tmp:
             for label, text in results.items():
                 (args.dump / ('%s-%s.txt' % (scenario, label))).write_text(text)
         expected, got = ([line for line in results[side].splitlines() if not GONE.match(line)] for side in ('reference', 'current'))
+        expected = [CHANGED.get(line, line) for line in expected]
+        # The title no longer ends in the blank padding the Objective-C left
+        # where the loading percentage would go; a title is compared without it.
+        expected = [line.rstrip(' ') if ' title ' in line else line for line in expected]
         if expected == got:
             print('%s: %d records identical (%s against the Objective-C of %s)' % (scenario, len(expected), current_label, reference))
         else:

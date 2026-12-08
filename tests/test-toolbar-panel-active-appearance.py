@@ -17,6 +17,10 @@ Checked in the sources:
   on screen when another viewer came to the front by the Window menu or a
   click in its image, above that viewer's own toolbar, and what showed was the
   inactive toolbar of the viewer before it.
+- the panel comes on screen one way, -orderBack: of its window: placed on its
+  viewer's screen while it is out, then ordered in; a window back from the
+  Dock uses it too; and only frameOnViewerScreen() gives the panel a frame,
+  none while its viewer is on no screen.
 
 `<git revision>` as an optional argument reads the sources from that revision:
 that is the negative control.
@@ -82,6 +86,55 @@ if 'hideOtherToolbarsOfScreen()' not in back:
     failures.append('the panel ordered in for the front viewer leaves the other viewers\' panels on screen')
 elif back.index('hideOtherToolbarsOfScreen()') < back.index('self.order(.above'):
     failures.append('the other panels are ordered out before this one is in place')
+# The panel is placed on its viewer's screen before it comes on screen, and
+# comes on the desktop its viewer is on. The rule is the module's
+# (DetachedToolbarPanelPlacement, with its own tests); what is checked here is
+# that the panel reads its viewer and itself into it and does the steps in order.
+asked = ('DetachedToolbarPanelPlacement.step(viewerVisible: v?.window?.isVisible == true',
+         'viewerOnActiveSpace: v?.window?.isOnActiveSpace == true',
+         'viewerHasScreen: viewerScreen != nil',
+         'panelVisible: isVisible, panelOnActiveSpace: isOnActiveSpace',
+         'panelOnViewerScreen: self.screen == viewerScreen')
+if not all(part in back for part in asked) or 'let viewerScreen = v?.window?.screen' not in back:
+    failures.append('the panel is ordered in without asking where its viewer is')
+elif 'super.orderBack(self)' not in back or 'frameOnViewerScreen()' not in back \
+        or back.index('frameOnViewerScreen()') > back.index('super.orderBack(self)'):
+    failures.append('the panel is ordered in before it is placed on its viewer\'s screen')
+elif 'step == .takeOutThenOrderIn' not in back or back.index('orderOutLeavingFrontViewer()') > back.index('frameOnViewerScreen()'):
+    failures.append('a panel that shows on another desktop or display than its viewer is not taken out before it is placed')
+elif 'applicationDidChangeScreenParameters' in back:
+    failures.append('the panel ordered in is placed by the method that may order it in')
+# Nothing else gives the panel a frame: without a screen for the viewer there
+# is none to give, and a panel that shows on another display than its viewer
+# is not framed there, it is asked on screen.
+framed = block(panel, 'func frameOnViewerScreen()')
+changed_screens = block(panel, 'func applicationDidChangeScreenParameters(_ aNotification: Notification?)')
+if panel.count('setFrame(') != 1 or 'setFrame(' not in framed:
+    failures.append('the panel is given a frame outside frameOnViewerScreen()')
+if 'guard let thisScreen = viewer?.window?.screen else { return }' not in framed \
+        or framed.index('guard let thisScreen') > framed.index('setFrame('):
+    failures.append('the panel of a viewer on no screen is framed from no screen')
+if not all(part in changed_screens for part in (
+        'DetachedToolbarPanelPlacement.framing(viewerHasScreen: viewerScreen != nil, panelVisible: panel?.isVisible == true',
+        'panelOnViewerScreen: panel?.screen == viewerScreen', 'case .keepFrame:', 'case .setFrame:', 'case .takeOut:',
+        'panel?.orderOut(self)', 'ToolbarPanelController.checkForValidToolbar()')) or 'setFrame(' in changed_screens:
+    failures.append('a change of the screens or of the toolbar frames the panel without asking where it and its viewer are')
+elif changed_screens.count('frameOnViewerScreen()') != 1 \
+        or changed_screens.index('frameOnViewerScreen()') > changed_screens.index('case .takeOut:') \
+        or not changed_screens.index('case .takeOut:') < changed_screens.index('panel?.orderOut(self)') \
+        < changed_screens.index('ToolbarPanelController.checkForValidToolbar()'):
+    failures.append('a panel that shows on another display than its viewer is framed there, '
+                    'instead of taken out and asked on screen with the front viewers\' panels')
+# A window back from the Dock brings its panel in by the same way.
+life = code(read('Horos/Sources/ViewerSessionGraph+WindowLife.swift'))
+back_from_dock = life[life.index('func windowDidDeminiaturize() {'):]
+back_from_dock = back_from_dock[:back_from_dock.index('\n    }\n')]
+if 'horos_toolbarPanel?.window?.orderBack(viewer)' not in back_from_dock or 'orderFront' in back_from_dock:
+    failures.append('the panel of a window back from the Dock is ordered in without being placed')
+if not re.search(r'NSWorkspace\.shared\.notificationCenter\.addObserver\(self, selector: #selector\(activeSpaceDidChange\(_:\)\), '
+                 r'name: NSWorkspace\.activeSpaceDidChangeNotification, object: nil\)', panel) \
+        or 'NSWorkspace.shared.notificationCenter.removeObserver(self)' not in panel:
+    failures.append('the panels are not looked at again when another desktop comes into view')
 if not all(part in others for part in ('as ToolBarNSWindow in NSApp.windows', 'other !== self', 'other.isVisible',
                                        'other.screen == self.screen', 'customizationPaletteIsRunning')):
     failures.append('the panels ordered out are not the visible panels of the other viewers of this screen, '

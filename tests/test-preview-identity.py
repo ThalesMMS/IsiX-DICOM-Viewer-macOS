@@ -3,8 +3,8 @@
 
 Object level: `HorosPreviewIdentity` refuses to reuse pixels loaded elsewhere
 unless the file, the frame, the series and the size all match; refuses to
-preview an instance that carries no frame (SR, SEG, presentation state,
-encapsulated CDA); and refuses a whole-series preview that would mix series,
+preview an instance that carries no frame (SR, SEG and label map SEG,
+presentation state, encapsulated CDA); and refuses a whole-series preview that would mix series,
 sizes or repeat a frame. An encapsulated PDF is previewed: its pages are its
 frames, whatever its modality says, DOC included.
 
@@ -54,6 +54,7 @@ expect(PreviewIdentity.refusalForPreviewing(frame("/a/sr.dcm", 0, modality: "SR"
 expect(PreviewIdentity.refusalForPreviewing(frame("/a/seg.dcm", 0, modality: "SEG"))?.contains("no displayable frame") == true, "SEG by modality")
 expect(PreviewIdentity.refusalForPreviewing(frame("/a/sr.dcm", 0, sop: "1.2.840.10008.5.1.4.1.1.88.11"))?.contains("SOP class") == true, "SR by SOP class")
 expect(PreviewIdentity.refusalForPreviewing(frame("/a/seg.dcm", 0, sop: "1.2.840.10008.5.1.4.1.1.66.4"))?.contains("SOP class") == true, "SEG by SOP class")
+expect(PreviewIdentity.refusalForPreviewing(frame("/a/labelmap.dcm", 0, sop: "1.2.840.10008.5.1.4.1.1.66.7", modality: "OT"))?.contains("SOP class") == true, "a label map SEG by SOP class")
 expect(PreviewIdentity.refusalForPreviewing(frame("/a/ps.dcm", 0, sop: "1.2.840.10008.5.1.4.1.1.11.1"))?.contains("SOP class") == true, "presentation state")
 let pdf = "1.2.840.10008.5.1.4.1.1.104.1"
 expect(PreviewIdentity.isPreviewable(frame("/a/pdf.dcm", 0, sop: pdf, modality: "DOC", rows: 842, columns: 595, count: 2)), "a page of an encapsulated PDF")

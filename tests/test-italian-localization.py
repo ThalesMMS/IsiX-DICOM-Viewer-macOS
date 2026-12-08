@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Validate Italian formats, current nib structure, and optional built resources."""
-from collections import Counter
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -13,7 +13,9 @@ def strings(path):
 en=strings(root/'Horos/Resources/en.lproj/Localizable.strings')
 it=strings(root/'Horos/Resources/it-IT.lproj/Localizable.strings')
 assert en.keys()<=it.keys(), 'Catalog keys must contain the current English catalog'
-fmt=re.compile(r'%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztLq])?[@diuoxXfFeEgGaAcCsSpn%]')
+spec=importlib.util.spec_from_file_location('residual',root/'tools/host-localization-residual.py')
+residual=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(residual)
 # Labels of the Viewers settings and of the 2D viewer with a literal percentage, not a format: the number and the sign stay.
 literal_percent={'At 100% of resolution','At 150% of resolution','At 200% of resolution',
                  '% subtraction [0.80 ... 1.00] (default 1.00 %)','Fusion : from 0% to 100% (in 20 images)'}
@@ -22,7 +24,7 @@ for key in it:
     if key in literal_percent:
         assert re.findall(r'\d+',original)==re.findall(r'\d+',it[key]) and it[key].count('%')==original.count('%'),repr(key)
         continue
-    assert Counter(fmt.findall(original))==Counter(fmt.findall(it[key])),repr(key)
+    assert residual.format_arguments(original)==residual.format_arguments(it[key]),repr(key)
     assert it[key] or not original, f'Unexpected empty translation: {key}'
 subprocess.run([sys.executable,str(root/'tools/localize-main-menu.py'),'--check'],check=True)
 visible={'title','label','toolTip','placeholderString','alternateTitle','stringValue'}

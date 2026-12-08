@@ -974,7 +974,7 @@
   "localIncorporations": [
     {
       "destination": "Sources/DicomData/Resources/DCMDictionary-Core.plist",
-      "sha256": "b51bd649858471efda097242a55595e832de65b1d123605cd981a6810b2ba797",
+      "sha256": "de76405a8a424df746aab2025652000b819f810c58d3948b13c038527a1a8963",
       "mode": "format-conversion",
       "repository": "https://github.com/pydicom/pydicom",
       "commit": "f1eb627599020bcffd1eb171be9d1a71d10652f3",
@@ -985,7 +985,7 @@
     },
     {
       "destination": "Sources/DicomData/Resources/DCMDictionary-Definitions.json",
-      "sha256": "267b6a7700a7249a1f96b9a73e6297d9b839f311498656e0601f8cca6379d62a",
+      "sha256": "eae47aa5a778430ee7466b5d91a03f63545fb1bbfa6cf26b23dcb3c07a8b9eb0",
       "mode": "format-conversion",
       "repository": "https://github.com/pydicom/pydicom",
       "commit": "f1eb627599020bcffd1eb171be9d1a71d10652f3",
@@ -996,7 +996,7 @@
     },
     {
       "destination": "Sources/DicomData/Generated/DicomStandardDictionaryTable.swift",
-      "sha256": "ba0ec8507ae9b543bb718e69665f07307ad28a079fc0491e17a45fc3269d56b4",
+      "sha256": "4e892eb4e774736327f7450d39ce48ec53ca7b64618fe609ab251258e204223a",
       "mode": "format-conversion",
       "repository": "https://github.com/pydicom/pydicom",
       "commit": "f1eb627599020bcffd1eb171be9d1a71d10652f3",
@@ -1007,7 +1007,7 @@
     },
     {
       "destination": "Sources/DicomData/Resources/DCMDictionary-Imaging.plist",
-      "sha256": "b5c68ba615b4de317664367cac8a8d212735e888174a6c72ffe76d50edc1b4a2",
+      "sha256": "ff8ece11742c034bc98580b533903433e23a605a9ec3f76956ed7ba2bb652c13",
       "mode": "format-conversion",
       "repository": "https://github.com/pydicom/pydicom",
       "commit": "f1eb627599020bcffd1eb171be9d1a71d10652f3",
@@ -1018,7 +1018,7 @@
     },
     {
       "destination": "Sources/DicomData/Resources/DCMDictionary-RTAndSpecial.plist",
-      "sha256": "701c4c8beac9863f0747d8da30c312d24f6184d57a9dea82cd8506b11c9e5c4f",
+      "sha256": "6a56764d6bac7e5198e6125ffd4358c4ba774a19ba39911f26cf31e3472a6d05",
       "mode": "format-conversion",
       "repository": "https://github.com/pydicom/pydicom",
       "commit": "f1eb627599020bcffd1eb171be9d1a71d10652f3",
@@ -1051,9 +1051,9 @@
     },
     {
       "destination": "Scripts/Dictionary/Sources/supplement.json",
-      "sha256": "e2d5aaa89f3b9d146dd20b5e9825a2b1bed09f533498591e3b9926550f3feb98",
+      "sha256": "c97da569007a3c364d9b1e115a4b904382c71439a8751d612cb423fcd4678108",
       "mode": "own-transcription",
-      "source": "PS3.6 2026c",
+      "source": "PS3.6 2026e",
       "materials": []
     },
     {

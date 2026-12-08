@@ -191,3 +191,66 @@ struct ModalityWorklistTests {
         #expect(ModalityWorklistRefresh.choice(forStored: -1) == 0)
     }
 }
+
+/// The status line of the Modality Worklist window gives the first sentence
+/// of why a node did not answer: the fact, in every language of the app.
+struct ModalityWorklistStatusTests {
+    private static let address = "127.0.0.1", port = 11998
+
+    @Test func theFirstSentenceEndsAtItsOwnMarkInEveryScript() {
+        let cases: [(String, String)] = [
+            ("Nothing is listening on port 11998 at 127.0.0.1. The host answered - it refused the connection.",
+             "Nothing is listening on port 11998 at 127.0.0.1."),
+            ("Nada está escutando na porta 11998 de 127.0.0.1. O host respondeu - recusou a conexão.",
+             "Nada está escutando na porta 11998 de 127.0.0.1."),
+            ("127.0.0.1 のポート 11998 では何も待ち受けていません。ホストは応答し、接続を拒否しました。",
+             "127.0.0.1 のポート 11998 では何も待ち受けていません。"),
+            ("127.0.0.1 的端口 11998 上没有任何服务在监听。主机已应答并拒绝了连接，因此问题在于端口。",
+             "127.0.0.1 的端口 11998 上没有任何服务在监听。"),
+            ("127.0.0.1 पर पोर्ट 11998 पर कुछ भी नहीं सुन रहा है। होस्ट ने जवाब दिया।",
+             "127.0.0.1 पर पोर्ट 11998 पर कुछ भी नहीं सुन रहा है।"),
+            ("لا شيء يستمع على المنفذ 11998 في 127.0.0.1. ردّ المضيف - ورفض الاتصال.",
+             "لا شيء يستمع على المنفذ 11998 في 127.0.0.1."),
+            ("¿Nada escucha en pacs.example.org? El equipo respondió.", "¿Nada escucha en pacs.example.org?"),
+            // A closing parenthesis or quotation mark goes with the sentence it closes.
+            ("The peer said \"no.\" The rest follows.", "The peer said \"no.\""),
+            ("There is no route to 10.0.0.9. (0006:031b Association Request Failed)", "There is no route to 10.0.0.9."),
+            // One sentence, or none closed: the whole text, without the spaces around it.
+            ("  A filter holds a backslash or a control character.  ", "A filter holds a backslash or a control character."),
+            ("SCU Failed 0006:0317 Peer aborted Association (or never connected)", "SCU Failed 0006:0317 Peer aborted Association (or never connected)"),
+            ("Version 1.2 of 3.4.5... and then more.", "Version 1.2 of 3.4.5..."),
+            ("", ""),
+        ]
+        for (text, first) in cases {
+            #expect(ModalityWorklistStatus.firstSentence(of: text) == first, "\(text)")
+        }
+    }
+
+    /// The diagnoses of a node that could not be reached, as the catalogs of
+    /// the app translate them: the first sentence is shorter than the whole
+    /// and still names the address and the port.
+    @Test func theDiagnosesOfTheCatalogsKeepTheFactInTheirFirstSentence() throws {
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../Horos/Resources").standardizedFileURL
+        let folders = try FileManager.default.contentsOfDirectory(atPath: resources.path).filter { $0.hasSuffix(".lproj") }
+        try #require(folders.count >= 12, "\(resources.path)")
+        let refused = "Nothing is listening on port %ld at %@. The host answered - it refused the connection - so this is "
+            + "the port or the node being down, not a network permission."
+        let silent = "No answer from %@ within the time allowed. Something is dropping the packets - a firewall, or a host that is not there."
+        var read = 0
+        for folder in folders.sorted() {
+            let catalog = resources.appendingPathComponent(folder).appendingPathComponent("Localizable.strings")
+            guard let data = try? Data(contentsOf: catalog),
+                  let strings = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String] else { continue }
+            for (key, arguments) in [(refused, [Self.port, Self.address] as [any CVarArg]), (silent, [Self.address])] {
+                guard let translation = strings[key] else { continue }
+                let whole = String(format: translation, arguments: arguments)
+                let first = ModalityWorklistStatus.firstSentence(of: whole)
+                #expect(first.count < whole.count && first.contains(Self.address), "\(folder): \(first)")
+                if key == refused { #expect(first.contains(String(Self.port)), "\(folder): \(first)") }
+                read += 1
+            }
+        }
+        #expect(read >= 24, "\(read) translations read")
+    }
+}

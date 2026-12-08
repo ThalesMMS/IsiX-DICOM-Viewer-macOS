@@ -10,6 +10,43 @@
 
 import AppKit
 
+/// A keyboard shortcut a plugin suggests for one of its commands. Registering
+/// a command with one needs the `command.shortcut` capability.
+///
+/// It is a suggestion. The application assigns it to the command the first
+/// time it sees it, and only when no other command, shortcut of the user or
+/// viewer hot key has the same keys: a shortcut that is taken is not given,
+/// and the command stays without one. From then on the shortcut is the
+/// user's: the application's shortcuts panel lists the command, and the user
+/// changes or removes its shortcut there. A plugin never learns which keys its
+/// command ended with; the handler runs the same way from the menu and from
+/// the keyboard.
+public struct IsiXKeyboardShortcut: Hashable, Sendable {
+    /// The keys held with the character.
+    public struct Modifiers: OptionSet, Hashable, Sendable {
+        public let rawValue: UInt
+        public init(rawValue: UInt) { self.rawValue = rawValue }
+
+        public static let command = Modifiers(rawValue: 1 << 0)
+        public static let shift = Modifiers(rawValue: 1 << 1)
+        public static let option = Modifiers(rawValue: 1 << 2)
+        public static let control = Modifiers(rawValue: 1 << 3)
+    }
+
+    /// One character, as the key gives it without modifiers: a letter in
+    /// lower case, a digit or a sign.
+    public var key: String
+    /// A shortcut with none of Command, Option and Control gets Command, as
+    /// a menu's key equivalent does.
+    public var modifiers: Modifiers
+
+    /// `key` is lowercased: Shift is asked for with `.shift`.
+    public init(_ key: Character, modifiers: Modifiers = .command) {
+        self.key = String(key).lowercased()
+        self.modifiers = modifiers
+    }
+}
+
 /// A menu command of a plugin.
 public struct IsiXCommand: Hashable, Sendable {
     /// Which of the application's plugin menus shows the command.
@@ -42,12 +79,27 @@ public struct IsiXCommand: Hashable, Sendable {
     public var title: String
     public var placement: Placement
     public var requirement: Requirement
+    /// The keyboard shortcut the plugin suggests for the command, nil for
+    /// none. The application gives it only while it is free, and the user
+    /// changes it in the shortcuts panel: see `IsiXKeyboardShortcut`.
+    /// Registering a command with one needs the `command.shortcut`
+    /// capability.
+    public var shortcut: IsiXKeyboardShortcut?
 
     public init(id: String, title: String, placement: Placement = .other, requirement: Requirement = .none) {
         self.id = id
         self.title = title
         self.placement = placement
         self.requirement = requirement
+        self.shortcut = nil
+    }
+
+    /// A command with a suggested keyboard shortcut, which needs the
+    /// `command.shortcut` capability when the command is registered.
+    public init(id: String, title: String, placement: Placement = .other, requirement: Requirement = .none,
+                shortcut: IsiXKeyboardShortcut?) {
+        self.init(id: id, title: title, placement: placement, requirement: requirement)
+        self.shortcut = shortcut
     }
 }
 
@@ -69,6 +121,12 @@ public final class IsiXCommandInvocation {
 }
 
 /// Long work of a plugin, cancelled when the plugin is deactivated.
+///
+/// The application lists a running task with the work it has under way (its
+/// Activity panel): the task's name, the progress and the message its
+/// `progress` reports, and a Cancel button. Cancel there is `cancel()` here:
+/// the operation sees `Task.isCancelled` and `progress.isCancelled`, and the
+/// task leaves the list when the operation returns or throws.
 @MainActor
 public final class IsiXTask {
     public let name: String
@@ -115,13 +173,33 @@ public final class IsiXTask {
 }
 
 /// Reports the progress of an `IsiXTask` from any thread.
+///
+/// A task that has reported nothing is shown as under way with no known end
+/// (an indeterminate bar). `report(_:message:)` gives it a fraction, which
+/// the application shows as a bar that fills; `reportIndeterminate(message:)`
+/// goes back to a bar with no known end, for a step that cannot say how far
+/// it is. The message is the line beside the task's name.
 public final class IsiXTaskProgress: @unchecked Sendable {
     private let lock = NSLock()
     private var fraction = 0.0
     private var text: String?
     private var cancelled = false
+    private var indeterminate = true
+    /// Whether the plugin declared `task.indeterminate`.
+    private let allowsIndeterminateReports: Bool
 
-    init() {}
+    init(allowsIndeterminateReports: Bool = false) {
+        self.allowsIndeterminateReports = allowsIndeterminateReports
+    }
+
+    /// Whether the task has not said how far it is: true until the first
+    /// `report(_:message:)`, and again after `reportIndeterminate(message:)`.
+    /// For the host, which chooses the bar it shows by it.
+    @_spi(IsiXHost)
+    public var isIndeterminate: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return indeterminate
+    }
 
     public var fractionCompleted: Double {
         lock.lock(); defer { lock.unlock() }
@@ -138,10 +216,23 @@ public final class IsiXTaskProgress: @unchecked Sendable {
         return cancelled
     }
 
-    /// `fraction` between 0 and 1.
+    /// `fraction` between 0 and 1. A nil message keeps the last one.
     public func report(_ fraction: Double, message: String? = nil) {
         lock.lock(); defer { lock.unlock() }
         self.fraction = min(max(fraction, 0), 1)
+        indeterminate = false
+        if let message { text = message }
+    }
+
+    /// The task is under way and cannot say how far it is: the application
+    /// shows a bar with no known end, and `message` beside the task's name
+    /// (a nil message keeps the last one). The next `report(_:message:)`
+    /// shows a fraction again. Needs the `task.indeterminate` capability;
+    /// without it this throws `capabilityNotDeclared` and changes nothing.
+    public func reportIndeterminate(message: String? = nil) throws {
+        guard allowsIndeterminateReports else { throw IsiXPluginError.capabilityNotDeclared(.taskIndeterminate) }
+        lock.lock(); defer { lock.unlock() }
+        indeterminate = true
         if let message { text = message }
     }
 

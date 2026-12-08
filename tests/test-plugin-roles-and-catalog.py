@@ -5,9 +5,12 @@ Six defects found while PluginManager and PluginManagerController moved to
 Swift, which kept them:
 
 1. The "No plugins available for this menu" items target the PluginManager
-   class, but -noPlugins: was an instance method. The class did not answer
-   it, so the menus disabled the items and choosing one did nothing. It is a
-   class method now.
+   class, but -noPlugins: was an instance method, which the class did not
+   answer. It is a class method now, so the items keep a target that answers
+   their action. They say that a menu is empty and lead nowhere: the class
+   leaves them disabled (+validateMenuItem:) and the action does nothing,
+   which tests/test-plugin-load-reasons-localized.py reads. Here the action
+   is only sent, to see that the class answers it.
 2. A plugin whose Info.plist had no pluginType was loaded as a Pre-Process
    filter and a Report. The roles are now read by LegacyPluginDeclaration,
    whose tests cover a missing pluginType; here the menus are built from the
@@ -221,7 +224,7 @@ for menu in [rois, database] {
     let target = placeholder.target as AnyObject?
     let action = placeholder.action ?? NSSelectorFromString("none")
     check(target?.responds(to: action) == true,
-          "the \(menu.title) menu's \"\(placeholder.title)\" item targets \(String(describing: target)), which does not answer \(NSStringFromSelector(action)): the menu disables it")
+          "the \(menu.title) menu's \"\(placeholder.title)\" item targets \(String(describing: target)), which does not answer \(NSStringFromSelector(action))")
     if target?.responds(to: action) == true {
         let before = noPluginsCalls
         _ = target?.perform(action, with: placeholder)

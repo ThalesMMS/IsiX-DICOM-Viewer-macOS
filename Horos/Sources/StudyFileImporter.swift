@@ -15,7 +15,9 @@ import IsiXDICOMFile
 /// Image files (JPEG, PNG, TIFF) converted into DICOM Secondary Capture
 /// images and PDF files into DICOM Encapsulated PDF documents, in new series
 /// of a study of the database window, with that study's patient and study
-/// values, and indexed into it through the single ingest entry.
+/// values, and indexed into it through the single ingest entry. Without a
+/// study, the files make a new one: the patient and study values typed for
+/// it (StudyFileImport.NewStudy), with a study UID of its own.
 ///
 /// The rules (which files, the numbering, the attributes) are IsiXDICOMFile's
 /// StudyFileImport. A PDF is encapsulated by the conversion the reports use
@@ -24,20 +26,26 @@ import IsiXDICOMFile
 /// written by StudyFileDICOMWriter. Images go to one new series and PDFs to
 /// another, numbered in the order the Finder sorts the files.
 ///
-/// Reached from File > Import > Import Images and PDFs into Selected Study…
-/// and the same item of the list's contextual menu (DatabaseStudyCommands),
+/// Reached from File > Import > Import Images and PDFs into Selected Study…,
+/// File > Import > Import Images and PDFs as New Study… and the same items of
+/// the list's contextual menu (DatabaseStudyCommands),
 /// from files dropped on a study row of the list (MyOutlineView), and from
 /// files dropped on a window that shows a series of the study
 /// (ViewerFileDropTarget).
 @MainActor struct StudyFileImporter {
-    let study: DicomStudy
+    /// The study the files go into; nil when they make a new one, `newStudy`.
+    let study: DicomStudy?
     let database: DicomDatabase
     var ingest: DatabaseIngest = DatabaseIngest.process
+    /// The patient and study values of a new study, with its UID, when
+    /// `study` is nil.
+    var newStudy: StudyFileImport.StudyValues? = nil
 
-    /// What a conversion did: the images it indexed, and the files it could
-    /// not convert, with the reason.
+    /// What a conversion did: the images it indexed, the first of them, and
+    /// the files it could not convert, with the reason.
     struct Outcome {
         var indexedCount = 0
+        var firstIndexed: NSManagedObjectID?
         var failures: [(path: String, reason: String)] = []
     }
 
@@ -104,7 +112,20 @@ import IsiXDICOMFile
     /// from a block of the main queue.
     @discardableResult
     static func convert(_ paths: [String], into study: DicomStudy, database: DicomDatabase) -> Outcome {
-        let outcome = StudyFileImporter(study: study, database: database).convert(paths)
+        tellFailures(of: StudyFileImporter(study: study, database: database).convert(paths))
+    }
+
+    /// Converts `paths` into a new study of `database`, of the patient and
+    /// study `typed`, with a new study UID, and says which files could not be
+    /// converted. Nil, with nothing written, when the fields lack the
+    /// patient's name or ID.
+    static func convert(_ paths: [String], intoNewStudy typed: StudyFileImport.NewStudy, database: DicomDatabase) -> Outcome? {
+        guard let values = typed.values(studyInstanceUID: IsiXDCMTKFile.generateUID(root: .study)) else { return nil }
+        return tellFailures(of: StudyFileImporter(study: nil, database: database, newStudy: values).convert(paths))
+    }
+
+    /// The alert that names the files a conversion could not convert.
+    private static func tellFailures(of outcome: Outcome) -> Outcome {
         if !outcome.failures.isEmpty {
             let names = outcome.failures.map { ($0.path as NSString).lastPathComponent }.joined(separator: "\n")
             HorosAlertPanel.run(title: NSLocalizedString("Import Images and PDFs", comment: ""),
@@ -131,6 +152,7 @@ import IsiXDICOMFile
         }
 
         let kinds: [StudyFileImport.Kind] = (selection.images.isEmpty ? [] : [.image]) + (selection.pdfs.isEmpty ? [] : [.pdf])
+        // A new study has no series yet: the numbering starts at 1.
         let numbers = StudyFileImport.newSeriesNumbers(existing: existingSeriesNumbers(), count: kinds.count)
         let created = Date()
         var written: [String] = []
@@ -167,7 +189,9 @@ import IsiXDICOMFile
 
         // Once, with every file written, as the reports' conversion indexes.
         if !written.isEmpty {
-            outcome.indexedCount = ingest.index(written, preset: .generated, in: database)?.count ?? 0
+            let indexed = ingest.index(written, preset: .generated, in: database) ?? []
+            outcome.indexedCount = indexed.count
+            outcome.firstIndexed = indexed.first as? NSManagedObjectID
         }
         return outcome
     }
@@ -184,18 +208,20 @@ import IsiXDICOMFile
 
     // MARK: - The study's values
 
-    /// The numbers of the study's series.
+    /// The numbers of the study's series; none for a new study.
     private func existingSeriesNumbers() -> [Int] {
-        (study.series?.allObjects ?? []).compactMap { ($0 as? DicomSeries)?.id?.intValue }
+        (study?.series?.allObjects ?? []).compactMap { ($0 as? DicomSeries)?.id?.intValue }
     }
 
     /// The study's patient and study values: those of one of its DICOM files,
-    /// as the file has them, over those of its record.
+    /// as the file has them, over those of its record; for a new study, the
+    /// values typed for it.
     func studyValues() -> StudyFileImport.StudyValues {
-        StudyFileImport.StudyValues.merged(source: sourceValues(), record: recordValues())
+        guard let study else { return newStudy ?? StudyFileImport.StudyValues([:]) }
+        return StudyFileImport.StudyValues.merged(source: sourceValues(of: study), record: recordValues(of: study))
     }
 
-    private func recordValues() -> [StudyFileImport.StudyField: String] {
+    private func recordValues(of study: DicomStudy) -> [StudyFileImport.StudyField: String] {
         var values: [StudyFileImport.StudyField: String] = [
             .patientName: study.name ?? "", .patientID: study.patientID ?? "", .patientSex: study.patientSex ?? "",
             .studyInstanceUID: study.studyInstanceUID ?? "", .studyID: study.id ?? "",
@@ -223,8 +249,8 @@ import IsiXDICOMFile
 
     /// The values of the first image file of the study found on disk, read
     /// through the patient and study groups only.
-    private func sourceValues() -> [StudyFileImport.StudyField: String] {
-        guard let path = firstFile(), let object = DCMObject.object(contentsOfFile: path, decodingPixelData: false,
+    private func sourceValues(of study: DicomStudy) -> [StudyFileImport.StudyField: String] {
+        guard let path = firstFile(of: study), let object = DCMObject.object(contentsOfFile: path, decodingPixelData: false,
                                                                      lastGroup: 0x0020) else { return [:] }
         var values: [StudyFileImport.StudyField: String] = [:]
         for attribute in Self.sourceAttributes {
@@ -237,7 +263,7 @@ import IsiXDICOMFile
 
     /// The file of the first image of the study's image series that exists,
     /// else of any of its series.
-    private func firstFile() -> String? {
+    private func firstFile(of study: DicomStudy) -> String? {
         let imageSeries = (study.imageSeries() ?? []).compactMap { $0 as? DicomSeries }
         let otherSeries = (study.series?.allObjects ?? []).compactMap { $0 as? DicomSeries }
         for series in imageSeries + otherSeries {

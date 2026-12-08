@@ -439,7 +439,7 @@ def swift_roi_files():
         text = path.read_text(encoding='utf-8', errors='replace')
         # A file of a class the probes stand in for extends that class too: its
         # object would bring a category on a class the harness does not have.
-        if re.search(r'@objc\((ROI|HorosVolumeLengthROI)\)|^extension ROI\b', text, re.M) and not is_boundary(path.stem):
+        if re.search(r'@objc\((ROI|HorosVolumeLengthROI|IsiXVolumePathROI)\)|^extension ROI\b', text, re.M) and not is_boundary(path.stem):
             names.append(path.stem)
     return names
 
@@ -563,11 +563,33 @@ def swift_closure(folder, names):
     # it as it is (harness_cache): the answer above under this file's
     # contents, which a change to the classes or to the question makes anew.
     leaving = 'leaves the boundary ' + harness_cache.source_digest(__file__)
+    candidates = [obj for obj in folder.glob('*.o') if obj.stem in swift]
+    left = {obj for obj in candidates if obj.stem not in names and harness_cache.fact(obj, leaving, lambda obj=obj: leaves_boundary(obj))}
+
+    # A class that stays out takes its own subclasses with it, at any depth
+    # (the endoscopy's view is an orthogonal MPR view, which is a DCMView): the
+    # object of each names the metaclass of a class no linked object defines.
+    def metaclasses(obj, flags, pattern):
+        return set(re.findall(pattern, harness_cache.nm(obj, *flags), re.M))
+
+    def defined(obj):
+        return metaclasses(obj, ('-g', '--defined-only', '-j'), r'^_OBJC_METACLASS_\$_(\w+)$')
+
+    def inherited(obj):
+        return metaclasses(obj, ('-u', '-j'), r'^_OBJC_METACLASS_\$_(\w+)$')
+    gone = set().union(*(defined(obj) for obj in left)) if left else set()
+    grew = bool(gone)
+    while grew:
+        grew = False
+        for obj in candidates:
+            if obj not in left and obj.stem not in names and inherited(obj) & gone:
+                left.add(obj)
+                gone |= defined(obj)
+                grew = True
+
     index = {}
-    for obj in folder.glob('*.o'):
-        if obj.stem not in swift:
-            continue
-        if obj.stem not in names and harness_cache.fact(obj, leaving, lambda: leaves_boundary(obj)):
+    for obj in candidates:
+        if obj in left:
             continue
         listing = harness_cache.nm(obj, '-g', '--defined-only', '-j')
         for symbol in listing.split():

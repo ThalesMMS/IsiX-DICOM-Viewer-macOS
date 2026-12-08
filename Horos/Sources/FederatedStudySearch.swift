@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Foundation
+import IsiXDatabase
 import IsiXPreferences
 
 /// A search across the local databases the user has chosen, as the study list
@@ -97,6 +98,18 @@ struct FederatedStudySearch: Sendable {
     /// patient's study is listed once per database; a source that cannot be
     /// opened or read is logged and skipped.
     func studies(matching predicate: NSPredicate, excludingDatabasePath excludedPath: String?, user: WebPortalUser?) -> [DicomStudy] {
+        found(matching: predicate, excludingDatabasePath: excludedPath, user: user).studies
+    }
+
+    /// The same studies, with the databases they were read from, in the order
+    /// of the sources; a database that gave none is left out. A database made
+    /// for a path belongs to who asked for it: the registry of the databases
+    /// by path does not retain it, and it takes its context with it when it
+    /// goes. A study read from it is then left without a context: it has no
+    /// database to name and its attributes cannot be read. Who keeps the
+    /// studies keeps these databases for as long.
+    func found(matching predicate: NSPredicate, excludingDatabasePath excludedPath: String?,
+               user: WebPortalUser?) -> (studies: [DicomStudy], origins: [DicomDatabase]) {
         let included = FederatedSearch.includedPaths(fromLocalDatabasePaths: localDatabasePaths,
                                                      defaultPath: processGraph.defaultDatabase?.baseDirPath,
                                                      defaultIncluded: includesDefaultDatabase)
@@ -105,17 +118,26 @@ struct FederatedStudySearch: Sendable {
             permission = DicomDatabase.predicate(forSmartAlbumFilter: user.studyPredicate)
         }
 
+        let listed = sources()
         var hits: [DicomStudy] = []
+        var origins: [DicomDatabase] = []
         // Keys compared code unit by code unit, as the set of strings did.
         var seen = Set<NSString>()
         for sourcePath in included where FederatedSearch.pathsEqual(sourcePath, excludedPath) == false {
             if let raised = HorosObjCException.caught({
                 guard let database = DicomDatabase(atPath: sourcePath) else { return }
+                // A database this search is the first to open has no name
+                // yet, and would name itself by its whole path in the rows:
+                // it takes the name the Sources list shows it under.
+                if Thread.isMainThread, database.assignedName == nil, let name = FederatedSearch.name(ofSourceAtPath: sourcePath, in: listed) {
+                    database.name = name
+                }
                 // On a web connection's thread, its database of that path,
                 // inside its queue; the studies go back to the connection.
                 let reading: DicomDatabase? = Thread.isMainThread ? database
                     : (WebPortalConnection.threadFederatedDatabase(atPath: sourcePath)
                        ?? database.privateQueueIndependentDatabase() as? DicomDatabase)
+                let hitsBefore = hits.count
                 for case let study as DicomStudy in reading?.objects(forEntity: reading?.studyEntity(), predicate: predicate) ?? [] {
                     if let permission, permission.evaluate(with: study) == false, Self.isAssigned(study, to: user) == false {
                         continue
@@ -126,11 +148,15 @@ struct FederatedStudySearch: Sendable {
                         hits.append(study)
                     }
                 }
+                // The database whose context the studies are of.
+                if hits.count > hitsBefore, let reading {
+                    origins.append(reading)
+                }
             }) {
                 BrowserObjC.log(raised, stack: false, "+[BrowserController federatedStudiesMatchingPredicate:excludingDatabasePath:applyingUser:]")
             }
         }
-        return hits
+        return (hits, origins)
     }
 
     /// Whether `study` is one of the studies assigned to `user`: the same
@@ -150,12 +176,71 @@ struct FederatedStudySearch: Sendable {
     /// database it comes from, when that is not `shown`, the database the
     /// list shows. Any other row keeps its name.
     @MainActor static func listName(_ name: Any?, of item: Any?, shown: DicomDatabase?) -> Any? {
+        guard let shown, let origin = Self.origin(of: item, besides: shown) else { return name }
+        return FederatedSearch.displayName(name as? String, origin: FederatedSearch.displayOrigin(name: origin.name, path: origin.baseDirPath),
+                                           currentOrigin: shown.name)
+    }
+
+    /// The database `item` comes from, when it is a study of a database other
+    /// than `shown`, the one the list shows: a row a search across the
+    /// databases added, which no fetch on `shown` returns. Nil for any other
+    /// row. The same object, then the same path as written, answer before
+    /// the two paths are made canonical: the list asks for every row.
+    @MainActor static func origin(of item: Any?, besides shown: DicomDatabase?) -> DicomDatabase? {
         guard let object = item as? NSManagedObject, let shown,
               let origin = object.managedObjectContext.flatMap({ DicomDatabase(for: $0) }),
               origin !== shown,
               !BrowserObjC.literallyEqual(origin.baseDirPath, shown.baseDirPath),
-              !FederatedSearch.pathsEqual(origin.baseDirPath, shown.baseDirPath) else { return name }
-        return FederatedSearch.displayName(name as? String, origin: FederatedSearch.displayOrigin(name: origin.name, path: origin.baseDirPath),
-                                           currentOrigin: shown.name)
+              !FederatedSearch.pathsEqual(origin.baseDirPath, shown.baseDirPath) else { return nil }
+        return origin
+    }
+
+    /// The database a change to `item` is written in: its own when a search
+    /// brought the row from another local database, else `shown`. Whether
+    /// the row can be edited, and whether the change goes to a server, are
+    /// questions for this one, not for the database the window shows.
+    @MainActor static func database(of item: Any?, shown: DicomDatabase?) -> DicomDatabase? {
+        origin(of: item, besides: shown) ?? shown
+    }
+
+    /// The server a change to `item` is also sent to: that of `shown`, when
+    /// it is a shared database and the row is its own. A row a search
+    /// brought from another local database is written in that database only.
+    @MainActor static func server(of item: Any?, shown: DicomDatabase?) -> RemoteDicomDatabase? {
+        guard let shown, !shown.isLocal(), origin(of: item, besides: shown) == nil else { return nil }
+        return shown as? RemoteDicomDatabase
+    }
+
+    /// Saves `shown`, the database the window shows, then the other
+    /// databases `rows` are of: what an edit in the list does, whose rows may
+    /// be of several databases.
+    @MainActor static func save(_ shown: DicomDatabase?, andOriginsOf rows: [Any]) {
+        _ = shown?.save(nil)
+        saveOrigins(of: rows, besides: shown)
+    }
+
+    /// Saves the databases other than `shown` that `rows` are of, those that
+    /// hold changes. A row a search brought from another local database is
+    /// changed in that database's context. The window saved the database it
+    /// shows only, after an edit in the list and before the application
+    /// quits: the other one kept the change unsaved until it closed, and a
+    /// quit ends the application without closing it, so the change was lost.
+    @MainActor static func saveOrigins(of rows: [Any], besides shown: DicomDatabase?) {
+        for origin in FederatedListOrigins.kept(rows: rows, origin: { Self.origin(of: $0, besides: shown) })
+        where origin.managedObjectContext?.hasChanges == true {
+            _ = origin.save(nil)
+        }
+    }
+
+    /// Saves the open local databases other than `shown` that hold changes,
+    /// whoever holds them: the patient history lists studies of a database
+    /// no row of the list is of, and a viewer that has just closed may have
+    /// been the last to hold one. A database saves by itself only when it
+    /// closes, and the end of the application closes none.
+    @MainActor static func saveOpenDatabases(besides shown: DicomDatabase?) {
+        for case let database as DicomDatabase in DicomDatabase.allDatabases() ?? []
+        where database !== shown && database.isLocal() && database.managedObjectContext?.hasChanges == true {
+            _ = database.save(nil)
+        }
     }
 }

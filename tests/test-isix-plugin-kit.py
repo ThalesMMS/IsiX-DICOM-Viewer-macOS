@@ -21,12 +21,37 @@ test checks what it reports:
 - lifecycle: activation registers commands and observations; a failing
   activation leaves nothing behind; deactivation cancels tasks and removes
   observations and commands, and nothing is delivered afterwards;
+- commands and tasks: a suggested keyboard shortcut reaches the host with its
+  command, needs its capability and a key of one character; the host is told
+  when a task starts and when it ends, reads its progress as a bar that fills
+  or one with no known end, and its cancel reaches the operation;
 - the API: geometry, pixels copied and measured off the main actor, ROIs
   created and measured, a commit and the refusal of a stale one, events,
   capabilities enforced, a viewer handle and a snapshot used after the viewer
   closed; input handlers asked for their kinds only and taking events, an
   overlay drawing in the image's pixels in a graphics state of its own, both
-  gone once their token is invalidated or the plugin deactivated;
+  gone once their token is invalidated or the plugin deactivated; the same
+  overlay and input on a viewer the plugin opened through the database;
+- ROIs many at a time: made all or none, named by a query, changed and
+  removed together, told to the host once and drawn once; their comment,
+  group, lock and hidden state; the identifier that finds a ROI again; text
+  and angle ROIs; the same answers from a host that predates the calls, one
+  ROI at a time; each addition refused without its capability;
+- mask layers: a label volume laid over the viewer's series, its labels and
+  opacity checked, one label hidden by an update that gives it alone, voxels
+  replaced by slices, four layers at most, a removed layer not found again;
+  refused by a host that predates the calls and without the capability;
+- segmentation series: a layer saved as a label map and as BINARY through
+  a fake database, listed and laid again with the same voxels; refused by a
+  host that predates the calls and without the capability;
+- volumes: a phase read as one block off the main actor equals its images
+  read one by one, with their geometry and attributes; the statistics of
+  rectangles over the volume equal their 2D statistics combined, a pixel
+  inside two of them counted once, with the volume of their voxels; those of
+  a mask label equal the volume's voxels under it; a segmentation series
+  read with what overlap left out; a host that predates the calls copies the
+  images one at a time and measures nothing; each refused without the
+  capability;
 - the same for x86_64 under Rosetta, when Rosetta is installed.
 """
 from pathlib import Path
@@ -142,6 +167,127 @@ def scenario(arch, work, host_kit, sdk):
     return json.loads(run.stdout)
 
 
+# What the probe's contract command answers, call by call.
+ROI_CONTRACT = 'contract ' + '|'.join([
+    'text 1 angle 3',                         # the two kinds, with one point and three
+    'liver true true true',                   # comment, group, lock and hidden state of a draft
+    'spleen true false false',                # changed by an update; no group again
+    'contract-noted true',                    # found by its identifier, made again from its text
+    'invalidROI("points") 0',                 # one draft refused: no ROI of the batch is left
+    'contract-point@0,contract-label@1,contract-box@3 0',
+    'contract-point,contract-label',          # by group
+    'contract-angle,contract-box',            # of no group, by kind
+    'contract-text,contract-angle,contract-noted,contract-box',  # by name, images and lock
+    'contract-noted;',                        # by identifier; no ROI on a phase the series lacks
+    '2 contract-point,contract-label',        # hidden together
+    'invalidROI("Points and a kind are given to one ROI, with updateROI.")',
+    '1 0',                                    # the locked ROI of the group removed; nobody by that name
+    '5 left 0',
+    'roiNotFound',
+])
+ROI_REFUSED = 'contract ' + '|'.join(['text 1 angle 3', 'capabilityNotDeclared(roi.attributes)', 'no ROI', 'no ROI']
+                                     + ['capabilityNotDeclared(roi.batch)'] * 10 + ['no ROI'])
+
+
+def roi_batch_lines(contract, batch, change, single='[12 notices, 6 redraws]'):
+    return [f'{ROI_CONTRACT} {contract}', f'batch made 6 grouped 6 on 4 images {batch}', 'ids 1 found 1 [0 notices, 0 redraws]',
+            f'hid 6 {change}', f'locked 6 {change}', f'removed 6 {change}', f'single made 6 {single}', f'removed 6 {change}']
+
+
+ONCE, NOTHING = '[1 notices, 1 redraws]', '[0 notices, 0 redraws]'
+ROI_BATCH = {
+    'declared': {'lines': roi_batch_lines('[11 notices, 8 redraws]', ONCE, ONCE), 'left': []},
+    'formerHost': {'lines': roi_batch_lines('[24 notices, 17 redraws]', '[12 notices, 6 redraws]', '[6 notices, 6 redraws]'), 'left': []},
+    'undeclared': {'lines': [f'{ROI_REFUSED} [4 notices, 2 redraws]', f'batch: capabilityNotDeclared(roi.batch) {NOTHING}',
+                             f'ids: capabilityNotDeclared(roi.identity) {NOTHING}', f'hide: capabilityNotDeclared(roi.batch) {NOTHING}',
+                             f'lock: capabilityNotDeclared(roi.batch) {NOTHING}', f'remove: capabilityNotDeclared(roi.batch) {NOTHING}',
+                             'single made 6 [12 notices, 6 redraws]', f'remove-single: capabilityNotDeclared(roi.batch) {NOTHING}'],
+                   'left': ['contract-text', 'contract-angle'] + [f'probe-single-{index}' for index in range(6)]},
+}
+
+# What the mask probe's contract command answers, call by call, on the
+# harness viewer of 8 x 6 pixels and 4 slices.
+OPACITY_REFUSED = 'invalidValue("The opacity of the layer is not between 0 and 1.")'
+MASK_CHECKED = [
+    'invalidValue("Label 0 is outside 1...255; 0 is the background.")',
+    'invalidValue("Label 256 is outside 1...255; 0 is the background.")',
+    'invalidValue("Label 2 is given more than once.")',
+    OPACITY_REFUSED,
+]
+MASK_CONTRACT = 'contract ' + '|'.join([
+    'dimensionMismatch',                      # a volume whose bytes do not fill its grid
+    'dimensionMismatch',                      # one slice short of the series
+    *MASK_CHECKED,
+    'phaseOutOfRange(1)',
+    'contract [1, 2, 3] 2 0 0.5 true',        # labels in the order of their values, 16 bits
+    'renamed 0.75 1:true:1.0,2:false:0.25,3:true:1.0',  # one label given: the others stay
+    'false [1, 2, 3, 300]',                   # a label joins; the layer hidden
+    OPACITY_REFUSED,
+    'replaced',
+    'dimensionMismatch',                      # 8 bits into a 16-bit layer
+    'dimensionMismatch',                      # one slice of bytes for two
+    'dimensionMismatch',                      # no slice
+    'layer 2;layer 3;layer 4;invalidValue("A viewer holds at most 4 mask layers; remove one first.") '
+    '["renamed", "layer 2", "layer 3", "layer 4"]',
+    '3',
+    'maskLayerNotFound', 'maskLayerNotFound', 'maskLayerNotFound',
+    'removed 3 left 0',
+]) + ' [11 redraws]'
+NOT_SHOWN = 'hostFailure("This application cannot show masks for plugins.")'
+MASK = {
+    'declared': {'lines': [MASK_CONTRACT, 'laid Probe grid 8x6x4 bytes 1 labels 100 visible 99 hidden [7] layers 1 [2 redraws]',
+                           'showed visible 100 [1 redraws]', 'removed 1 left 0 [1 redraws]'],
+                 'voxels': [1, 89, 4]},
+    'formerHost': {'lines': ['contract ' + '|'.join(['dimensionMismatch', NOT_SHOWN, *MASK_CHECKED, NOT_SHOWN, NOT_SHOWN]) + ' [0 redraws]',
+                             f'mask: {NOT_SHOWN} [0 redraws]', 'show: no layer [0 redraws]', f'remove: {NOT_SHOWN} [0 redraws]'],
+                   'voxels': [-1, -1, -1]},
+    'undeclared': {'lines': ['contract ' + '|'.join(['dimensionMismatch'] + ['capabilityNotDeclared(viewer.mask)'] * 7) + ' [0 redraws]',
+                             'mask: capabilityNotDeclared(viewer.mask) [0 redraws]', 'show: no layer [0 redraws]',
+                             'remove: capabilityNotDeclared(viewer.mask) [0 redraws]'],
+                   'voxels': [-1, -1, -1]},
+}
+
+LAID = 'laid Probe grid 8x6x4 bytes 1 labels 100 visible 99 hidden [7] layers 1'
+NOT_SAVED = 'hostFailure("This application cannot save masks as DICOM segmentations.")'
+NOT_READ = 'hostFailure("This application cannot read DICOM segmentations for plugins.")'
+SEGMENTATION = {
+    'declared': {'lines': [LAID, 'saved labelMap marked true progress 1.0', 'saved binary marked true progress 1.0',
+                           'listed 2: labelMap 100 Probe grid (label map), binary 100 Probe grid (binary) '
+                           'refused invalidValue("Not a series instance UID."),phaseOutOfRange(-1)',
+                           'loaded labelMap drafts 1 labels [100] equal true layers 2', 'removed 2 left 0'],
+                 'saved': ['labelMap Probe grid (label map) 100', 'binary Probe grid (binary) 100']},
+    'formerHost': {'lines': [LAID, f'seg-labelmap: {NOT_SAVED}', f'seg-binary: {NOT_SAVED}', f'seg-list: {NOT_READ}',
+                             f'seg-load: {NOT_READ}', 'removed 1 left 0'],
+                   'saved': []},
+    'undeclared': {'lines': [LAID] + [f'{command}: capabilityNotDeclared(dicom.seg)'
+                                      for command in ['seg-labelmap', 'seg-binary', 'seg-list', 'seg-load']] + ['removed 1 left 0'],
+                   'saved': []},
+}
+
+VOLUME_READ = 'volume 8x6x4 phase 0 equal true spacing 0.75 0.5 2.0 agrees true progress 1.0'
+SEGMENTATIONS_READ = ('Organs drafts 1 incomplete false same true, Overlapping drafts 4 incomplete true same true '
+                      'refused invalidValue("Not a series instance UID."),phaseOutOfRange(-1)')
+NOT_MEASURED = 'hostFailure("This application cannot measure ROIs over a volume.")'
+VOLUME_REFUSED = 'capabilityNotDeclared(viewer.volume)'
+VOLUME = {
+    'declared': {'lines': [VOLUME_READ, 'rois 4 voxels 42 volume 31.5 mm3 equal true union true',
+                           'label 1 voxels 64 equal true, label 2 voxels 18 equal true, label 3 voxels 0 equal true, '
+                           'invalidValue("Label 0 is outside 1...65535; 0 is the background."), '
+                           'invalidValue("Label 300 is beyond the labels of the layer.")',
+                           SEGMENTATIONS_READ,
+                           'contract phaseOutOfRange(-1)|invalidROI("No ROI to measure.")|unsupportedROIKind(IsiXPluginKit.IsiXROIKind.line)'],
+                 'reads': 8},
+    'formerHost': {'lines': [VOLUME_READ, f'volume-rois: {NOT_MEASURED}',
+                             'volume-labels: hostFailure("This application cannot show masks for plugins.")',
+                             f'volume-segmentations: {NOT_READ}',
+                             f'contract phaseOutOfRange(-1)|invalidROI("No ROI to measure.")|{NOT_MEASURED}'],
+                   'reads': 0},
+    'undeclared': {'lines': [f'{command}: {VOLUME_REFUSED}' for command in ['volume-slices', 'volume-rois', 'volume-labels']]
+                   + [SEGMENTATIONS_READ, 'contract ' + '|'.join([VOLUME_REFUSED] * 3)],
+                   'reads': 0},
+}
+
+
 def verify(arch, report):
     tag = f'{arch}: '
     check(report['hostArchitecture'] == arch, tag + f'harness ran as {report["hostArchitecture"]}')
@@ -216,6 +362,40 @@ def verify(arch, report):
               'dropped 1 kept 2 cancelled true offMain true deactivated true errors capabilityNotDeclared(database.read),'
               'commandAlreadyRegistered("invalidate"),capabilityNotDeclared(report)'),
           tag + f'observer: {observer.get("record")}')
+    # A task is announced to the host when it starts and when it ends, here
+    # by the deactivation that cancelled it.
+    check(observer.get('taskStarts') == ['org.isix.plugin-probe Wait for cancellation indeterminate true']
+          and observer.get('taskEnds') == ['Wait for cancellation cancelled true finished true'],
+          tag + f'the host was not told of the task: {observer.get("taskStarts")} {observer.get("taskEnds")}')
+    # Shortcuts and listed tasks. With the capabilities: the commands carry
+    # the shortcut suggested (the key in lower case, Command by default), one
+    # written as before carries none, and a space is no key. The task starts
+    # with a bar with no known end, shows the fraction and the message it
+    # reports, goes back to no known end with a new message, and ends when the
+    # host cancels it, the operation having seen the cancellation. Without the
+    # capabilities: the commands with a shortcut are refused and the others
+    # registered, and the task keeps its fraction.
+    declared = probe['shortcutTask']['declared']
+    undeclared = probe['shortcutTask']['undeclared']
+    check(declared.get('shortcuts') == ['plain none', 'toggle k 3', 'default-modifier j 1', 'no-shortcut none'],
+          tag + f'shortcuts: {declared.get("shortcuts")}')
+    check(declared.get('commands') == ['plain|other|none', 'toggle|roiTools|none', 'default-modifier|other|none',
+                                       'no-shortcut|other|none'], tag + f'commands with shortcuts: {declared.get("commands")}')
+    check(declared.get('record') == 'registered plain|registered toggle|registered default-modifier|registered no-shortcut|'
+          'space: invalidCommand("space")|ran plain|indeterminate|cancelled true', tag + f'shortcut and task: {declared.get("record")}')
+    check(undeclared.get('shortcuts') == ['plain none', 'no-shortcut none'], tag + f'shortcuts undeclared: {undeclared.get("shortcuts")}')
+    refused_shortcut = 'capabilityNotDeclared(command.shortcut)'
+    check(undeclared.get('record') == f'registered plain|toggle: {refused_shortcut}|default-modifier: {refused_shortcut}|'
+          f'registered no-shortcut|space: {refused_shortcut}|ran plain|indeterminate capabilityNotDeclared(task.indeterminate)|'
+          'cancelled true', tag + f'shortcut and task undeclared: {undeclared.get("record")}')
+    for name, output, after in (('declared', declared, '0.25 true thinking'), ('undeclared', undeclared, '0.25 false quarter')):
+        check(output.get('started') == ['org.isix.plugin-probe Segment indeterminate true'],
+              tag + f'{name}: task start {output.get("started")}')
+        check(output.get('reported') == '0.25 false quarter' and output.get('afterIndeterminate') == after,
+              tag + f'{name}: task progress {output.get("reported")} then {output.get("afterIndeterminate")}')
+        check(output.get('tasksBeforeCancel') == 1 and output.get('endsBeforeCancel') == 0
+              and output.get('finished') == ['Segment cancelled true finished true'] and output.get('tasksAfterCancel') == 0,
+              tag + f'{name}: task end {output}')
     # Input: only the kinds asked for, taken when the handler says so, none
     # once the token is invalidated or the plugin deactivated. Drawing: in the
     # image's pixels, in a graphics state of its own, until the token goes.
@@ -250,6 +430,72 @@ def verify(arch, report):
     check(roi_color.get('undeclared') == '|'.join(['default 0.0,1.0,0.0 0.5'] + ['capabilityNotDeclared(roi.color)'] * 3
                                                   + ['listed default 0.0,1.0,0.0 0.5']),
           tag + f'ROI colour without roi.color: {roi_color.get("undeclared")}')
+    # ROIs many at a time. With the capabilities, on a host that has the
+    # calls: text and angle ROIs are made; a comment, a group, a lock and a
+    # hidden state go in with a draft and change with an update; the
+    # identifier finds its ROI, from its text too; a batch with a refused
+    # draft makes nothing; queries name ROIs by group, kind, name, slice,
+    # identifier and state; and each batch is told once and drawn once. On a
+    # host that predates the calls the answers are the same, one notice and
+    # one redraw per ROI. Without the capabilities each call is refused.
+    roi_batch = probe['roiBatch']
+    for key, expected in ROI_BATCH.items():
+        got = roi_batch.get(key, {})
+        for index, line in enumerate(expected['lines']):
+            lines = got.get('lines', [])
+            check(index < len(lines) and lines[index] == line,
+                  tag + f'ROI batch, {key}, line {index}: {lines[index] if index < len(lines) else None!r}')
+        check(got.get('left') == expected['left'], tag + f'ROI batch, {key}, left: {got.get("left")}')
+    # Mask layers. With the capability, on a host that has the calls: the
+    # labels, the opacity and the phase are checked before the host is asked;
+    # the size, the kind and the cap of four layers by the host; an update
+    # changes the labels it gives and keeps the others; voxels are replaced
+    # slice by slice; a layer removed is not found again; each change is
+    # drawn once; the probe's grid lies in the viewer's slices as laid. On a
+    # host that predates the calls each call is refused by the host, and
+    # without the capability by the kit.
+    mask = probe['mask']
+    for key, expected in MASK.items():
+        got = mask.get(key, {})
+        for index, line in enumerate(expected['lines']):
+            lines = got.get('lines', [])
+            check(index < len(lines) and lines[index] == line,
+                  tag + f'mask, {key}, line {index}: {lines[index] if index < len(lines) else None!r}')
+        check(got.get('voxels') == expected['voxels'] and got.get('left') == 0,
+              tag + f'mask, {key}: voxels {got.get("voxels")}, left {got.get("left")}')
+    # Segmentation series. With both capabilities, on a host that has the
+    # calls: the last layer laid is saved as a label map and as BINARY, each
+    # time marked saved with the progress at its end; both are listed with
+    # their kind and segments; the first is laid again with the grid's
+    # voxels; a UID that is none and a negative phase are refused by the kit.
+    # On a host that predates the calls each is refused by its default, and
+    # without `dicom.seg` by the kit.
+    segmentation = probe['segmentation']
+    for key, expected in SEGMENTATION.items():
+        got = segmentation.get(key, {})
+        check(got.get('lines') == expected['lines'], tag + f'segmentation, {key}: {got.get("lines")}')
+        check(got.get('saved') == expected['saved'] and got.get('left') == 0,
+              tag + f'segmentation, {key}: saved {got.get("saved")}, left {got.get("left")}')
+    # Volumes. With the capability, on a host that has the calls: the block
+    # read in a task equals the images read one by one, with their geometry
+    # and attributes, and the spacing of its slices; four rectangles on three
+    # images measured over the volume equal their 2D statistics combined,
+    # with the volume of their voxels, and the first again counts once; two
+    # mask labels equal the voxels of the volume under them, and a third,
+    # absent, has none; label 0 is refused by the kit and one beyond the
+    # layer's kind by the host; a segmentation series whose segments overlap
+    # beyond four layers reads as four drafts and incomplete, the others
+    # complete, with the drafts readSegmentation gives. On a host that
+    # predates the calls the kit copies the images one at a time to the same
+    # block and the statistics are refused by its defaults; without
+    # `viewer.volume` the kit refuses the volume calls and only the
+    # segmentation read, which needs `dicom.seg`, runs.
+    volume = probe['volume']
+    for key, expected in VOLUME.items():
+        got = volume.get(key, {})
+        check(got.get('lines') == expected['lines'], tag + f'volume, {key}: {got.get("lines")}')
+        check(got.get('reads') == expected['reads'] and got.get('left') == 0,
+              tag + f'volume, {key}: reads {got.get("reads")}, left {got.get("left")}')
     interaction = probe['interaction']
     check(interaction.get('inputKinds') == 9 and interaction.get('taken') == [True, False, False, True, False],
           tag + f'input: {interaction}')
@@ -265,7 +511,20 @@ def verify(arch, report):
     check(interaction.get('record') == 'seen mouseDown 1,3 slice 2,mouseDown 6,3 slice 2,keyDown 0,3 slice 2x,keyDown 0,3 slice 2y '
           f'drawn slice 2 point 0.5 errors {phase},{phase}', tag + f'interaction: {interaction.get("record")}')
 
+    # A viewer the plugin opened through the database, one series or several
+    # together, is the plugin's as one the context gave it: an overlay is
+    # added to it and drawn, with the redraw that shows it, its clicks reach
+    # the input handler, and the overlay goes with its token.
+    opened_viewer = probe['openedViewer']
+    check(opened_viewer.get('record') == 'one series: overlay|two series: overlay|input '
+          'drawn one series,two series seen one series,two series', tag + f'opened viewer: {opened_viewer.get("record")}')
+    check(opened_viewer.get('overlays') == [True, True] and opened_viewer.get('redrawsForOverlay') == [1, 1]
+          and opened_viewer.get('taken') == [True, True] and opened_viewer.get('overlaysAfterDrop') == [False, False],
+          tag + f'opened viewer: {opened_viewer}')
+
     refused = report['refused']
+    other_architecture = ('architectureMismatch(found: ["x86_64"], required: "arm64")'
+                          if arch == 'arm64' else 'nativeCodeUnderRosetta(found: ["arm64"])')
     expected_refusals = {
         'NoVersion.isixplugin': ['missingAPIVersion'],
         'ZeroVersion.isixplugin': ['unsupportedAPIVersion(0)'],
@@ -273,7 +532,7 @@ def verify(arch, report):
         'FutureVersion.isixplugin': ['futureAPIVersion(2, newestSupported: 1)'],
         'UnknownCapability.isixplugin': ['unknownCapabilities(["network.dicom"])'],
         'NoEntry.isixplugin': ['missingPrincipalClass'],
-        'OtherArchitecture.isixplugin': [f'architectureMismatch(found: ["{"x86_64" if arch == "arm64" else "arm64"}"], required: "{arch}")'],
+        'OtherArchitecture.isixplugin': [other_architecture],
         'EmbeddedKit.isixplugin': ['embedsKitCopy'],
         'LegacyRenamed.isixplugin': ['legacyMetadata(keys: ["pluginType", "MenuTitles"])', 'missingAPIVersion',
                                      'legacyDependency(frameworks: ["Horos.framework"])', 'kitNotLinked'],

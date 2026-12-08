@@ -71,6 +71,18 @@ import Testing
         // Registered on: document pages are inverted in Dark Mode until it is turned off.
         #expect(try marks("InvertsDocumentPagesInDarkMode", "1", false) == expected)
         #expect(try marks("InvertsDocumentPagesInDarkMode", 0, true) == expected)
+        // What a previous exam is compared with, and the colours of a window alone on screen.
+        expected = PreferenceChange()
+        expected.previousStudyMarks = true
+        #expect(try marks("PreviousExamReference", 0, 1) == expected)
+        #expect(try marks("PreviousExamReference", nil, 1) == expected)
+        // The reference stored as text and chosen again in the pop-up, which writes a number.
+        #expect(try marks("PreviousExamReference", "0", 1) == expected)
+        #expect(try marks("PreviousExamReference", "1", 0) == expected)
+        #expect(try marks("PreviousExamReference", "1", 1) == PreferenceChange())
+        #expect(try marks("PreviousExamReference", "0", 0) == PreferenceChange())
+        #expect(try marks("PreviousExamColoursLoneWindow", false, true) == expected)
+        #expect(try marks("PreviousExamColoursLoneWindow", nil, 1) == expected)
 
         expected = PreferenceChange()
         expected.viewerRefresh = true

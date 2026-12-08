@@ -255,7 +255,9 @@ SHOWN = (
     ('DCMTKQueryNode.swift', 'NetworkNotices.post(title: title, message: text)'),
     ('DCMTKQueryNode+Query.swift', 'Self.postNotice(NSLocalizedString("DICOMweb Query Failed", comment: ""), error.localizedDescription)'),
     ('DCMTKQueryNode+Retrieve.swift', 'Self.postNotice(NSLocalizedString("DICOMweb Retrieve Failed", comment: ""), error.localizedDescription)'),
-    ('DCMTKQueryNode+Retrieve.swift', '"\\(shortListing)\\(inventory.summary)\\nManifest: \\(inventory.path)")'),
+    # In the user's language, sentence by sentence, with where the manifest is.
+    ('DCMTKQueryNode+Retrieve.swift', 'NSLocalizedString("Retrieve Incomplete", comment: ""), "\\(shortListing)\\(summary)\\n\\(manifest)")'),
+    ('DCMTKQueryNode+Retrieve.swift', 'let summary = inventory.summary(localized: {'),
     ('DCMTKQueryNode+Retrieve.swift', 'comment: "Activity, after a click on a DICOMweb placeholder that brought nothing"), description)'),
     ('DCMTKQueryNode+Retrieve.swift', 'Thread.current.status = text'),
     ('DCMTKQueryNode+WADO.swift', 'Self.postNotice(NSLocalizedString("WADO Retrieve Failed", comment: ""), error.localizedDescription)'),

@@ -19,6 +19,8 @@ import argparse
 import copy
 from io import BytesIO
 import json
+import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -76,6 +78,12 @@ parser.add_argument('--phantom-series', action='store_true',
 parser.add_argument('--duplicate-instance', type=int, help='send this instance twice')
 parser.add_argument('--mismatch-instance', type=int, help='send a dataset UID different from its C-STORE request UID')
 parser.add_argument('--repair-flag', type=Path, help='when this file exists, disable omit/duplicate/mismatch faults')
+parser.add_argument('--refuse-storage-roles', nargs='+', choices=('scp', 'both', 'none'), default=[],
+                    help='refuse the storage contexts proposed in these forms: scp, a role selection item with the SCP '
+                         'role alone (SCU 0, SCP 1), which is the standard one; both, an item with both roles; none, no '
+                         'role selection item. The contexts of the other forms are accepted, answered without a role '
+                         'selection item, and the sub-operations are sent on them all the same, as some archives do '
+                         'that refuse scp')
 parser.add_argument('--export', type=Path,
                     help='also write every instance served, as a DICOM file, into this empty folder (to make part of '
                          'the study local before a retrieve)')
@@ -194,6 +202,8 @@ if arguments.export:
     for dataset in INSTANCES:
         dataset.save_as(arguments.export / ('instance-%02d.dcm' % dataset.InstanceNumber), enforce_file_format=True)
 
+STORAGE_CLASSES = {str(d.SOPClassUID) for d in INSTANCES}
+
 record = {
     'study': STUDY,
     'patientID': PATIENT_ID,
@@ -203,6 +213,26 @@ record = {
     'associations': [],
 }
 lock = threading.Lock()
+
+
+def save_record():
+    """Writes the record whole, or leaves the previous one: the caller holds `lock`.
+
+    The record is written again at each event, and the test that reads it stops
+    the server with SIGTERM, which may come in the middle of a write. Writing
+    the file in place truncates it first, so a stop there left it empty. The
+    text goes to a file of its own in the same folder, renamed over the record
+    once it is complete: the rename replaces the record in one step.
+    """
+    target = arguments.evidence / 'cget-negotiation.json'
+    descriptor, temporary = tempfile.mkstemp(dir=arguments.evidence, prefix='.cget-negotiation-', suffix='.json')
+    try:
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(json.dumps(record, indent=2))
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def on_requested(event):
@@ -220,18 +250,28 @@ def on_requested(event):
         contexts.append({'abstractSyntax': str(context.abstract_syntax),
                          'proposedSCU': scu, 'proposedSCP': scp,
                          'roleSelectionSent': str(context.abstract_syntax) in roles})
+    # How the storage classes served here were proposed, and how many of their
+    # contexts were accepted: with none, no sub-operation has a context to travel on.
+    proposals = {(c['proposedSCU'], c['proposedSCP']) if c['roleSelectionSent'] else None
+                 for c in contexts if c['abstractSyntax'] in STORAGE_CLASSES}
+    names = {None: 'none', (False, True): 'scp', (True, True): 'both', (True, False): 'scu', (False, False): 'neither'}
+    accepted = sum(1 for context in event.assoc.accepted_contexts if str(context.abstract_syntax) in STORAGE_CLASSES)
     entry = {
         'callingAET': str(requestor.ae_title),
         'calledAET': str(event.assoc.acceptor.ae_title),
         'contexts': contexts,
         'roleSelectionItems': len(roles),
+        'storageRolesProposed': sorted(names[proposal] for proposal in proposals),
+        'storageContextsAccepted': accepted,
+        'roleSelectionItemsAnswered': len(event.assoc.acceptor.role_selection or {}),
     }
     with lock:
         record['associations'].append(entry)
-        arguments.evidence.joinpath('cget-negotiation.json').write_text(
-            json.dumps(record, indent=2))
+        save_record()
     print('association from %s: %d contexts, %d role selection items'
           % (requestor.ae_title, len(contexts), len(roles)), flush=True)
+    print('  storage roles proposed: %s; storage contexts accepted: %d'
+          % (', '.join(entry['storageRolesProposed']) or '-', accepted), flush=True)
 
 
 def on_find(event):
@@ -401,8 +441,7 @@ def on_released(event):
     with lock:
         if record['associations']:
             record['associations'][-1]['released'] = True
-        arguments.evidence.joinpath('cget-negotiation.json').write_text(
-            json.dumps(record, indent=2))
+        save_record()
     print('association released', flush=True)
 
 
@@ -416,12 +455,37 @@ def on_dimse(event):
         if value is not None: item[key] = str(value)
     with lock:
         record.setdefault('timeline', []).append(item)
-        arguments.evidence.joinpath('cget-negotiation.json').write_text(json.dumps(record, indent=2))
+        save_record()
 
 
 handlers = [(evt.EVT_DIMSE_RECV, on_dimse), (evt.EVT_DIMSE_SENT, on_dimse), (evt.EVT_ACCEPTED, on_requested), (evt.EVT_C_GET, on_get),
             (evt.EVT_C_FIND, on_find),
             (evt.EVT_RELEASED, on_released), (evt.EVT_CONN_CLOSE, on_released)]
+
+if arguments.refuse_storage_roles:
+    # The negotiation of a node that does not take every form a C-GET may
+    # propose its storage contexts in: a context proposed in a refused form is
+    # refused, and one proposed otherwise is accepted with no role selection
+    # item in the answer - the default roles, by which this server is the SCP
+    # of the class - and used to send the sub-operations all the same.
+    from pynetdicom import acse
+    negotiate = acse.negotiate_as_acceptor
+
+    def negotiate_refusing_roles(requested, supported, roles=None):
+        proposed = {str(uid): (bool(scu), bool(scp)) for uid, (scu, scp) in (roles or {}).items()}
+        contexts, _ = negotiate(requested, supported, None)
+        for context in contexts:
+            if context.result != 0x00 or str(context.abstract_syntax) not in STORAGE_CLASSES:
+                continue
+            form = {(False, True): 'scp', (True, True): 'both', None: 'none'}.get(proposed.get(str(context.abstract_syntax)))
+            if form in arguments.refuse_storage_roles:
+                context.result = 0x01
+                context._as_scu = context._as_scp = False
+            else:
+                context._as_scu = True
+        return contexts, []
+
+    acse.negotiate_as_acceptor = negotiate_refusing_roles
 
 ae = AE(ae_title=arguments.aetitle)
 ae.add_supported_context(Verification, ALL_TRANSFER_SYNTAXES)
@@ -435,7 +499,7 @@ for model in (StudyRootQueryRetrieveInformationModelGet,
 # the whole point of the role selection the requestor proposes. Without this the
 # association still succeeds and every sub-operation fails, which looks exactly
 # like a broken requestor and is not one.
-for sop_class in {str(d.SOPClassUID) for d in INSTANCES}:
+for sop_class in STORAGE_CLASSES:
     ae.add_supported_context(sop_class, ALL_TRANSFER_SYNTAXES, scu_role=False, scp_role=True)
 
 print('study %s' % STUDY)
@@ -449,4 +513,5 @@ try:
 except KeyboardInterrupt:
     pass
 finally:
-    arguments.evidence.joinpath('cget-negotiation.json').write_text(json.dumps(record, indent=2))
+    with lock:
+        save_record()

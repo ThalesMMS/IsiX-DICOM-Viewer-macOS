@@ -147,6 +147,18 @@ import Testing
         return (base, (0..<plan.sliceCount).map { base + $0 * floats })
     }
 
+    /// New slice `destination` as the viewer's loop made it: its `count` rows
+    /// gathered by `gather`, then, squared, resampled where the plan places them.
+    func made(_ destination: UnsafeMutablePointer<Float>, plan: SeriesReslicePlan, count: Int,
+              gather: (UnsafeMutablePointer<Float>) -> Void) {
+        guard let sampling = plan.rowSampling(gathered: count) else { return gather(destination) }
+        let rows = UnsafeMutablePointer<Float>.allocate(capacity: count * plan.width)
+        defer { rows.deallocate() }
+        gather(rows)
+        SeriesReslice.resampleRows(rows, rows: count, into: destination, newRows: plan.height, width: plan.width,
+                                   first: sampling.first, step: sampling.step)
+    }
+
     @Test func rowsAreGatheredAsTheLoopOfTheViewerDid() async {
         let count = 6, width = 8, height = 10
         let source = stack(count, width, height)
@@ -159,8 +171,9 @@ import Testing
             let (awaited, awaitedSlices) = volume(plan)
             defer { expected.deallocate(); waited.deallocate(); awaited.deallocate() }
             for (i, destination) in expectedSlices.enumerated() {
-                SeriesReslice.gatherRows(slices, row: i, sourceWidth: width, width: plan.width, into: destination, sign: 1)
-                if plan.square { SeriesReslice.scaleRows(destination, rows: count, newRows: plan.height, width: plan.width) }
+                made(destination, plan: plan, count: count) {
+                    SeriesReslice.gatherRows(slices, row: i, sourceWidth: width, width: plan.width, into: $0, sign: 1)
+                }
             }
             SeriesResliceWorker().gatherAndWait(.rows(of: slices, sourceWidth: width, plan: plan, sign: 1, into: waitedSlices))
             await SeriesResliceWorker().gather(.rows(of: slices, sourceWidth: width, plan: plan, sign: 1, into: awaitedSlices))
@@ -181,9 +194,10 @@ import Testing
             let (waited, waitedSlices) = volume(plan)
             defer { expected.deallocate(); waited.deallocate() }
             for (i, destination) in expectedSlices.enumerated() {
-                SeriesReslice.gatherColumns(base, column: i, count: count, sliceFloatCount: width * height, rowFloats: width, width: plan.width,
-                                            into: destination, sign: 1)
-                if plan.square { SeriesReslice.scaleRows(destination, rows: count, newRows: plan.height, width: plan.width) }
+                made(destination, plan: plan, count: count) {
+                    SeriesReslice.gatherColumns(base, column: i, count: count, sliceFloatCount: width * height, rowFloats: width,
+                                                width: plan.width, into: $0, sign: 1)
+                }
             }
             SeriesResliceWorker().gatherAndWait(.columns(from: base, count: count, sliceFloatCount: width * height,
                                                               rowFloats: width, plan: plan, sign: 1, into: waitedSlices))
@@ -191,13 +205,12 @@ import Testing
         }
     }
 
-    /// A squared reslice of an odd stack takes its even number of slices, and
-    /// scales only the rows they gave: the row of the slice left out is never
-    /// written, so whatever the new volume held there must not reach the
-    /// result. The new volume starts full of NaN, as memory that held one
-    /// may.
-    @Test func anOddStackScalesOnlyTheRowsItGathered() {
-        let stackCount = 13, count = 12, width = 25, height = 21, value: Float = 100
+    /// A squared reslice of an odd stack gathers every slice, the last one
+    /// too, and writes every row of the new slices from them: whatever the
+    /// new volume held must not reach the result. The new volume starts full
+    /// of NaN, as memory that held one may.
+    @Test func aSquaredOddStackGathersEverySlice() {
+        let stackCount = 13, width = 25, height = 21, value: Float = 100
         let uniform = UnsafeMutablePointer<Float>.allocate(capacity: stackCount * width * height)
         uniform.initialize(repeating: value, count: stackCount * width * height)
         let ramp = stack(stackCount, width, height)
@@ -206,6 +219,8 @@ import Testing
             let plan = SeriesReslicePlan(direction: direction, sliceCount: stackCount, width: width, height: height,
                                          spacingX: 0.75, spacingY: 0.5, sliceInterval: 1.5)
             #expect(plan.square && plan.height > stackCount)
+            let count = plan.gatheredSliceCount(of: stackCount)
+            #expect(count == stackCount)
             let floats = plan.sliceCount * plan.width * plan.height
 
             func job(_ source: UnsafeMutablePointer<Float>, into slices: [UnsafeMutablePointer<Float>]) -> SeriesResliceJob {
@@ -217,29 +232,29 @@ import Testing
                                 sliceFloatCount: width * height, rowFloats: width, plan: plan, sign: 1, into: slices)
             }
 
-            // A stack of one value stays that value once squared, to the
-            // rounding of the resampling.
+            // A stack of one value stays that value once squared.
             let (flat, flatSlices) = volume(plan)
             defer { flat.deallocate() }
             flat.update(repeating: .nan, count: floats)
             SeriesResliceWorker().gatherAndWait(job(uniform, into: flatSlices))
-            let off = (0..<floats).filter { !(abs(flat[$0] - value) <= value * 1e-4) }
+            let off = (0..<floats).filter { flat[$0] != value }
             #expect(off.isEmpty, "direction \(direction): \(off.count) of \(floats) values are not \(value), first \(off.first.map { flat[$0] } ?? 0)")
 
-            // Any stack gives what gathering its even slices into clean
-            // memory and scaling their rows gives.
+            // Any stack gives what gathering all its slices aside and
+            // resampling their rows gives.
             let (expected, expectedSlices) = volume(plan)
             let (got, gotSlices) = volume(plan)
             defer { expected.deallocate(); got.deallocate() }
             for (i, destination) in expectedSlices.enumerated() {
-                if direction == 0 {
-                    SeriesReslice.gatherRows((0..<count).map { UnsafePointer(ramp + $0 * width * height) }, row: i, sourceWidth: width,
-                                             width: plan.width, into: destination, sign: 1)
-                } else {
-                    SeriesReslice.gatherColumns(ramp + (count - 1) * width * height, column: i, count: count, sliceFloatCount: width * height,
-                                                rowFloats: width, width: plan.width, into: destination, sign: 1)
+                made(destination, plan: plan, count: count) { rows in
+                    if direction == 0 {
+                        SeriesReslice.gatherRows((0..<count).map { UnsafePointer(ramp + $0 * width * height) }, row: i, sourceWidth: width,
+                                                 width: plan.width, into: rows, sign: 1)
+                    } else {
+                        SeriesReslice.gatherColumns(ramp + (count - 1) * width * height, column: i, count: count, sliceFloatCount: width * height,
+                                                    rowFloats: width, width: plan.width, into: rows, sign: 1)
+                    }
                 }
-                SeriesReslice.scaleRows(destination, rows: count, newRows: plan.height, width: plan.width)
             }
             got.update(repeating: .nan, count: floats)
             SeriesResliceWorker().gatherAndWait(job(ramp, into: gotSlices))

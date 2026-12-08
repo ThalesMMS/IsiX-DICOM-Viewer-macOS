@@ -56,6 +56,19 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
     return (local, web)
 }()
 
+/// The dot before the name of a study not opened, in the place and at the size
+/// (12 points) of the recency icons: a filled circle in the accent colour,
+/// drawn when it is shown, so that it follows the accent colour and the
+/// appearance. A ring in the list's background colour, unseen on a plain row,
+/// keeps the dot visible on a row selected in the accent colour.
+@MainActor private let notOpenedDot = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+    NSColor.controlBackgroundColor.setFill()
+    NSBezierPath(ovalIn: NSRect(x: rect.midX - 4.5, y: rect.midY - 4.5, width: 9, height: 9)).fill()
+    NSColor.controlAccentColor.setFill()
+    NSBezierPath(ovalIn: NSRect(x: rect.midX - 3.5, y: rect.midY - 3.5, width: 7, height: 7)).fill()
+    return true
+}
+
 /// The system fonts of the rows, made once per size. +[NSFont
 /// boldSystemFontOfSize:] looks the font up again on every call, and was the
 /// dearest part of drawing a cell; the font it gives for a size does not
@@ -141,6 +154,15 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
             let imageFrame = NSRect(x: frame.origin.x, y: frame.origin.y, width: frame.size.height, height: frame.size.height)
             guard NSPointInRect(mouseLocation, imageFrame) else { return }
 
+            let mode = StudyListRowStyle.IconMode(stored: self.preferences[DatabasePreferences.studyNameIcon])
+            if mode == .notOpened {
+                if self.showsNotOpenedDot(item, mode: mode) {
+                    tip = NSLocalizedString("Not opened", comment: "Tool tip of the dot before the name of a study not opened yet")
+                }
+                return
+            }
+            guard mode == .recency else { return }
+
             let now = Date().timeIntervalSinceReferenceDate
             let acquired = (rowValue(item, "date") as? Date)?.timeIntervalSinceReferenceDate
             let added = (rowValue(item, "dateAdded") as? Date)?.timeIntervalSinceReferenceDate
@@ -154,6 +176,17 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
             }
         })
         return tip
+    }
+
+    /// Whether the study `item` shows the dot of a study not opened in `mode`
+    /// (StudyOpening): its dates and the moment the counting started.
+    private func showsNotOpenedDot(_ item: Any?, mode: StudyListRowStyle.IconMode) -> Bool {
+        let preferences = self.preferences
+        return StudyListRowStyle.showsNotOpenedDot(
+            mode: mode,
+            dateOpened: { rowValue(item, "dateOpened") as? Date },
+            dateAdded: { rowValue(item, "dateAdded") as? Date },
+            countingStart: { StudyOpening.countingStart(stored: preferences[DatabasePreferences.notOpenedCountingStart]) })
     }
 
     // MARK: - Drawing
@@ -221,21 +254,27 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
                     textCell?.backgroundColor = NSColor.unemphasizedSelectedContentBackgroundColor
                 }
 
-                let date = rowValue(item, "date") as? Date
-                let recency = StudyListRowStyle.recency(
-                    dateSinceNow: date?.timeIntervalSinceNow, date: date?.timeIntervalSinceReferenceDate,
-                    todayStart: { BrowserController.horos_startOfTodayReferenceInterval() },
-                    added: {
-                        let added = rowValue(item, "dateAdded")
-                        return (added != nil, (added as? Date)?.timeIntervalSinceNow)
-                    })
-                switch recency {
-                case .tenMinutes: theCell?.image = NSImage(named: "Realised1.tif")
-                case .hour: theCell?.image = NSImage(named: "Realised2.tif")
-                case .fourHours: theCell?.image = NSImage(named: "Realised3.tif")
-                case .today: theCell?.image = NSImage(named: "Realised4.tif")
-                case .received: theCell?.image = NSImage(named: "Receiving.tif")
-                case nil: break
+                // The icon before the name, as Settings › Database chooses it.
+                let iconMode = StudyListRowStyle.IconMode(stored: preferences[DatabasePreferences.studyNameIcon])
+                if iconMode == .recency {
+                    let date = rowValue(item, "date") as? Date
+                    let recency = StudyListRowStyle.recency(
+                        dateSinceNow: date?.timeIntervalSinceNow, date: date?.timeIntervalSinceReferenceDate,
+                        todayStart: { BrowserController.horos_startOfTodayReferenceInterval() },
+                        added: {
+                            let added = rowValue(item, "dateAdded")
+                            return (added != nil, (added as? Date)?.timeIntervalSinceNow)
+                        })
+                    switch recency {
+                    case .tenMinutes: theCell?.image = NSImage(named: "Realised1.tif")
+                    case .hour: theCell?.image = NSImage(named: "Realised2.tif")
+                    case .fourHours: theCell?.image = NSImage(named: "Realised3.tif")
+                    case .today: theCell?.image = NSImage(named: "Realised4.tif")
+                    case .received: theCell?.image = NSImage(named: "Receiving.tif")
+                    case nil: break
+                    }
+                } else if showsNotOpenedDot(item, mode: iconMode) {
+                    theCell?.image = notOpenedDot
                 }
             }
 
@@ -265,5 +304,93 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
             })
             object.perform(setTextColor, with: gray ? NSColor.disabledControlTextColor : NSColor.controlTextColor)
         }
+    }
+}
+
+// MARK: - Studies marked opened or not opened by hand
+
+/// «Mark as Opened» / «Mark as Not Opened» of the study list's contextual
+/// menu: one item, named after the selected studies (StudyOpening.mark), that
+/// writes their `dateOpened` (StudyOpening.dateOpened) and saves their
+/// databases as an edit in the list does. Their series keep the moments they
+/// were opened, which the automatic cleanup goes by. A series row stands for
+/// its study; the rows of a node, of a shared or of a read-only database are
+/// left out.
+@MainActor final class StudyOpeningCommands: NSObject, NSMenuItemValidation {
+    private static let shared = StudyOpeningCommands()
+
+    private var browser: BrowserController? { BrowserDatabaseSource.process.processGraph.currentBrowser }
+
+    /// Adds the item to the list's contextual menu; its validation names it
+    /// after the selection, and hides it without a study to mark.
+    static func addContextualItem(to menu: NSMenu) {
+        let item = NSMenuItem(title: markTitle(.opened), action: #selector(markOpenedState(_:)), keyEquivalent: "")
+        item.target = shared
+        menu.addItem(item)
+    }
+
+    private static func markTitle(_ mark: StudyOpening.Mark) -> String {
+        switch mark {
+        case .opened:
+            return NSLocalizedString("Mark as Opened", comment: "Study list's contextual menu: the selected studies count as opened")
+        case .notOpened:
+            return NSLocalizedString("Mark as Not Opened", comment: "Study list's contextual menu: the selected studies count as not opened again")
+        }
+    }
+
+    /// Redraws the rows of `studies` in `outline`, which then show whether
+    /// each study is opened, without reloading the list.
+    static func redrawRows(of studies: [Any], in outline: NSOutlineView?) {
+        guard let outline else { return }
+        for study in studies {
+            let row = outline.row(forItem: study)
+            if row >= 0 { outline.setNeedsDisplay(outline.rect(ofRow: row)) }
+        }
+    }
+
+    /// When the counting of the studies not opened started.
+    private static var countingStart: Date? {
+        StudyOpening.countingStart(stored: PreferencesSource.process.preferences[DatabasePreferences.notOpenedCountingStart])
+    }
+
+    /// The studies of the rows selected in the list that can be marked, once
+    /// each, and what the menu does to them.
+    private func selection() -> (browser: BrowserController, studies: [DicomStudy], mark: StudyOpening.Mark)? {
+        guard let browser else { return nil }
+        var studies: [DicomStudy] = []
+        var seen = Set<ObjectIdentifier>()
+        for row in browser.databaseSelection() ?? [] where !isDistantRow(row) {
+            guard let study = (row as? DicomStudy) ?? (row as? DicomSeries)?.study,
+                  seen.insert(ObjectIdentifier(study)).inserted,
+                  let database = FederatedStudySearch.database(of: study, shown: browser.database),
+                  database.isLocal(), !database.isReadOnly else { continue }
+            studies.append(study)
+        }
+        let start = Self.countingStart
+        guard let mark = StudyOpening.mark(forSelection: studies.map {
+            StudyOpening.isNotOpened(dateOpened: $0.dateOpened, dateAdded: $0.dateAdded, countingStart: start)
+        }) else { return nil }
+        return (browser, studies, mark)
+    }
+
+    @objc func markOpenedState(_ sender: Any?) {
+        guard let selected = selection() else {
+            NSSound.beep()
+            return
+        }
+        let now = Date()
+        let start = Self.countingStart
+        for study in selected.studies {
+            study.dateOpened = StudyOpening.dateOpened(after: selected.mark, now: now, dateAdded: study.dateAdded, countingStart: start)
+        }
+        FederatedStudySearch.save(selected.browser.database, andOriginsOf: selected.studies)
+        Self.redrawRows(of: selected.studies, in: selected.browser.horos_databaseOutline)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard item.action == #selector(markOpenedState(_:)) else { return true }
+        guard let mark = selection()?.mark else { return false }
+        item.title = Self.markTitle(mark)
+        return true
     }
 }

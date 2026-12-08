@@ -217,9 +217,30 @@ enum ViewROIEditing {
     /// off the list of the image it was drawn on and returned, for
     /// `settleCurrentROI(_:kept:carried:)` to put on the image shown.
     static func stopEditing(_ view: DCMView, beforeShowing index: Int) -> ROI? {
+        if drawnROIStays(view, for: index) { return nil }
         let carried = drawnROILeavingImage(view, for: index)
         view.stopROIEditing()
         return carried
+    }
+
+    /// Whether `view` is about to show again the image it shows, with a
+    /// polygon or angle being drawn on it between two clicks
+    /// (ROIEditingSession.keepsDrawnROI): the edition goes on. A wheel event
+    /// that turns no image shows the image again, and a trackpad gesture
+    /// begins with one.
+    private static func drawnROIStays(_ view: DCMView, for index: Int) -> Bool {
+        guard let roi = view.horos_curROI, roi.roImode == Int(ROI_drawing), view.horos_drawingROI, view.is2DViewer(),
+              let shown = view.curDCM, let pixList = view.horos_dcmPixList, pixList.count > 0, index > -1,
+              let roiLists = view.horos_dcmRoiList, let list = view.horos_curRoiList,
+              list.indexOfObjectIdentical(to: roi) != NSNotFound else { return false }
+
+        let destination = SeriesDisplay.clampedIndex(index, count: pixList.count)
+        guard let listed = SeriesDisplay.listedIndex(destination, count: roiLists.count),
+              (roiLists.object(at: listed) as AnyObject) === list,
+              (pixList.object(at: destination) as AnyObject) === shown else { return false }
+
+        return ROIEditingSession.keepsDrawnROI(ROIEditingSession.DrawnROI(mode: roi.roImode, type: Int(roi.type.rawValue),
+                                                                          aliased: roi.isAliased, betweenSlices: roi is HorosVolumeLengthROI))
     }
 
     /// Once the image's ROIs are listed: the current ROI is let go unless the
@@ -238,6 +259,7 @@ enum ViewROIEditing {
         roi.recompute()
         view.horos_curROI = roi
         view.horos_drawingROI = true
+        noteDrawnAcrossImages(roi)
         ROIEventEmitter.changed(roi)
     }
 

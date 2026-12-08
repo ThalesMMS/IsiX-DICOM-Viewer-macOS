@@ -20,7 +20,8 @@ the Debug build installed (exit 2 without that build), with a driver that:
 - provokes a C++ exception in the database of a C-MOVE (startMoveRequest
   throws) and receives the move's failure status instead of a terminated
   process; a destination the application does not know ends the move with
-  "Move Destination unknown".
+  "Move Destination unknown", the application being asked for it with the
+  address of the peer that asked for the move.
 """
 import socket
 import subprocess
@@ -118,6 +119,8 @@ static uint16_t move(Database &database, IsiXDCMTKMoveDestinationLookup lookup)
     T_ASC_Parameters *parameters = NULL;
     ASC_createAssociationParameters(&parameters, ASC_DEFAULTMAXPDU);
     ASC_setAPTitles(parameters, "REQUESTER", "LISTENER", NULL);
+    // The requester's address as a listener on IPv6 and IPv4 reads an IPv4 peer.
+    ASC_setPresentationAddresses(parameters, "::ffff:192.0.2.7", "localhost:104");
     T_ASC_Association requester = {};
     requester.params = parameters;
     DcmQueryRetrieveOptions options;
@@ -218,8 +221,12 @@ int main(int argc, char **argv)
               == IsiXDCMTKConditionKindBadMessage, "a refused C-STORE is DIMSE_BADMESSAGE");
 
         // The listener's C-MOVE: a C++ exception in its database, and a destination nobody knows.
-        __block NSString *asked = nil;
-        IsiXDCMTKMoveDestinationLookup nowhere = ^IsiXDCMTKMoveDestination *(NSString *aeTitle) { asked = aeTitle; return nil; };
+        __block NSString *asked = nil, *askedPeer = nil;
+        IsiXDCMTKMoveDestinationLookup nowhere = ^IsiXDCMTKMoveDestination *(NSString *aeTitle, NSString *peerAddress) {
+            asked = aeTitle;
+            askedPeer = peerAddress;
+            return nil;
+        };
         Database throwing;
         throwing.throws = true;
         check(move(throwing, nowhere) == STATUS_MOVE_Failed_UnableToProcess,
@@ -227,6 +234,8 @@ int main(int argc, char **argv)
         Database pending;
         check(move(pending, nowhere) == STATUS_MOVE_Failed_MoveDestinationUnknown && [asked isEqual:@"NOWHERE"],
               "a destination the application does not know ends the move with Move Destination unknown");
+        check([askedPeer isEqual:@"::ffff:192.0.2.7"],
+              "the application is asked for the destination with the address of the peer that asked for the move");
     }
     return failures ? 1 : 0;
 }

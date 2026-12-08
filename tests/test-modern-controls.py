@@ -65,6 +65,7 @@ import AppKit
 @objcMembers final class ToolbarPanelController: NSWindowController {
     var viewer: ViewerController?
     func applicationDidChangeScreenParameters(_ note: Notification?) {}
+    func frameOnViewerScreen() {}
 }
 @objcMembers final class AppController: NSObject {
     static func usetoolbarpanel() -> Bool { false }

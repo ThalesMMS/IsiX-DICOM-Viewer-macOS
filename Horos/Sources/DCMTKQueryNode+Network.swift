@@ -103,12 +103,53 @@ struct AssociationFailure: Error {
     }
 
     let category: Category
+    /// The category as the notice titles it, in the user's language. The log
+    /// keeps the fixed text.
+    var localizedCategory: String {
+        switch category {
+        case .query: return NSLocalizedString("DICOM Network Failure (query)", comment: "notice of a failed DICOM association: what failed")
+        case .secureQuery: return NSLocalizedString("DICOM Network Failure (TLS query)", comment: "notice of a failed DICOM association: what failed")
+        case .peerAddress: return NSLocalizedString("DICOM Network Failure", comment: "notice of a failed DICOM association: what failed")
+        case .verification: return category.rawValue
+        }
+    }
     /// The step that failed with its DCMTK condition, a status, or the
     /// diagnosis of the connection: codes, counts, the peer's address and
     /// paths of files the app named itself (the TLS set-up, a received file),
     /// never a value of the request's identifier or of a received object.
     let reason: String
+    /// How far the association went and what it stopped on, for the row of a
+    /// node that is being verified.
+    var evidence = NodeVerificationEvidence(step: .association)
+    /// The node refused the Storage contexts of a C-GET in every form: no
+    /// other request of the retrieve gets around it.
+    var refusedInEveryForm = false
+    /// A C-GET that failed, or ended with sub-operations missing, whose
+    /// failure has a notice of its own. The C-GET tells a failure of the
+    /// exchange as it ends. A shortfall, in a retrieve whose listing is
+    /// confirmed, the retrieve tells once it has ended, in its summary, after
+    /// the level and the rounds that ask for it again; in one whose listing
+    /// is not, the C-GET tells it as it ends. The association's notice, one
+    /// for each request, repeated that notice as a failure of the query
+    /// besides it: it is logged, and not told.
+    var toldByGet = false
+    /// The reason in the user's language when it is a sentence of the app,
+    /// as the diagnosis of a connection is; nil for a condition of the toolkit.
+    var translatedReason: String?
+    /// The reason as the notice gives it: in the user's language when it is
+    /// a sentence of the app, and a condition of the toolkit as it is.
+    var localizedReason: String {
+        refusedInEveryForm
+            ? NSLocalizedString(GetStorageRoles.refusedInEveryFormReason,
+                                comment: "notice of a C-GET the node refused in the three forms of role selection")
+            : translatedReason ?? reason
+    }
 }
+
+/// The association of a C-GET was released because the node accepted none of
+/// its Storage presentation contexts, and another follows that proposes them
+/// with other roles: not a failure to tell yet.
+private struct StorageRolesRefused: Error {}
 
 /// What the adapter's NSErrors say of a DCMTK condition; Swift sees them as Error.
 extension Error {
@@ -128,6 +169,16 @@ extension DCMTKQueryNode {
 
     /// Where a query that failed with no window to show it is said.
     static let applicationNotices = ApplicationNetworkNotices.process
+
+    /// Marks the condition of a C-GET whose failure has a notice of its own.
+    /// See `AssociationFailure.toldByGet`.
+    static let toldByGetKey = "IsiXGetFailureTold"
+
+    /// `failure`, marked as told by the C-GET: the association that carried
+    /// the request logs it and does not tell it again as a failed query.
+    private static func toldByGet(_ failure: NSError) -> NSError {
+        NSError(domain: failure.domain, code: failure.code, userInfo: failure.userInfo.merging([toldByGetKey: true]) { $1 })
+    }
 
     /// Verbose output, as the service class users have always had it on: the
     /// progress of the association, its negotiation and the command of each
@@ -187,13 +238,21 @@ extension DCMTKQueryNode {
                 return false
             }
         }
+        return verificationEvidence(ofServer: server) == nil
+    }
+
+    /// The C-ECHO of a DIMSE node, for the row that shows it: nil when the
+    /// node answered, otherwise how far the verification went and the
+    /// condition it stopped on.
+    class func verificationEvidence(ofServer server: [AnyHashable: Any]?) -> NodeVerificationEvidence? {
         let address = server?["Address"] as? String ?? "", title = server?["AETitle"] as? String ?? ""
         let port = Self.int32(server?["Port"])
-        guard !address.isEmpty, !title.isEmpty, port > 0, port <= 65535 else { return false }
+        guard !address.isEmpty, !title.isEmpty, port > 0, port <= 65535 else { return NodeVerificationEvidence(step: .node) }
         let node = self.init(dataset: nil, callingAET: UserDefaults.defaultAETitle(), calledAET: title, hostname: address,
                              port: port, transferSyntax: Self.int32(server?["TransferSyntax"]), compression: 0,
                              extraParameters: server)
-        return node.setupNetwork(service: .verification, identifier: nil)
+        if node.setupNetwork(service: .verification, identifier: nil) { return nil }
+        return node.verificationEvidence ?? NodeVerificationEvidence(step: .association)
     }
 
     /// -intValue of a property-list value: a number or a text.
@@ -218,15 +277,54 @@ extension DCMTKQueryNode {
         autoreleasepool {
             var succeed = true
             let completed = endedNormally(HorosObjCException.caught {
-                succeed = associate(service: service, identifier: identifier, destination: destination, quietly: quietly)
+                succeed = service.isGet ? associateForGet(service: service, identifier: identifier, quietly: quietly)
+                    : associate(service: service, identifier: identifier, destination: destination, quietly: quietly, storageRoles: nil).succeeded
             })
             return completed && succeed
         }
     }
 
-    private func associate(service: QueryRetrieveService, identifier: DICOMQueryIdentifier?, destination: String?, quietly: Bool) -> Bool {
+    /// The node as what is remembered of the Storage contexts of a C-GET
+    /// names it: where it listens and the AE title it is called by.
+    var getStorageRoleNode: GetStorageRoleNode {
+        GetStorageRoleNode(host: _hostname ?? "", port: Int(_port), calledAETitle: calledAETitle ?? "")
+    }
+
+    /// The association of a C-GET, which receives its images on Storage
+    /// presentation contexts of its own association. A node that accepts the
+    /// association and none of them, proposed in the SCP role as the standard
+    /// asks, is asked again on a new association with both roles, then without
+    /// role selection; the form it accepts is where the next C-GET to it starts.
+    private func associateForGet(service: QueryRetrieveService, identifier: DICOMQueryIdentifier?, quietly: Bool) -> Bool {
+        // A retrieve whose node refused every form asks it no other C-GET:
+        // the answer is the same, at the cost of the associations and of a notice.
+        if getRetrieveRefusal?.asksAgain == false {
+            NSLog("---- C-GET: not asked, the node refused every form of the Storage presentation contexts earlier in this retrieve")
+            return false
+        }
+        let node = getStorageRoleNode
+        var attempts = GetStorageRoleMemory.process.attempts(for: node)
+        while true {
+            let proposed = attempts.current
+            let attempt = associate(service: service, identifier: identifier, destination: nil, quietly: quietly, storageRoles: attempts)
+            GetStorageRoleMemory.process.record(attempt.negotiation, proposing: proposed, to: node)
+            guard !_abortAssociation, !Thread.current.isCancelled, HorosDICOMGlobalAbortRequested() == 0,
+                  attempts.advance(after: attempt.negotiation) else { return attempt.succeeded }
+            // The forms are fixed texts: nothing of the node or of the request.
+            NSLog("---- C-GET: the node accepted no Storage presentation context proposed %@; asking again %@",
+                  proposed.logName, attempts.current.logName)
+        }
+    }
+
+    /// One association. `storageRoles` is of a C-GET: the form its Storage
+    /// contexts are proposed in, and whether another follows if the node
+    /// refuses them all; the answer says what the node made of them.
+    private func associate(service: QueryRetrieveService, identifier: DICOMQueryIdentifier?, destination: String?, quietly: Bool,
+                           storageRoles: GetStorageRoleAttempts?) -> (succeeded: Bool, negotiation: GetStorageNegotiation) {
         let verbose = Self.verboseAssociations
         let verifying = service == .verification
+        var negotiation = GetStorageNegotiation.notAssociated
+        verificationEvidence = nil
         _abortAssociation = false
         let preferences = PreferencesSource.process.preferences
         let wait = QueryProgressWindow(message: String(format: NSLocalizedString("Connecting to %@...", comment: ""), _hostname ?? ""))
@@ -242,6 +340,17 @@ extension DCMTKQueryNode {
             parameters.peerPort = _port
             parameters.abstractSyntax = service.rawValue
             if service.isGet { parameters.preferredTransferSyntax = preferences[NetworkPreferences.preferredSyntaxForIncoming] }
+            if let storageRoles { parameters.getStorageRoles = storageRoles.current.rawValue }
+            if verifying {
+                // A C-ECHO exchanges no dataset: its context names the
+                // uncompressed transfer syntaxes only, not the list the
+                // queries and retrieves propose.
+                parameters.presentationContexts = [
+                    IsiXDCMTKPresentationContext(identifier: UInt8(VerificationProposal.identifier),
+                                                 abstractSyntax: VerificationProposal.abstractSyntax,
+                                                 transferSyntaxes: VerificationProposal.transferSyntaxes),
+                ]
+            }
             parameters.acseTimeout = self.association.acseTimeout
             parameters.dimseTimeout = self.association.dimseTimeout
             parameters.connectionTimeout = preferences[NetworkPreferences.dicomConnectionTimeout]
@@ -256,7 +365,9 @@ extension DCMTKQueryNode {
             } catch let error as NSError {
                 let category: AssociationFailure.Category = (error.userInfo[IsiXDCMTKSecureTransportKey] as? NSNumber)?.boolValue == true ? .secureQuery
                     : (error.userInfo[IsiXDCMTKPeerAddressKey] as? NSNumber)?.boolValue == true ? .peerAddress : .query
-                throw AssociationFailure(category: category, reason: error.localizedDescription)
+                let step: NodeVerificationEvidence.Step = category == .secureQuery ? .secureSetup : category == .peerAddress ? .node : .association
+                throw AssociationFailure(category: category, reason: error.localizedDescription,
+                                         evidence: NodeVerificationEvidence(step: step, condition: error.localizedDescription))
             }
             guard let association else { throw AssociationFailure(category: .query, reason: "no association") }
 
@@ -277,12 +388,38 @@ extension DCMTKQueryNode {
                 // name, a firewall and a denied Local Network permission:
                 // the diagnosis establishes which it was.
                 let what = failure.conditionKind == .associationRejected ? "Association Rejected : " : "Association Request Failed : "
-                throw AssociationFailure(category: .query, reason: NetworkDiagnosis.explainFailure(
-                    toHost: host, port: Int(_port), condition: what + failure.conditionDescription))
+                let diagnosis = NetworkDiagnosis.diagnoseFailure(
+                    toHost: host, port: Int(_port), condition: what + failure.conditionDescription)
+                throw AssociationFailure(category: .query, reason: diagnosis.sentence, evidence: NodeVerificationEvidence(
+                    step: .association, condition: failure.conditionDescription, rejection: association.rejectionReason,
+                    connectError: diagnosis.connectError), translatedReason: diagnosis.localizedSentence)
+            }
+            if storageRoles != nil {
+                negotiation = GetStorageNegotiation(associated: true, serviceAccepted: association.acceptsAbstractSyntax(service.rawValue),
+                                                    acceptedStorageContexts: Int(association.acceptedGetStorageContextCount))
             }
             if association.acceptedPresentationContextCount == 0 {
                 Self.errmsg("No Acceptable Presentation Contexts")
-                throw AssociationFailure(category: .query, reason: "No acceptable presentation contexts")
+                // The node accepted the association: it is released, not left
+                // for the closing socket to end as a lost connection.
+                wait?.end()
+                _ = association.releaseAssociation()
+                throw AssociationFailure(category: .query, reason: "No acceptable presentation contexts",
+                                         evidence: NodeVerificationEvidence(step: .presentationContexts))
+            }
+            if negotiation == .storageRefused {
+                // Nothing can arrive on this association, so the C-GET is not
+                // sent on it. The node accepted it: it is released, not aborted.
+                wait?.end()
+                if verbose { print("Releasing Association") }
+                if let failure = association.releaseAssociation(), verbose {
+                    Self.errmsg("Association Release Failed:\n\(failure.conditionDescription)")
+                }
+                if storageRoles?.anotherFollows == true { throw StorageRolesRefused() }
+                if let storageRoles { getRetrieveRefusal?.record(negotiation, endOf: storageRoles) }
+                // And for the retrieve of several studies this one is part of.
+                if let storageRoles { getBatchRefusal?.record(negotiation, endOf: storageRoles, by: getStorageRoleNode) }
+                throw AssociationFailure(category: .query, reason: GetStorageRoles.refusedInEveryFormReason, refusedInEveryForm: true)
             }
 
             let dataset = identifier?.dataset()
@@ -291,9 +428,13 @@ extension DCMTKQueryNode {
                 var status: UInt16 = 0xffff
                 condition = association.echo(withStatus: &status)
                 if condition == nil && status != 0 {
-                    throw AssociationFailure(category: .verification, reason: String(format: "C-ECHO returned status 0x%04x", status))
+                    throw AssociationFailure(category: .verification, reason: String(format: "C-ECHO returned status 0x%04x", status),
+                                             evidence: NodeVerificationEvidence(step: .echo, status: status))
                 }
-                if condition != nil { succeed = false }
+                if let failure = condition {
+                    succeed = false
+                    verificationEvidence = NodeVerificationEvidence(step: .echo, condition: failure.conditionDescription)
+                }
             case .findStudyRoot:
                 if condition == nil {
                     if let dataset { condition = find(on: association, identifier: dataset, wait: wait) }
@@ -321,7 +462,8 @@ extension DCMTKQueryNode {
                     if verbose { print("Releasing Association") }
                     if let failure = association.releaseAssociation() {
                         if verbose { Self.errmsg("Association Release Failed:\n\(failure.conditionDescription)") }
-                        throw AssociationFailure(category: .query, reason: "Association Release Failed " + failure.conditionDescription)
+                        throw AssociationFailure(category: .query, reason: "Association Release Failed " + failure.conditionDescription,
+                                                 evidence: NodeVerificationEvidence(step: .release, condition: failure.conditionDescription))
                     }
                 }
             } else if let failure = condition, failure.conditionKind == .peerRequestedRelease {
@@ -329,9 +471,14 @@ extension DCMTKQueryNode {
                 if verbose { print("Aborting Association") }
                 let reason = "Protocol Error: peer requested release (Aborting) " + failure.conditionDescription
                 if let abort = association.closeTransportConnection(), verbose { Self.errmsg("Association Abort Failed:\n\(abort.conditionDescription)") }
-                throw AssociationFailure(category: .query, reason: reason)
+                throw AssociationFailure(category: .query, reason: reason,
+                                         toldByGet: (failure as NSError).userInfo[Self.toldByGetKey] != nil)
             } else if let failure = condition, failure.conditionKind == .peerAbortedAssociation {
                 if verbose { print("Peer Aborted Association") }
+                // A C-MOVE or C-GET the peer aborted has no answer: it told its
+                // notice itself, and its retrieve must not take it as delivered
+                // and ask the same node again at once.
+                if service == .moveStudyRoot || service.isGet { succeed = false }
             } else if let failure = condition {
                 if verbose {
                     Self.errmsg("SCU Failed:\n\(failure.conditionDescription)")
@@ -339,24 +486,49 @@ extension DCMTKQueryNode {
                 }
                 let reason = "SCU Failed " + failure.conditionDescription
                 if let abort = association.closeTransportConnection(), verbose { Self.errmsg("Association Abort Failed:\n\(abort.conditionDescription)") }
-                throw AssociationFailure(category: .query, reason: reason)
+                throw AssociationFailure(category: .query, reason: reason,
+                                         toldByGet: (failure as NSError).userInfo[Self.toldByGetKey] != nil)
             }
+        } catch is StorageRolesRefused {
+            // Another association follows: nothing is told, and nothing waits.
+            succeed = false
         } catch {
             let failure = error as? AssociationFailure ?? AssociationFailure(category: .query, reason: "\(error)")
             // The whole configuration, in a fixed order, so the report from a
             // machine that works and the report from one that does not differ
             // only where the configurations do.
-            let response = "\(called)  /  \(host):\(_port)\r\r\(failure.category.rawValue)\r\(failure.reason)\r\r\(nodeConfigurationDescription)"
-            if quietly {
+            // The notice is read by the user: its title line, the sentences of
+            // the app and the settings are in their language. The log below
+            // keeps the fixed texts.
+            let response = "\(called)  /  \(host):\(_port)\r\r\(failure.localizedCategory)\r\(failure.localizedReason)\r\r\(nodeConfigurationDescription)"
+            // A refusal of every form is told from a quiet attempt too: no level follows it.
+            if quietly && !failure.refusedInEveryForm {
                 NSLog("---- %@: %@ (another level follows)", failure.category.rawValue, failure.reason)
             } else if !verifying && !_abortAssociation && !Thread.current.isCancelled {
                 if showErrorMessageValue {
-                    Self.postNotice(NSLocalizedString("Query Failed (1)", comment: ""), response)
+                    let held = failure.refusedInEveryForm && getBatchRefusal?.hold(notice: response, of: getStorageRoleNode) == true
+                    if !held && !failure.toldByGet { Self.postNotice(NSLocalizedString("Query Failed (1)", comment: ""), response) }
+                    // Held: in a retrieve of several studies the refusal of every
+                    // form is the batch's to tell, once it has ended, in one
+                    // notice with how many of them the node did not send.
+                    if failure.refusedInEveryForm { getRetrieveRefusal?.markTold() }
                 } else {
                     Self.applicationNotices.notify(title: NSLocalizedString("Query Failed (1)", comment: ""), description: response, name: "autoquery")
                 }
+            } else if failure.refusedInEveryForm && !verifying,
+                      getBatchRefusal?.hold(notice: response, of: getStorageRoleNode) == true {
+                // Given up meanwhile, as a turn of a queued retrieve that
+                // yields is: nothing is told now, and the batch keeps the
+                // notice. The turn that resumes does not ask the node again, so
+                // this is the only notice of the refusal there will be; without
+                // it the batch ended with these items told as incomplete and
+                // nothing said of why. A batch given up for good tells nothing.
+                getRetrieveRefusal?.markTold()
             }
             NSLog("---- DCMTKQueryNode failed: %@", failure.reason)
+            // The evidence of the echo itself, when it has one, says more
+            // than the abort that followed it.
+            if verifying && verificationEvidence == nil { verificationEvidence = failure.evidence }
             succeed = false
             Thread.sleep(forTimeInterval: 0.05)
         }
@@ -365,7 +537,7 @@ extension DCMTKQueryNode {
         // two minutes after this, when no thread can be using them any more.
         association = nil
         if self.association.secureConnection { removeSecureTransportFiles(uniqueStringID: uniqueStringID) }
-        return succeed
+        return (succeed, negotiation)
     }
 
     /// Asks for the association on a thread, and waits for it while the
@@ -546,10 +718,12 @@ extension DCMTKQueryNode {
     }
 
     /// The Failed SOP Instance UID List of a response: what the peer said it
-    /// cannot send.
-    private func recordFailedIdentifiers(_ failed: String?) {
+    /// cannot send. `status` is the final status of the request that named
+    /// them: what a request the peer failed names is not asked again by the
+    /// second pass of this retrieve.
+    private func recordFailedIdentifiers(_ failed: String?, status: UInt) {
         guard let failed, let inventory = currentRetrieveInventory() else { return }
-        for uid in failed.components(separatedBy: "\\") where !uid.isEmpty { inventory.recordPeerFailedUID(uid) }
+        for uid in failed.components(separatedBy: "\\") where !uid.isEmpty { inventory.recordPeerFailedUID(uid, requestStatus: status) }
     }
 
     /// The C-MOVE and C-GET operations under way in the process, by node.
@@ -578,13 +752,22 @@ extension DCMTKQueryNode {
         countOfSuboperations = completed + failed + warnings + remaining
         countOfSuccessfulSuboperations = completed
         let inventory = currentRetrieveInventory()
-        inventory?.record(operation: "C-MOVE", status: status, completed: completed, failed: failed, warnings: warnings, remaining: remaining)
-        recordFailedIdentifiers(result.failedSOPInstanceUIDs)
+        // What the node answered, and only that: an operation that ended on a
+        // condition (an aborted association, a time that ran out) has no answer,
+        // and its zero counters are not those of a request that ended clean.
+        if result.condition == nil {
+            inventory?.record(operation: "C-MOVE", status: status, completed: completed, failed: failed, warnings: warnings, remaining: remaining)
+        }
+        recordFailedIdentifiers(result.failedSOPInstanceUIDs, status: status)
         if Thread.current.isCancelled { reportRetrieveCancellation("C-MOVE", confirmed: result.conditionGood && result.status == 0xfe00) }
         if let condition = result.condition {
             NSLog("---- C-MOVE failed: %@", condition.conditionText)
             if showErrorMessageValue && !Thread.current.isCancelled {
-                Self.postNotice(NSLocalizedString("Move Failed", comment: ""), "\(condition.conditionText)\r\r\(nodeConfigurationDescription)")
+                // As for C-GET: the meaning in the user's language when it is
+                // recognised, the DCMTK text in the log line above.
+                let reason = NetworkDiagnosis.retrieveExplanation(condition.conditionText, in: .main)
+                Self.postNotice(NSLocalizedString("Move Failed", comment: ""), "\(reason)\r\r\(nodeConfigurationDescription)")
+                retrieveFailureTold = true
             }
         } else {
             let completion = RetrieveCompletion(operation: "C-MOVE", status: status, statusText: result.moveStatusText,
@@ -593,13 +776,15 @@ extension DCMTKQueryNode {
             // failure, and the association is released as if nothing were
             // missing. The counts are the only thing that says otherwise, so
             // they are what is reported - and the retrieval is not turned into
-            // an error, because an image-level retrieve cancels its thread on
-            // one and would stop fetching the instances that are still to come.
+            // an error, because an image-level retrieve counts an error as a
+            // failed request and would ask the study or the series over again.
             if !completion.everythingArrived {
                 result.printResponse()
                 NSLog("---- %@", completion.summary)
+                // The notice in the user's language; the log above in English.
                 if showErrorMessageValue && inventory?.inventoryConfirmed != true && !Thread.current.isCancelled {
-                    Self.postNotice(NSLocalizedString("Move Failed", comment: ""), "\(completion.summary)\r\r\(nodeConfigurationDescription)")
+                    Self.postNotice(NSLocalizedString("Move Failed", comment: ""), "\(completion.localizedSummary)\r\r\(nodeConfigurationDescription)")
+                    retrieveFailureTold = true
                 }
             }
         }
@@ -633,21 +818,35 @@ extension DCMTKQueryNode {
         countOfSuboperations = completed + failed + warnings + remaining
         countOfSuccessfulSuboperations = completed
         let inventory = currentRetrieveInventory()
-        inventory?.record(operation: "C-GET", status: status, completed: completed, failed: failed, warnings: warnings, remaining: remaining)
-        recordFailedIdentifiers(result.failedSOPInstanceUIDs)
+        // What the node answered, and only that: an operation that ended on a
+        // condition (an aborted association, a time that ran out) has no answer,
+        // and its zero counters are not those of a request that ended clean.
+        if result.condition == nil {
+            inventory?.record(operation: "C-GET", status: status, completed: completed, failed: failed, warnings: warnings, remaining: remaining)
+        }
+        recordFailedIdentifiers(result.failedSOPInstanceUIDs, status: status)
         // Only C-GET: its stores arrive on this association, so what did not
-        // arrive is known here.
+        // arrive is known here. What the node named is what it said failed.
         var onlyUnoffered = false
         if result.conditionGood && !Thread.current.isCancelled, let inventory, let instances = requested.instances {
+            let named = (result.failedSOPInstanceUIDs ?? "").components(separatedBy: "\\")
             onlyUnoffered = inventory.recordUnsent(requested: instances, series: requested.series, status: status,
-                                                   failed: failed, remaining: remaining)
+                                                   failed: failed, remaining: remaining, named: named)
         }
         if Thread.current.isCancelled { reportRetrieveCancellation("C-GET", confirmed: result.conditionGood && result.status == 0xfe00) }
         var condition = result.condition
         if let failure = result.condition {
             NSLog("---- C-GET failed: %@", failure.conditionText)
             if showErrorMessageValue && !Thread.current.isCancelled {
-                Self.postNotice(NSLocalizedString("Get Failed", comment: ""), "\(failure.conditionText)\r\r\(nodeConfigurationDescription)")
+                // The notice says what the condition means in the user's
+                // language when the diagnosis recognises it; the DCMTK text
+                // itself stays in the log line above.
+                let reason = NetworkDiagnosis.retrieveExplanation(failure.conditionText, in: .main)
+                Self.postNotice(NSLocalizedString("Get Failed", comment: ""), "\(reason)\r\r\(nodeConfigurationDescription)")
+                retrieveFailureTold = true
+                // Told, with the listing confirmed or not: the association
+                // that carried the request does not tell it again.
+                condition = Self.toldByGet(failure as NSError)
             }
         } else {
             let statusText = HorosDIMSEPolicy.cGetStatusDescription(status)
@@ -660,15 +859,28 @@ extension DCMTKQueryNode {
                 NSLog("---- %@: only instances of storage classes this C-GET does not offer", completion.summary)
             } else if !completion.everythingArrived {
                 NSLog("---- %@", completion.summary)
-                // A completed association with failed sub-operations can be
-                // repaired by the bounded inventory retry. A refused request
-                // still triggers the fallback.
-                let recoverablePartial = inventory?.inventoryConfirmed == true && (result.status == 0xb000 || result.status == 0xa702)
+                // Sub-operations refused for want of resources may pass: the
+                // bounded inventory retry asks for them again. Any other
+                // ending fails the request, the warning that some
+                // sub-operations failed (0xB000) as a failure does: the series
+                // with something left are asked at the SERIES level, and what
+                // the node named is not asked again.
+                let recoverablePartial = inventory?.inventoryConfirmed == true && result.status == 0xa702
+                // What did not arrive is told once. With a confirmed listing,
+                // once the retrieve has ended, in its summary, after the level
+                // and the rounds that ask for it again; without one, now, in
+                // the notice below.
+                let toldNow = showErrorMessageValue && inventory?.inventoryConfirmed != true && !Thread.current.isCancelled
                 if !Thread.current.isCancelled && !recoverablePartial {
-                    condition = IsiXDCMTKError.receiveFailedError(withText: completion.summary)
+                    let failure = IsiXDCMTKError.receiveFailedError(withText: completion.summary) as NSError
+                    // Either way the association that carried the request
+                    // logs it and does not tell it again as a failed query.
+                    condition = inventory?.inventoryConfirmed == true || toldNow ? Self.toldByGet(failure) : failure
                 }
-                if showErrorMessageValue && inventory?.inventoryConfirmed != true && !Thread.current.isCancelled {
-                    Self.postNotice(NSLocalizedString("Get Failed", comment: ""), "\(completion.summary)\r\r\(nodeConfigurationDescription)")
+                // The notice in the user's language; the log above in English.
+                if toldNow {
+                    Self.postNotice(NSLocalizedString("Get Failed", comment: ""), "\(completion.localizedSummary)\r\r\(nodeConfigurationDescription)")
+                    retrieveFailureTold = true
                 }
             }
         }

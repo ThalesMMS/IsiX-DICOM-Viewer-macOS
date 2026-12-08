@@ -19,6 +19,9 @@ The stretched and transverse views:
   mouse up now sends no «did edit»: the count went to -1 and undo stopped;
 - without a centerline, the stretched view finds no node near the mouse,
   where a zero vector made a click near the origin insert one;
+- a node dragged in the stretched view is placed from the picture shown at
+  the mouse down (path, centerline, normal, mid-height and spacing), never at
+  the origin, and the nodes stay drawn while it is dragged;
 - the vectors and tangents of the transverse export lines are freed;
 - the transverse view copies its display info, as its header declares, asks
   for a new slice only when the path's sections differ (the comparison is run
@@ -122,11 +125,31 @@ check(flags == 2, 'the stretched view does not record which node drags sent «wi
 did = re.search(r'if\s+_isEditingDraggedNode\s*\{\s*self\._sendDidEditCurvedPath\(\)\s*\}', up)
 check(did is not None, 'the stretched view sends «did edit» after a click on an end node, which sent no «will edit»')
 check('_isEditingDraggedNode = false' in up, 'the stretched view keeps the edit flag of the last drag')
-for name, signature in [('mouseDown', 'override dynamic func mouseDown(with event: NSEvent)'),
-                        ('mouseMoved', 'override dynamic func mouseMoved(with theEvent: NSEvent)')]:
+# mouseDown and mouseMoved measure the distance to the centerline through one
+# helper, which finds no point without a centerline.
+closest = block(stretched, 'private func _closestCenterlinePoint(toPixVector')
+check('relativePositionClosest' in closest and 'guard let centerlinePath = _centerlinePath else { return nil }' in closest,
+      'the stretched view measures the distance to a missing centerline from a zero vector')
+nodes_shown = block(stretched, 'private func _updateDrawAllNodes(forPixVector')
+check('self._closestCenterlinePoint(toPixVector:' in nodes_shown,
+      'the stretched view shows its nodes without measuring the distance to the centerline')
+for name, signature, helper in [('mouseDown', 'override dynamic func mouseDown(with event: NSEvent)', 'self._closestCenterlinePoint(toPixVector:'),
+                                ('mouseMoved', 'override dynamic func mouseMoved(with theEvent: NSEvent)', 'self._updateDrawAllNodes(forPixVector:')]:
     body = block(stretched, signature)
-    check('_centerlinePath?.relativePositionClosest' not in body and 'if let centerlinePath = _centerlinePath' in body,
-          'the stretched view\'s %s measures the distance to a missing centerline from a zero vector' % name)
+    check('relativePositionClosest' not in body and helper in body,
+          'the stretched view\'s %s measures the distance to the centerline without the helper that knows it can be missing' % name)
+# A node drag places the node from the picture shown at the mouse down only
+# (the arithmetic is tested by StretchedReformatGeometryTests of IsiXGeometry).
+check('_nodeDragPicture = _isDraggingNode && _draggedNode >= 0 ? _shownPicture : nil' in down,
+      'the stretched view does not keep, at the mouse down, the picture a node drag reads its positions from')
+node_drag = block(block(stretched, 'override dynamic func mouseDragged(with event: NSEvent)'), 'if _isDraggingNode {')
+check('_nodeDragPicture?.point(atColumn:' in node_drag and 'bezierPath' not in node_drag and 'N3VectorZero' not in node_drag,
+      'the stretched view moves a dragged node from the path the drag has changed, or to the origin')
+check('_nodeDragPicture = nil' in up and '_nodeDragPicture = nil' in block(stretched, 'override dynamic func keyDown(with theEvent: NSEvent)'),
+      'the stretched view keeps the picture of a node drag after the mouse up or the node\'s deletion')
+check('_nodeDragPicture.map { N3Vector($0.midHeightPoint) }' in block(stretched, 'private func _sendNewRequest()'),
+      'the pictures made during a node drag do not keep the mid-height of the picture the drag reads its rows from')
+check('_isDraggingNode ||' in nodes_shown, 'the stretched view hides its nodes while one is dragged off the centerline shown')
 export_lines = stretched[stretched.find('if exportTransverseSliceInterval > 0 {'):]
 export_lines = block(export_lines, 'if exportTransverseSliceInterval > 0 {')
 check(re.search(r'defer\s*\{\s*free\(vectors\)\s*free\(tangents\)\s*\}', export_lines) is not None,
@@ -202,5 +225,5 @@ if failures:
     sys.exit(1)
 print('PASS: the CPR plane views ask for the assisted message, notify only a deletion, '
       'move the cross to nodes only, swap flipped arrows once and release their ROI objects; '
-      'the stretched view pairs its edits and frees its export lines; '
+      'the stretched view pairs its edits, places a dragged node from the picture shown at the mouse down and frees its export lines; '
       'the transverse view copies its display info, compares sections and skips planes without data')

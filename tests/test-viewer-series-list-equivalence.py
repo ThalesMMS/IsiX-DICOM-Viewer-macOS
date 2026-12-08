@@ -2571,6 +2571,20 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-list-') as tmp:
                             '@MainActor final class ViewerRegistryStandIn {\n    var severalViewersAreOnScreen: Bool { false }\n}\n'
                             'extension SeriesListIdentification {\n'
                             '    static func study(of viewer: AnyObject?) -> SeriesIdentity.Study { .current }\n}\n')
+        # A window alone on screen has the colours of a previous exam only when
+        # the Viewers pane asks: here it does not, as the application is installed.
+        if b'PreviousStudyMark.coloursLoneWindow' in list_presenter:
+            window_study = (window_study[0], window_study[1]
+                            + '@MainActor enum PreviousStudyMark {\n    static var coloursLoneWindow: Bool { false }\n}\n')
+        # A hidden list makes no cell and still has the windows marked, which
+        # the Objective-C left to the next build of a shown list. The marking
+        # is the application's, and its call for a hidden list is checked in
+        # the presenter's source by test-previous-study-mark.py: here it does
+        # nothing, and everything else a hidden list does is compared.
+        if b'ViewerStudyColouring.markDisplayedViewers(asking: viewer)' in list_presenter:
+            window_study = (window_study[0], window_study[1]
+                            + '@MainActor enum ViewerStudyColouring {\n'
+                              '    static func markDisplayedViewers(asking viewer: ViewerController) {}\n}\n')
         # The graphs the presenters are made over: the process's browser (the
         # stand-in's +currentBrowser), application controller and preferences.
         # The database window's graph holds the same browser.
@@ -2728,6 +2742,17 @@ int main(int argc, const char **argv) { @autoreleasepool {
         # series instead, which the Objective-C did not have.
         if 'cell.windowNumber' not in dock:
             expected = [line for line in expected if ' windowNumber ' not in line]
+        # A build of the list marks the windows once, through the
+        # application's marking (a stand-in that does nothing here), and the
+        # series menu marks nothing: the Objective-C had every view of the
+        # window compute the colours of all the windows, in the build of the
+        # list and again in the build of the menu. That the marking is there,
+        # once and before the menu, is checked in the sources by
+        # test-previous-study-mark.py; a view that still computes them in the
+        # Swift shows here as a record the reference no longer has.
+        menu = ROOT / 'Horos/Sources/ViewerController+SeriesPopup.swift'
+        if 'computeColor()' not in dock and menu.is_file() and 'computeColor()' not in menu.read_text():
+            expected = [line for line in expected if not line.endswith(' computeColor')]
         # The list's pictures are decoded off the main thread now, and arrive
         # after the cells are filled: what is compared is everything else.
         picture = re.compile(r'^(DCMPix |CheckLoad |generateThumbnail |exception HarnessPix cannot read |cell\d+ set(Alternate)?Image: )')

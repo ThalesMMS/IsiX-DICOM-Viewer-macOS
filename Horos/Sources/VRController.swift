@@ -183,7 +183,9 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
     /// Not retained, as the former class did not: VRView drops the fusion when
     /// the fused viewer closes, and -CloseViewerNotification: forgets it.
     /// Kept weak, which no offset can export: the unretained copy beside it
-    /// is the SDK's variable, written with it and read by nothing here.
+    /// is the SDK's variable, written with it and read by nothing here. The
+    /// weak one empties itself without a write; the fused viewer clears the
+    /// copy as it is released (UnretainedViewers).
     nonisolated(unsafe) final weak var blendingControllerStorage: ViewerController? { didSet { blendingControllerOfSDK = blendingControllerStorage } }
     nonisolated(unsafe) final unowned(unsafe) var blendingControllerOfSDK: ViewerController?
     nonisolated(unsafe) final var minimumValueStorage: Float = 0
@@ -387,6 +389,7 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
         horosSlicesFromFiles = vC.map { !$0.postprocessed() } ?? false
         horosRecordSliceGeometry()
         blendingControllerStorage = bC
+        UnretainedViewers.note(self, keeps: bC) { $0.blendingControllerOfSDK = nil }
         if let bC { blendingPixList = bC.pixList() }
 
         // Find Minimum Value

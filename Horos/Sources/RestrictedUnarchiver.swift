@@ -55,11 +55,11 @@ public enum RestrictedUnarchiverError: Error, CustomStringConvertible {
 public final class RestrictedUnarchiver: NSObject {
 
     /// An array of ROIs (an SR, a .roi file, the ROI pasteboard) or of arrays
-    /// of them (a .rois_series file): the classes ROI and its subclass
-    /// HorosVolumeLengthROI archive, MyPoint, and the Foundation and AppKit
-    /// values they hold.
+    /// of them (a .rois_series file): the classes ROI and its subclasses
+    /// HorosVolumeLengthROI and IsiXVolumePathROI archive, MyPoint, and the
+    /// Foundation and AppKit values they hold.
     @objc public static let roiClassNames: Set<String> = [
-        "ROI", "HorosVolumeLengthROI", "MyPoint",
+        "ROI", "HorosVolumeLengthROI", "IsiXVolumePathROI", "MyPoint",
         "NSObject", "NSArray", "NSMutableArray", "NSDictionary", "NSMutableDictionary",
         "NSString", "NSMutableString", "NSNumber", "NSValue", "NSData", "NSMutableData", "NSColor",
     ]

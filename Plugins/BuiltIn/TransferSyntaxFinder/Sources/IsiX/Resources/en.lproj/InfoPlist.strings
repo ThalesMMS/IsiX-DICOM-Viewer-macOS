@@ -1,0 +1,2 @@
+/* The line the application's plugin manager shows under the plugin's name. */
+"CFBundleGetInfoString" = "Finds the studies of the database whose files have a given transfer syntax, and makes albums of them.";

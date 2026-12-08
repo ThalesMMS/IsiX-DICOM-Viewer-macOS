@@ -180,7 +180,7 @@ public enum ROICSVExport {
         case TypeCode.brush: return "Brush"
         case TypeCode.layer: return "Layer"
         case TypeCode.axis: return "Axis"
-        case TypeCode.dynamicAngle: return "Dynamic Angle"
+        case TypeCode.dynamicAngle: return "Cobb's Angle"
         case TypeCode.curved: return "Curved"
         case TypeCode.tagt: return "TAGT"
         default: return "Type \(code)"

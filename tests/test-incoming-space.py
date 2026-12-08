@@ -259,6 +259,7 @@ struct DICOMTriageMetadata {
 @MainActor final class BrowserController: NSObject {
     nonisolated(unsafe) static var current: BrowserController?
     nonisolated static func currentBrowser() -> BrowserController! { current }
+    nonisolated static func defaultFolderSizeForDB() -> Int32 { 10000 }
     nonisolated(unsafe) var database: DicomDatabase?
     @objc func outlineViewRefresh() {}
     override func perform(_ selector: Selector, with argument: Any?, afterDelay delay: TimeInterval) { refreshes += 1 }
@@ -293,6 +294,14 @@ final class ProcessGraph: Sendable {
     }
     @MainActor var appController: AppController? { AppController.shared() }
     @MainActor var currentBrowser: BrowserController? { BrowserController.current }
+    @MainActor func viewersShow(studyInstanceUID: String) -> Bool { false }
+}
+
+// Nobody waits for a study here: an instance queued asks for no pass of its own.
+final class RetrieveViewing: Sendable {
+    static let shared = RetrieveViewing()
+    func importNudgeWanted(studyUID: String, at now: TimeInterval) -> Bool { false }
+    func shownStudyCheckWanted(studyUID: String, at now: TimeInterval) -> Bool { false }
 }
 
 class DicomDatabase: NSObject, @unchecked Sendable {
@@ -310,6 +319,16 @@ class DicomDatabase: NSObject, @unchecked Sendable {
     nonisolated(unsafe) var full = false
     nonisolated(unsafe) var files = false
     nonisolated(unsafe) var imports: (DicomDatabase) -> Int = { _ in 0 }
+    // The database folder and the index, of a database that has them; a
+    // context of the database answers with those of its main database.
+    nonisolated(unsafe) var base: String?
+    nonisolated(unsafe) var context: NSManagedObjectContext?
+    var baseDirPath: String! { main?.base ?? base }
+    func dataDirPath() -> String! { baseDirPath.map { $0 + "/DATABASE.noindex" } }
+    var managedObjectContext: NSManagedObjectContext! { main?.context ?? context }
+    // What was given to the index, with its options, kept by the main database.
+    nonisolated(unsafe) var givenFiles: [[String]] = []
+    nonisolated(unsafe) var givenOptions: [String: Bool] = [:]
 
     init(name: String, incoming: String) {
         self.name = name
@@ -349,6 +368,9 @@ class DicomDatabase: NSObject, @unchecked Sendable {
                   importedFiles: Bool, returnArray: Bool, unindexedPaths: NSMutableArray?) -> NSArray? {
         indexed = ["post": postNotifications, "dicomOnly": dicomOnly, "reread": rereadExistingItems, "generated": generatedByOsiriX,
                    "imported": importedFiles, "returned": returnArray, "thread": Thread.current.description]
+        let keeper = main ?? self
+        keeper.givenFiles.append((paths as? [String]) ?? [])
+        keeper.givenOptions = ["dicomOnly": dicomOnly, "reread": rereadExistingItems, "imported": importedFiles]
         unindexedPaths?.add("left.dcm")
         return (paths?.subarray(with: NSRange(location: 0, length: 1)) as NSArray?)
     }
@@ -367,7 +389,9 @@ final class RemoteDatabase: DicomDatabase, @unchecked Sendable {
 
 ACTOR_DRIVER=r'''
 import AppKit
+import CoreData
 import Foundation
+import IsiXDatabase
 SWIFT_DEFAULTS
 
 func check(_ ok: Bool, _ message: String) {
@@ -592,6 +616,80 @@ _ = ingest.indexReturningIDs(["a.dcm"], preset: .mediaScan, in: db)
 check(db.indexed["post"] as? Bool == false && db.indexed["imported"] as? Bool == true, "the media preset did not reach the indexer")
 check(ingest.index(["a.dcm", "b.dcm"], preset: .generated) == 1, "the port does not say how many images were added")
 check(db.indexed["generated"] as? Bool == true, "the port did not pass the preset")
+
+// What an earlier run copied into the data folder and did not index (it quit,
+// or crashed, between the copy and the index) is indexed where it is at the
+// first pass, once, with the options of the import that copied it. The files
+// the index already has and those that are gone are left out, and a batch an
+// import of this run still has is left to it.
+func index(holding numbers: [Int]) -> NSManagedObjectContext {
+    let image = NSEntityDescription()
+    image.name = "Image"
+    image.managedObjectClassName = "NSManagedObject"
+    func attribute(_ name: String, _ type: NSAttributeType) -> NSAttributeDescription {
+        let attribute = NSAttributeDescription()
+        attribute.name = name
+        attribute.attributeType = type
+        attribute.isOptional = true
+        return attribute
+    }
+    image.properties = [attribute("pathNumber", .integer32AttributeType), attribute("pathString", .stringAttributeType),
+                        attribute("storedInDatabaseFolder", .booleanAttributeType)]
+    let model = NSManagedObjectModel()
+    model.entities = [image]
+    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+    _ = try! coordinator.addPersistentStore(ofType: NSInMemoryStoreType, configurationName: nil, at: nil, options: nil)
+    let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+    context.persistentStoreCoordinator = coordinator
+    context.performAndWait {
+        for number in numbers {
+            let row = NSManagedObject(entity: image, insertInto: context)
+            row.setValue(number, forKey: "pathNumber")
+            row.setValue(true, forKey: "storedInDatabaseFolder")
+        }
+        try! context.save()
+    }
+    return context
+}
+let base = (NSTemporaryDirectory() as NSString).appendingPathComponent("copied-not-indexed-" + UUID().uuidString)
+let numbered = base + "/DATABASE.noindex/10000"
+try! FileManager.default.createDirectory(atPath: numbered, withIntermediateDirectories: true)
+let copies = (1...3).map { numbered + "/\($0).dcm" }
+for copy in copies { check(FileManager.default.createFile(atPath: copy, contents: original), "fixture write") }
+db.base = base
+db.context = index(holding: [1])
+let journal = ingest.copiedFilesJournal(of: db)!
+try! FileManager.default.createDirectory(atPath: journal.folder, withIntermediateDirectories: true)
+let left = journal.folder + "/left.plist"
+let leftBatch: [String: Any] = ["preset": "dragAndDropAnything", "files": ["10000/1.dcm", "10000/2.dcm", "10000/3.dcm", "10000/4.dcm"]]
+try! PropertyListSerialization.data(fromPropertyList: leftBatch, format: .binary, options: 0).write(to: URL(fileURLWithPath: left))
+let own = journal.record([copies[2]], preset: "dragAndDropDICOM")!
+db.files = false
+db.givenFiles = []
+db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
+idle(db)
+check(db.givenFiles == [[copies[1], copies[2]]], "the copies an earlier run left were not indexed, or not only those the index lacks: \(db.givenFiles)")
+check(db.givenOptions == ["dicomOnly": false, "reread": true, "imported": true], "the copies left were not indexed with the options of their import: \(db.givenOptions)")
+check(!FileManager.default.fileExists(atPath: left), "a batch indexed at launch stays written down")
+check(FileManager.default.fileExists(atPath: own.path), "a batch an import of this run still has was struck out")
+db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
+idle(db)
+check(db.givenFiles.count == 1, "the copies left were indexed twice")
+// Quitting cancels the indexing part way: the batch stays for the next launch.
+try! PropertyListSerialization.data(fromPropertyList: leftBatch, format: .binary, options: 0).write(to: URL(fileURLWithPath: left))
+let cancelled = Thread {
+    Thread.current.cancel()
+    ingest.indexCopiesLeftByEarlierRuns(in: db)
+}
+cancelled.start()
+eventually("a cancelled indexing of the copies left ends") { cancelled.isFinished }
+check(FileManager.default.fileExists(atPath: left), "a batch whose indexing was cancelled was struck out")
+try! FileManager.default.removeItem(atPath: left)
+journal.clear(own)
+check(!FileManager.default.fileExists(atPath: journal.folder), "the folder of the batches outlives the last of them")
+db.base = nil
+db.context = nil
+try? FileManager.default.removeItem(atPath: base)
 
 // Quitting cancels the pass under way, listed or not, and waits for it.
 let inside = DispatchSemaphore(value: 0)

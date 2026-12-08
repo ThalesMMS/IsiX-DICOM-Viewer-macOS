@@ -307,3 +307,93 @@ public struct IsiXDerivedSeries: Sendable, Equatable {
         self.windowLevel = windowLevel
     }
 }
+
+/// The images of one phase of a viewer's series as one block of voxels,
+/// copied: what `IsiXViewer.volume(phase:progress:)` reads off the main actor.
+///
+/// The voxels are the Float32 values `IsiXImage.scalarPixels` gives for each
+/// image, in modality units (stored values after the rescale slope and
+/// intercept of each image, which `attributes` keeps, or SUV when
+/// `attributes[slice].isSUV`), slice after slice in the order of the viewer's
+/// slices (`slice` of the other calls), each slice row after row: the voxel at
+/// `column`, `row` and `slice` is `voxels[(slice * rows + row) * columns +
+/// column]`. `geometries` places each slice in the patient's millimetres. Like
+/// every value the kit returns, the block is the plugin's: nothing in it points
+/// into the viewer's memory, it stays valid after the viewer closes, and it can
+/// be read on any thread.
+public struct IsiXVolume: Sendable {
+    public let viewerID: IsiXViewerID
+    public let phase: Int
+    public let columns: Int
+    public let rows: Int
+    /// The number of images, one slice each.
+    public let slices: Int
+    /// `columns * rows * slices` values.
+    public let voxels: [Float]
+    /// The geometry of each slice, in order.
+    public let geometries: [IsiXImageGeometry]
+    /// The attributes of each slice, in order.
+    public let attributes: [IsiXImageAttributes]
+
+    /// Throws `dimensionMismatch` unless there is a geometry and attributes
+    /// for each slice, each geometry has `columns` and `rows`, and there are
+    /// `columns * rows` voxels for each slice.
+    @_spi(IsiXHost)
+    public init(viewerID: IsiXViewerID, phase: Int, columns: Int, rows: Int, voxels: [Float],
+                geometries: [IsiXImageGeometry], attributes: [IsiXImageAttributes]) throws {
+        let (plane, overflow) = columns.multipliedReportingOverflow(by: rows)
+        guard columns > 0, rows > 0, !overflow, !geometries.isEmpty, attributes.count == geometries.count,
+              geometries.allSatisfy({ $0.columns == columns && $0.rows == rows }),
+              voxels.count / plane == geometries.count, voxels.count % plane == 0 else {
+            throw IsiXPluginError.dimensionMismatch
+        }
+        self.viewerID = viewerID
+        self.phase = phase
+        self.columns = columns
+        self.rows = rows
+        self.slices = geometries.count
+        self.voxels = voxels
+        self.geometries = geometries
+        self.attributes = attributes
+    }
+
+    /// The value of one voxel.
+    public subscript(column: Int, row: Int, slice: Int) -> Float {
+        voxels[(slice * rows + row) * columns + column]
+    }
+
+    /// The values of one slice, row after row, without a copy.
+    public func values(ofSlice slice: Int) -> ArraySlice<Float> {
+        let plane = columns * rows
+        return voxels[(slice * plane)..<((slice + 1) * plane)]
+    }
+
+    /// Millimetres between the centres of adjacent columns, of the first slice.
+    public var columnSpacing: Double { geometries[0].columnSpacing }
+
+    /// Millimetres between the centres of adjacent rows, of the first slice.
+    public var rowSpacing: Double { geometries[0].rowSpacing }
+
+    /// Millimetres between consecutive slices: the distance from the first
+    /// slice to the last along the normal of the first, over the number of
+    /// intervals between them. A single slice, or slices all at one place,
+    /// take the larger of the slice thickness and the slice interval of the
+    /// first. The thickness of a voxel in `IsiXVolumeStatistics.volume`.
+    public var sliceSpacing: Double { Self.sliceSpacing(of: geometries) }
+
+    /// The volume of one voxel, in mm³: `columnSpacing * rowSpacing *
+    /// sliceSpacing`.
+    public var voxelVolume: Double { abs(columnSpacing * rowSpacing) * sliceSpacing }
+
+    /// `sliceSpacing` for slices placed by `geometries`; 0 without one.
+    @_spi(IsiXHost)
+    public static func sliceSpacing(of geometries: [IsiXImageGeometry]) -> Double {
+        guard let first = geometries.first else { return 0 }
+        if geometries.count > 1, let last = geometries.last {
+            let mean = abs(first.distanceFromPlane(last.imagePosition)) / Double(geometries.count - 1)
+            if mean.isFinite && mean > 0 { return mean }
+        }
+        let fallback = [first.sliceThickness, first.sliceInterval].map(abs).filter(\.isFinite).max() ?? 0
+        return fallback > 0 ? fallback : 0
+    }
+}

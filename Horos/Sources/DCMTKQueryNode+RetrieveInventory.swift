@@ -264,10 +264,13 @@ extension DCMTKQueryNode {
     /// cancelled, with what had arrived.
     func reportRetrieveCancellation(_ operation: String, confirmed: Bool) {
         let expected = operation == "WADO" ? max(countOfSuboperations, numberImagesValue?.uintValue ?? 0) : countOfSuboperations
-        let summary = RetrieveCompletion.cancellationSummary(operation: operation, received: countOfSuccessfulSuboperations,
-                                                             expected: expected, confirmed: confirmed)
+        // The activity and the notice in the user's language; the log in English.
+        let summary = RetrieveCompletion.localizedCancellationSummary(operation: operation, received: countOfSuccessfulSuboperations,
+                                                                      expected: expected, confirmed: confirmed)
+        let logged = RetrieveCompletion.cancellationSummary(operation: operation, received: countOfSuccessfulSuboperations,
+                                                            expected: expected, confirmed: confirmed)
         Thread.current.status = summary
-        NSLog("---- %@", summary)
+        NSLog("---- %@", logged)
         if showErrorMessageValue { Self.postNotice(NSLocalizedString("Retrieve Cancelled", comment: ""), summary) }
     }
 }

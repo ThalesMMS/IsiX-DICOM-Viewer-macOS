@@ -146,6 +146,8 @@ public class HorosVolumeLengthROI: ROI {
     public class func validPayload(_ payload: [String: Any]) -> Bool { true }
 }
 
+public final class VolumePathROI: HorosVolumeLengthROI {}
+
 public class DicomStudy: NSObject {
     public var studyInstanceUID: String!
 }

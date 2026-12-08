@@ -15,8 +15,9 @@ Checked:
   of one leaves the other;
 * the colour and opacity a new ROI gets from the preferences stay as they
   were: a plugin's ROI does not change the next one the user draws;
-* addROI, the brush path of addROI and updateROI apply the draft's or the
-  update's colour and opacity, and the ROI handed back reports them.
+* every path that makes a ROI from a draft (a shape or a brush, alone or in
+  a batch) or changes one from an update (one ROI or many) applies the
+  colour and opacity, and the ROI handed back reports them.
 """
 from pathlib import Path
 import re
@@ -50,9 +51,9 @@ setters = [s.replace('@objc(setOpacity:globally:)\n', '').replace('@objc(setColo
 # Each path that makes or changes a ROI for a plugin applies its colour and
 # opacity, and the snapshot it answers with reports them.
 paths = {
-    'addROI': (r'^    func addROI\(_ draft: IsiXROIDraft\) throws -> IsiXROI \{\n.*?^    \}\n',
-               'Self.applyStyle(color: draft.color, opacity: draft.opacity, to: roi)'),
-    'addBrush': (r'^    private func addBrush\(.*?^    \}\n', 'Self.applyStyle(color: draft.color, opacity: draft.opacity, to: roi)'),
+    'makeShape': (r'^    private func makeShape\(.*?^    \}\n', 'Self.applyStyle(color: draft.color, opacity: draft.opacity, to: roi)'),
+    'makeBrush': (r'^    private func makeBrush\(.*?^    \}\n', 'Self.applyStyle(color: draft.color, opacity: draft.opacity, to: roi)'),
+    'updateROIs': (r'^    func updateROIs\(.*?^    \}\n', 'Self.applyStyle(color: update.color, opacity: update.opacity, to: item.roi)'),
     'updateROI': (r'^    func updateROI\(_ id: IsiXROIID, _ update: IsiXROIUpdate\) throws -> IsiXROI \{\n.*?^    \}\n',
                   'Self.applyStyle(color: update.color, opacity: update.opacity, to: roi)'),
     'snapshot': (r'^    private func snapshot\(.*?^    \}\n', 'color: Self.pluginColor(roi.rgbcolor), opacity: Double(roi.opacity)'),

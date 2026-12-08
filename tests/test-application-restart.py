@@ -103,7 +103,7 @@ check('HorosNativeInstallOperations().relaunch(Bundle.main.bundleURL, diskImage:
 # A copy given its database for one launch must not come back on the one of the Documents folder.
 check('let arguments = ApplicationRestart.arguments(ofLaunch: ProcessInfo.processInfo.arguments, dropping: stale)' in restart,
       'the restart no longer reopens the copy with the arguments of this launch')
-check('quit: { self.finishTermination(sender) }' in restart, 'the restart no longer ends in the rest of quitting')
+check('quit: { self.finishTerminationToReopen(sender) }' in restart, 'the restart no longer ends in the rest of quitting')
 
 # The move of a database out of a synchronized folder: one copy at a time, and
 # the copy that opens is not sent back to the folder that was moved.

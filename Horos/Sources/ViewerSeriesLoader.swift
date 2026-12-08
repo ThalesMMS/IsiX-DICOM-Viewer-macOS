@@ -337,8 +337,17 @@ final class ViewerSeriesLoader {
                     let sizes = loadList.map { memoryImage($0) }
                     guard let lent = ViewerMemory.lentPixels(of: sizes) else { continue }
                     let block = max(x < blocks.count ? Int(blocks[x]) : 0, lent)
-                    guard let volume = malloc(block * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) else { continue }
-                    let volumeData = NSData(bytesNoCopy: volume, length: block * MemoryLayout<Float>.size, freeWhenDone: true)
+                    // Pages of its own, handed back to the system the moment the
+                    // volume is released. A block of this size freed to the
+                    // allocator stays charged to the application for a good while,
+                    // and a series reloaded as it arrives frees one with every
+                    // reload: some hundred slices kept gigabytes of freed memory.
+                    let length = block * MemoryLayout<Float>.size
+                    var address: vm_address_t = 0
+                    guard vm_allocate(mach_task_self_, &address, vm_size_t(max(length, 1)), VM_FLAGS_ANYWHERE) == KERN_SUCCESS,
+                          let pages = UnsafeMutableRawPointer(bitPattern: address) else { continue }
+                    let volume = pages.assumingMemoryBound(to: Float.self)
+                    let volumeData = NSData(bytesNoCopy: pages, length: length, deallocator: releaseVolumePages)
                     multiFrame = self.load(loadList, sizes: sizes, into: volume, volumeData: volumeData, multiFrame: multiFrame, movie: movieViewer,
                                            viewer: viewer, flipped: isFlippedData[x], created: &createdViewer, movieController: &movieController)
                 }
@@ -365,6 +374,9 @@ final class ViewerSeriesLoader {
         if let movieController { createdViewer = movieController }
 
         browser.database?.save() // To save 'dateOpened' field, and allow independentContext to see it
+        // The list shows the studies opened as opened from now on.
+        StudyOpeningCommands.redrawRows(of: toOpenArray.compactMap { ($0.first as? DicomImage)?.series?.study },
+                                        in: browser.horos_databaseOutline)
 
         if preferences[ViewerPreferences.autoTiling], let viewer, preferences[ViewerPreferences.tileWindowsOrderByStudyDate],
            !BrowserObjC.literallyEqual(previousStudy?.studyInstanceUID, viewer.currentStudy()?.studyInstanceUID) {
@@ -536,4 +548,10 @@ final class ViewerSeriesLoader {
         DCMView.setDontListenToSyncMessage(false)
         return multiFrame
     }
+}
+
+/// Hands the pages of a viewer's volume back to the system. The data calls it
+/// on whichever thread drops its last reference.
+private func releaseVolumePages(_ pages: UnsafeMutableRawPointer, _ length: Int) {
+    vm_deallocate(mach_task_self_, vm_address_t(bitPattern: pages), vm_size_t(max(length, 1)))
 }

@@ -92,8 +92,10 @@ import IsiXPluginKit
             let request = IsiXSendRequest(sopInstanceUIDs: sopInstanceUIDs, files: files.map { URL(fileURLWithPath: $0) })
             let result = try network().send(request, to: id)
             if result.failed > 0 {
-                NSLog("%@: %ld of %ld files were not sent to %@: %@", IsiXLegacyOnMain { IsiXLegacyState.shared.context?.info.name } ?? "",
-                      result.failed, result.failed + result.sent, id, result.failureReason ?? "")
+                // The reason the plugin is given is in the user's language:
+                // the application logs it with the send, in English.
+                NSLog("%@: %ld of %ld files were not sent to %@", IsiXLegacyOnMain { IsiXLegacyState.shared.context?.info.name } ?? "",
+                      result.failed, result.failed + result.sent, id)
             }
             return NSNumber(value: result.sent)
         } catch {

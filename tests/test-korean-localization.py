@@ -15,7 +15,6 @@ TARGET = ROOT / 'Horos/Resources/ko.lproj'
 VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue'}
 TEXT_KEYS = {'title', 'toolTip', 'NSDisplayName', 'NSNullPlaceholder',
              'NSNoSelectionPlaceholder', 'NSDisplayPattern'}
-FORMAT = re.compile(r'%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztLq])?[@diuoxXfFeEgGaAcCsSpn%]|%\{[^}]+\}@')
 
 
 def catalog(path):
@@ -47,7 +46,7 @@ def check_value(original, translated):
         assert original.count('%') == translated.count('%'), repr(original)
         assert re.findall(r'\d+(?:\.\d+)?', original) == re.findall(r'\d+(?:\.\d+)?', translated), repr(original)
     else:
-        assert Counter(FORMAT.findall(original)) == Counter(FORMAT.findall(translated)), repr(original)
+        assert residual.format_arguments(original) == residual.format_arguments(translated), repr(original)
     assert translated or not original, f'Empty translation: {original!r}'
     assert unicodedata.normalize('NFC', translated) == translated, f'Noncomposed Hangul: {original!r}'
     assert Counter(c for c in original if c in '\n\r\t') == Counter(c for c in translated if c in '\n\r\t'), f'Changed control escapes: {original!r}'
@@ -69,6 +68,7 @@ TECHNICAL_UI = {'\nRW1wdHkgZmlsdGVyIHdpbGwgcm91dGUD4oCoQUxMIGltYWdlcwo\n',  # ba
     '<<A disc named %@ and containing %d DICOM files was mounted. THIS STRING IS JUST A PLACEHOLDER, no need to localize it.>>',
     'DICOMDIR:', 'WL/WW:', 'CLUT:', 'DICOM 1', 'URL:',
     'https://www.preferences-server.com/preferences.plist',
+    'WADO url',  # the field of a node, in the notice of a failed retrieve: two abbreviations
 }
 residual = load_tool('host-localization-residual')
 for key, translated in ko.items():

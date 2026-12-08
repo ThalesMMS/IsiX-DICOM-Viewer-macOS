@@ -1,0 +1,2 @@
+/* A linha que o gerenciador de plug-ins do aplicativo mostra sob o nome do plug-in. */
+"CFBundleGetInfoString" = "Envia os estudos do banco de dados local a um nó DICOM, pulando os que o nó já tem.";

@@ -465,6 +465,11 @@ def write_metadata(root, temp_dir, staging, audit_path, packages, public_source_
     add('Signing')
     add('  ad hoc (no certificate, no Team ID), hardened runtime; inside out: embedded libraries,')
     add('  frameworks, Quick Look extensions (app sandbox), helpers in Resources, then the app')
+    built_in = sorted(path.name for path in (app / 'Contents/PlugIns').glob('*.isixplugin'))
+    if built_in:
+        # The store package's own plugins, built after the app and signed before
+        # its seal was made again over them (tools/build-isix-builtin-plugins.py).
+        add('  built-in plugins in Contents/PlugIns, each signed before the app: %s' % ', '.join(built_in))
     add('  app entitlements: %s' % (', '.join(executable_signature.get('entitlements', [])) or '?'))
     add('  disable-library-validation: in the GitHub channel\'s Horos.entitlements so third-party plugins')
     add('  signed by another team load; this ad hoc signature also needs it for the embedded code')

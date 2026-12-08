@@ -155,10 +155,12 @@ import IsiXROI
         return label
     }
 
-    /// The identifier of a Length, given to it now when it has none.
+    /// The identifier of a Length, given to it now when it has none: the
+    /// one that already names the ROI across sessions, when it has one, so
+    /// that joining a ratio does not rename it.
     private static func identifier(of roi: ROI) -> String {
         if let identifier = roi.ratioLink.measureIdentifier { return identifier }
-        let identifier = ROIRatioLink.newIdentifier()
+        let identifier = ROIPersistentIdentifier.measureIdentifier(holding: roi.persistentID)
         roi.ratioLink = .measure(identifier)
         return identifier
     }

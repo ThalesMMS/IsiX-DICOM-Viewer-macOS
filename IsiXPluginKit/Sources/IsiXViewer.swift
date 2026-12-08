@@ -112,6 +112,65 @@ public final class IsiXViewer {
         return try backend.attributes(slice: slice, phase: phase)
     }
 
+    // MARK: volumes
+
+    /// Every image of `phase`, the phase shown when nil, as one block of
+    /// voxels, with the geometry and the attributes of each image. Needs the
+    /// `viewer.read` and `viewer.volume` capabilities.
+    ///
+    /// The host waits until the series has loaded and copies the images into
+    /// the block off the main actor, without a copy of each image on the
+    /// way: a series of 300 images of 512 x 512 is one block of 300 MB, the
+    /// only copy made. Call it from an `IsiXTask` and pass its progress,
+    /// which it reports to and whose cancellation stops it with
+    /// `CancellationError`. Throws `phaseOutOfRange`, `dimensionMismatch`
+    /// when the images differ in size, `invalidValue` for a colour series,
+    /// and `staleImage` when an image changed while it was copied; read
+    /// again then.
+    public func volume(phase: Int? = nil, progress: IsiXTaskProgress? = nil) async throws -> IsiXVolume {
+        try require(.viewerRead)
+        try require(.viewerVolume)
+        if let phase, phase < 0 { throw IsiXPluginError.phaseOutOfRange(phase) }
+        return try await backend.volume(phase: phase, progress: progress)
+    }
+
+    /// The statistics of the ROIs `ids` over the images they lie on, as one
+    /// region: the pixels each ROI measures on its image (the pixels of
+    /// `statistics(of:)`), a pixel inside two ROIs of an image counted once.
+    /// Needs the `roi` and `viewer.volume` capabilities.
+    ///
+    /// The ROIs must lie on one phase and enclose an area: rectangles,
+    /// ovals, polygons and brushes. Throws `roiNotFound` for a ROI that is
+    /// gone, `unsupportedROIKind` for one without an area, and `invalidROI`
+    /// for an empty list or ROIs of several phases. Reports to `progress`
+    /// and stops with `CancellationError` when it is cancelled.
+    public func volumeStatistics(of ids: [IsiXROIID], progress: IsiXTaskProgress? = nil) async throws -> IsiXVolumeStatistics {
+        try require(.roi)
+        try require(.viewerVolume)
+        guard !ids.isEmpty else { throw IsiXPluginError.invalidROI("No ROI to measure.") }
+        return try await backend.volumeStatistics(of: ids, progress: progress)
+    }
+
+    /// The statistics of the voxels of the layer `id` that hold `label`, over
+    /// every image of the layer's phase. Needs the `viewer.mask` and
+    /// `viewer.volume` capabilities.
+    ///
+    /// The host waits until the series has loaded and measures off the main
+    /// actor; call it from an `IsiXTask` and pass its progress, which it
+    /// reports to and whose cancellation stops it with `CancellationError`.
+    /// Throws `maskLayerNotFound` once the layer is gone, `invalidValue` for
+    /// a label beyond the layer's kind, and `staleImage` when an image
+    /// changed while it was measured.
+    public func volumeStatistics(ofLabel label: Int, inMaskLayer id: IsiXMaskLayerID,
+                                 progress: IsiXTaskProgress? = nil) async throws -> IsiXVolumeStatistics {
+        try require(.viewerMask)
+        try require(.viewerVolume)
+        guard (1...65535).contains(label) else {
+            throw IsiXPluginError.invalidValue("Label \(label) is outside 1...65535; 0 is the background.")
+        }
+        return try await backend.volumeStatistics(ofLabel: label, inMaskLayer: id, progress: progress)
+    }
+
     public func windowLevel() throws -> IsiXWindowLevel {
         try require(.viewerRead)
         return try backend.windowLevel()
@@ -163,11 +222,106 @@ public final class IsiXViewer {
     }
 
     /// Creates a ROI. A colour or an opacity needs the `roi.color`
-    /// capability; one out of 0...1 throws `invalidROI`.
+    /// capability; one out of 0...1 throws `invalidROI`. A comment, a group,
+    /// a lock or a hidden state needs the `roi.attributes` capability.
     public func addROI(_ draft: IsiXROIDraft) throws -> IsiXROI {
         try require(.roi)
-        try checkStyle(color: draft.color, opacity: draft.opacity)
+        try check(draft)
         return try backend.addROI(draft)
+    }
+
+    private func check(_ draft: IsiXROIDraft) throws {
+        try checkStyle(color: draft.color, opacity: draft.opacity)
+        if draft.comment != nil || draft.isLocked != nil || draft.isHidden != nil {
+            try require(.roiAttributes)
+        }
+        try checkGroup(draft.group)
+    }
+
+    private func check(_ update: IsiXROIUpdate) throws {
+        try checkStyle(color: update.color, opacity: update.opacity)
+        if update.isLocked != nil || update.isHidden != nil { try require(.roiAttributes) }
+        try checkGroup(update.group)
+    }
+
+    private func checkGroup(_ group: IsiXROIGroup?) throws {
+        guard let group else { return }
+        try require(.roiAttributes)
+        if !group.rawValue.isFinite { throw IsiXPluginError.invalidROI("The group is not a number.") }
+    }
+
+    // MARK: ROIs many at a time
+
+    /// Creates the ROIs, in the order given, on any images of the series
+    /// (`IsiXROIDraft.slice` and `phase`), and returns them in that order.
+    /// Needs the `roi.batch` capability.
+    ///
+    /// The application is told once that ROIs were added and redraws once,
+    /// where `addROI(_:)` does both for each ROI: thousands of ROIs are made
+    /// in the time of one redraw. Every draft is checked before any ROI is
+    /// made: when one is refused the call throws what `addROI(_:)` would for
+    /// it and no ROI is added. Observations get `roiChanged` with `.added`
+    /// for each ROI, after all are there.
+    @discardableResult
+    public func addROIs(_ drafts: [IsiXROIDraft]) throws -> [IsiXROI] {
+        try require(.roi)
+        try require(.roiBatch)
+        for draft in drafts { try check(draft) }
+        guard !drafts.isEmpty else { return [] }
+        return try backend.addROIs(drafts)
+    }
+
+    /// The ROIs the query names, on every image and phase it allows, in the
+    /// order of the phases, of the slices and of each image's list. Needs
+    /// the `roi.batch` capability.
+    public func rois(matching query: IsiXROIQuery) throws -> [IsiXROI] {
+        try require(.roi)
+        try require(.roiBatch)
+        return try backend.rois(matching: query)
+    }
+
+    /// Changes every ROI the query names in the same way, and returns how
+    /// many there were. Needs the `roi.batch` capability, and what the update
+    /// itself needs (`roi.color`, `roi.attributes`).
+    ///
+    /// The application is told once and redraws once. Hiding the ROIs of a
+    /// group is `updateROIs(matching: IsiXROIQuery(group: group),
+    /// IsiXROIUpdate(isHidden: true))`. An update with points or a kind is
+    /// for one ROI and throws `invalidROI` here: use `updateROI(_:_:)`.
+    /// Observations get `roiChanged` with `.modified` for each ROI.
+    @discardableResult
+    public func updateROIs(matching query: IsiXROIQuery, _ update: IsiXROIUpdate) throws -> Int {
+        try require(.roi)
+        try require(.roiBatch)
+        try check(update)
+        guard update.points == nil, update.kind == nil else {
+            throw IsiXPluginError.invalidROI("Points and a kind are given to one ROI, with updateROI.")
+        }
+        return try backend.updateROIs(matching: query, update)
+    }
+
+    /// Removes every ROI the query names, locked or not, and returns how
+    /// many there were. Needs the `roi.batch` capability.
+    ///
+    /// The application redraws once. `IsiXROIQuery.all` removes every ROI of
+    /// the viewer; add `isLocked: false` to leave the locked ones.
+    /// Observations get `roiChanged` with `.removed` for each ROI a plugin
+    /// was told of.
+    @discardableResult
+    public func removeROIs(matching query: IsiXROIQuery) throws -> Int {
+        try require(.roi)
+        try require(.roiBatch)
+        return try backend.removeROIs(matching: query)
+    }
+
+    /// The ROI with this identifier, on whichever image of the series it
+    /// is. Throws `roiNotFound` when the viewer has none. Needs the
+    /// `roi.identity` capability: with it an identifier a plugin kept from
+    /// another session finds its ROI again (see `IsiXROIID`).
+    public func roi(withID id: IsiXROIID) throws -> IsiXROI {
+        try require(.roi)
+        try require(.roiIdentity)
+        return try backend.roi(withID: id)
     }
 
     private func checkStyle(color: IsiXROIColor?, opacity: Double?) throws {
@@ -189,10 +343,12 @@ public final class IsiXViewer {
     /// `invalidROI` for points its kind cannot take or a change of kind other
     /// than a rectangle or an oval becoming a polygon. A colour or an opacity
     /// needs the `roi.color` capability; one out of 0...1 throws `invalidROI`.
+    /// A group, a lock or a hidden state needs the `roi.attributes`
+    /// capability.
     @discardableResult
     public func updateROI(_ id: IsiXROIID, _ update: IsiXROIUpdate) throws -> IsiXROI {
         try require(.roi)
-        try checkStyle(color: update.color, opacity: update.opacity)
+        try check(update)
         return try backend.updateROI(id, update)
     }
 
@@ -207,6 +363,115 @@ public final class IsiXViewer {
     public func statistics(of id: IsiXROIID, slice: Int, phase: Int) throws -> IsiXROIStatistics {
         try require(.roi)
         return try backend.statistics(of: id, slice: slice, phase: phase)
+    }
+
+    // MARK: mask layers
+
+    /// The mask layers laid over the viewer's series, on every phase, in the
+    /// order they were laid. Needs the `viewer.mask` capability.
+    public func maskLayers() throws -> [IsiXMaskLayer] {
+        try require(.viewerMask)
+        return try backend.maskLayers()
+    }
+
+    /// Lays a label volume over the viewer's series, at the draft's phase or
+    /// the one shown, and redraws: each image shows the labels of its slice,
+    /// in the colours of the labels, blended over the picture. Needs the
+    /// `viewer.mask` capability.
+    ///
+    /// The application keeps the volume's bytes as they are, without copying
+    /// them. The layer stays while the viewer shows the series, and goes,
+    /// unsaved, when the viewer closes or shows another series. Throws
+    /// `dimensionMismatch` unless the volume has the columns and rows of the
+    /// series' images and one slice for each of its images, `invalidValue`
+    /// for a label out of 1...255 (1...65535 for `uint16`), a label given
+    /// twice, a colour or an opacity out of 0...1, or a viewer that holds
+    /// four layers already, and `phaseOutOfRange`.
+    @discardableResult
+    public func addMaskLayer(_ draft: IsiXMaskLayerDraft) throws -> IsiXMaskLayer {
+        try require(.viewerMask)
+        try Self.check(draft.labels, maximumLabel: draft.volume.storage.maximumLabel)
+        try Self.checkOpacity(draft.opacity)
+        if let phase = draft.phase, phase < 0 { throw IsiXPluginError.phaseOutOfRange(phase) }
+        return try backend.addMaskLayer(draft)
+    }
+
+    /// Changes a layer's name, opacity, visibility or labels, and redraws;
+    /// returns the layer as it is afterwards. Each label of the update takes
+    /// the place of the layer's label of the same value, or joins them: to
+    /// hide label 7, give label 7 with `isVisible` false. A change of labels
+    /// or of visibility costs no copy of the voxels. Needs the `viewer.mask`
+    /// capability. Throws `maskLayerNotFound` once the layer is gone, and
+    /// `invalidValue` as `addMaskLayer(_:)` does.
+    @discardableResult
+    public func updateMaskLayer(_ id: IsiXMaskLayerID, _ update: IsiXMaskLayerUpdate) throws -> IsiXMaskLayer {
+        try require(.viewerMask)
+        if let labels = update.labels { try Self.check(labels, maximumLabel: 65535) }
+        if let opacity = update.opacity { try Self.checkOpacity(opacity) }
+        return try backend.updateMaskLayer(id, update)
+    }
+
+    /// Replaces the labels of the slices `slices` of a layer with `storage`,
+    /// which holds exactly those slices, in the layer's kind (8 or 16 bits),
+    /// and redraws. Needs the `viewer.mask` capability. Throws
+    /// `dimensionMismatch` for another size or kind, and `maskLayerNotFound`.
+    public func replaceMaskVoxels(_ id: IsiXMaskLayerID, slices: Range<Int>, with storage: IsiXLabelVolume.Storage) throws {
+        try require(.viewerMask)
+        guard !slices.isEmpty, slices.lowerBound >= 0 else { throw IsiXPluginError.dimensionMismatch }
+        try backend.replaceMaskVoxels(id, slices: slices, with: storage)
+    }
+
+    /// Removes a layer and redraws. Needs the `viewer.mask` capability.
+    /// Throws `maskLayerNotFound` once the layer is gone.
+    public func removeMaskLayer(_ id: IsiXMaskLayerID) throws {
+        try require(.viewerMask)
+        try backend.removeMaskLayer(id)
+    }
+
+    /// Writes a layer as a DICOM segmentation series of the viewer's study,
+    /// into the database, and returns the new series' instance UID; the
+    /// layer's `savedSeriesInstanceUID` becomes it. Needs the `viewer.mask`
+    /// and `dicom.seg` capabilities.
+    ///
+    /// Each label of the layer becomes a segment with the label's name,
+    /// colour and codes; voxels whose value has no label are written as
+    /// background. The frames lie where the images of the layer's phase lie
+    /// and name them. A label map keeps every value; BINARY numbers the
+    /// labels present from 1 (`IsiXSegmentationOptions.Encoding`). The
+    /// encoding runs off the main actor: call it from an `IsiXTask` and pass
+    /// its progress, which it reports to and whose cancellation stops it
+    /// with `CancellationError` before anything is written. Throws
+    /// `maskLayerNotFound` once the layer is gone and `invalidValue` for a
+    /// layer without labels.
+    public func saveMaskLayer(_ id: IsiXMaskLayerID, as options: IsiXSegmentationOptions = IsiXSegmentationOptions(),
+                              progress: IsiXTaskProgress? = nil) async throws -> String {
+        try require(.viewerMask)
+        try require(.dicomSEG)
+        return try await backend.saveMaskLayer(id, as: options, progress: progress)
+    }
+
+    private static func check(_ labels: [IsiXMaskLabel], maximumLabel: Int) throws {
+        var seen = Set<Int>()
+        for label in labels {
+            guard (1...maximumLabel).contains(label.value) else {
+                throw IsiXPluginError.invalidValue("Label \(label.value) is outside 1...\(maximumLabel); 0 is the background.")
+            }
+            guard seen.insert(label.value).inserted else {
+                throw IsiXPluginError.invalidValue("Label \(label.value) is given more than once.")
+            }
+            guard label.color.isValid else {
+                throw IsiXPluginError.invalidValue("A colour component of label \(label.value) is not between 0 and 1.")
+            }
+            if let opacity = label.opacity, !(opacity.isFinite && (0...1).contains(opacity)) {
+                throw IsiXPluginError.invalidValue("The opacity of label \(label.value) is not between 0 and 1.")
+            }
+        }
+    }
+
+    private static func checkOpacity(_ opacity: Double) throws {
+        guard opacity.isFinite, (0...1).contains(opacity) else {
+            throw IsiXPluginError.invalidValue("The opacity of the layer is not between 0 and 1.")
+        }
     }
 
     /// Redraws the viewer.

@@ -72,7 +72,7 @@ public final class DICOMwebSendActivity: NSObject {
             let report = try sender.send(files: files, cancelled: { thread.isCancelled })
             thread.status = report.statusLine
             thread.progress = 1
-            NSLog("DICOMweb send to %@: %@", destination, report.summary)
+            NSLog("DICOMweb send to %@: %@", destination, report.logSummary)
             record(report.cancelled ? "Cancelled" : report.isComplete ? "Complete" : "Incomplete",
                    sent: report.sentCount, failed: report.failedCount)
             if !report.isComplete || report.warningCount > 0 {

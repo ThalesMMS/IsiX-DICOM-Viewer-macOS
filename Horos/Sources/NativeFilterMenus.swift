@@ -41,10 +41,28 @@ public final class NativeFilterMenus: NSObject {
             guard !contains(menu, title: filter.title) else { continue }
             let item = NSMenuItem(title: filter.title, action: NSSelectorFromString("executeFilter:"), keyEquivalent: "")
             item.target = nil
+            // The viewer finds the filter by the item's title, which stays the
+            // name it is registered under; what the menu shows is the name in
+            // the user's language, when it has one, as the item's attributed
+            // title. Setting that one sets the title too, which is put back.
+            let shown = shownTitle(of: filter.title)
+            if shown != filter.title {
+                item.attributedTitle = NSAttributedString(string: shown)
+                item.title = filter.title
+            }
             menu.addItem(item)
             added.append(item)
         }
         return added
+    }
+
+    /// The name the menu shows for the filter registered as `title`: ROI
+    /// Enhancement as its chart window is titled; the others have no other
+    /// name.
+    private static func shownTitle(of title: String) -> String {
+        title == "ROI Enhancement"
+            ? NSLocalizedString("ROI Enhancement", comment: "Title of the chart of ROI values over the phases of a 4D series, and of its alerts")
+            : title
     }
 
     private static func contains(_ menu: NSMenu, title: String) -> Bool {

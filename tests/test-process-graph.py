@@ -30,6 +30,8 @@ database), and driven:
   at every read; no other file makes one;
 - the browser's delete queue: a file queued through the graph from any
   thread goes to the browser's queue, nothing before the browser exists;
+- the studies the displayed viewers show: asked of the viewers at each
+  question, by Study Instance UID;
 - isolation: the default database, the publisher, the preferences and the
   browser's network-log switch and database are read from any thread; reading
   the browser or the application controller outside the main actor does not
@@ -130,6 +132,8 @@ COMPOSITION = {
         ('init', 'DicomFileIndexer(database: database, processGraph: ProcessGraph.process)', None),
     'Horos/Sources/ImportFeedback.swift':
         ('init', 'ImportFeedback(processGraph: ProcessGraph.process)', None),
+    'Horos/Sources/ModalityWorklistWindowController.swift':
+        ('init', 'let controller = shared ?? ModalityWorklistWindowController(processGraph: ProcessGraph.process)', None),
     'Horos/Sources/LogManager.swift':
         ('init', 'private static let currentLogManagerInstance = LogManager(processGraph: ProcessGraph.process)', None),
     'Horos/Sources/StudyNoteEditor.swift':
@@ -258,8 +262,18 @@ struct QueryControllerDistantStudies: DistantStudyQuerying {
     final class ReceivingIndicator: Sendable { nonisolated func showReceiving(_ receiving: Bool) {} }
 }
 
+// A study of the database, by the UID the viewers are asked about.
+final class DicomStudy: NSObject {
+    let studyInstanceUID: String!
+    init(studyInstanceUID: String?) { self.studyInstanceUID = studyInstanceUID }
+}
+
+// The viewers: main actor; the studies the displayed ones show are answered
+// from any thread, as an array of the former SDK.
 @MainActor final class ViewerController: NSObject {
     static func areLoadingViewers() -> Bool { false }
+    nonisolated(unsafe) static var displayed: [DicomStudy] = []
+    nonisolated static func getDisplayedStudies() -> NSArray! { displayed as NSArray }
 }
 
 // The graph of the database window: main actor, made by the application controller.
@@ -440,6 +454,14 @@ DispatchQueue.concurrentPerform(iterations: 8) { index in
 graph.queueForDeletion(nil)
 expect(Set(second.queued) == Set((0..<8).map { "/file\($0)" }), "the delete queue is not the browser's from other threads: \(second.queued)")
 
+// the studies the displayed viewers show, asked at each question
+expect(!graph.viewersShow(studyInstanceUID: "1.2.3"), "a study shown before a viewer displays one")
+ViewerController.displayed = [DicomStudy(studyInstanceUID: nil), DicomStudy(studyInstanceUID: "1.2.3")]
+expect(graph.viewersShow(studyInstanceUID: "1.2.3") && !graph.viewersShow(studyInstanceUID: "1.2.4"),
+       "the studies shown are not those of the displayed viewers")
+ViewerController.displayed = []
+expect(!graph.viewersShow(studyInstanceUID: "1.2.3"), "the studies shown were kept from an earlier question")
+
 expect(graph.appController == nil, "an application controller before there is one")
 let app = AppController()
 AppController.instance = app
@@ -598,7 +620,7 @@ MainActor.assumeIsolated {
     expect(first.images == [image] && first.database === database, "the ROI archives are not those of the images asked for")
     expect(first.ingest.processGraph === ProcessGraph.process, "the ROI archives index through another graph")
 }
-print("PASS: one graph for the process and its threads; browser, its network-log switch and database, application controller, publisher, database window graph, default and active local database read when asked; the preferences are UserDefaults.standard; one send queue, one routing queue, one scheduler of the incoming files, one listener controller and one set of notifications from any thread; one window arrangement and one set of menus on the main actor; each reader of a local database reads its own database when asked; a store of the ROI archives for each load and save")
+print("PASS: one graph for the process and its threads; browser, its network-log switch and database, application controller, publisher, database window graph, default and active local database and the studies the viewers show read when asked; the preferences are UserDefaults.standard; one send queue, one routing queue, one scheduler of the incoming files, one listener controller and one set of notifications from any thread; one window arrangement and one set of menus on the main actor; each reader of a local database reads its own database when asked; a store of the ROI archives for each load and save")
 '''
 
 # Each must not compile: (name, source, a fragment of the expected error).

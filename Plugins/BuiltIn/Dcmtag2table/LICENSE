@@ -1,0 +1,22 @@
+The dcmtag2table plugin
+Copyright (C) 2025-2026 Thales Matheus Mendonça Santos
+
+The dcmtag2table plugin is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by the
+Free Software Foundation, version 3 of the License.
+
+The dcmtag2table plugin is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for
+more details.
+
+The text of the GNU Lesser General Public License, version 3, is in
+COPYING.LESSER. It incorporates the terms of the GNU General Public License,
+version 3, whose text is in COPYING. If either file is missing, see
+<https://www.gnu.org/licenses/>.
+
+This notice covers the plugin code of this repository. The Python package in
+dcmtag2table/, by another author, stays under the Apache License, Version 2.0,
+whose text is in dcmtag2table/LICENSE.
+
+SPDX-License-Identifier: LGPL-3.0-only

@@ -376,8 +376,8 @@ for what, needle in [('expected UID', 'request.uid == objectUID'), ('duplicate',
         failures.append(f'retrieveDICOMweb checks the {what} before queueing an object')
 if handler.index('inventory.record(uid: objectUID') < move:
     failures.append('the inventory records an object once it is queued')
-if 'RetrieveViewing.shared.importNudgeWanted(studyUID: study' not in handler or handler.index('importNudgeWanted') < move:
-    failures.append('a queued object nudges the importer while a viewer waits for the study')
+if 'ingest.instanceQueued(ofStudy: study)' not in handler or handler.index('instanceQueued') < move:
+    failures.append('a queued object nudges the importer while a viewer waits for the study or shows it')
 if 'queue.perform(request, with: client, stagingDirectory: staging, handler: handler)' not in body:
     failures.append('retrieveDICOMweb hands the handler to the client')
 dataset = (root / 'Horos/Sources/Adapters/DCMTK/IsiXDCMTKDataset.mm').read_text()

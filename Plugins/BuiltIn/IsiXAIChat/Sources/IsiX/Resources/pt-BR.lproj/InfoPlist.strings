@@ -1,0 +1,2 @@
+/* A linha que o gerenciador de plug-ins do aplicativo mostra sob o nome do plug-in. */
+"CFBundleGetInfoString" = "Um chat com um agente de IA, num endpoint compatível com OpenAI que você escolhe, que encontra e lista estudos do banco de dados local e cria álbuns com eles.";

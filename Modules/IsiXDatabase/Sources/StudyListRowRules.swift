@@ -364,6 +364,23 @@ public enum StudyListRowStyle {
         return nil
     }
 
+    /// What the icon before a study's name shows, as Settings › Database
+    /// chooses it. The numbers are those the preference keeps.
+    public enum IconMode: Int, Sendable, CaseIterable {
+        /// How recently the study was acquired or received (`recency`), as the
+        /// list always showed it.
+        case recency = 0
+        /// A dot before a study not opened yet (StudyOpening).
+        case notOpened = 1
+        /// Nothing.
+        case none = 2
+
+        /// The mode a stored number names; any other number is the recency.
+        public init(stored: Int) {
+            self = IconMode(rawValue: stored) ?? .recency
+        }
+    }
+
     public enum ReportIcon: Equatable, Sendable {
         case file, web
     }
@@ -593,6 +610,16 @@ public enum ComparativeHistory {
         guard let selected = selected as? NSString else { return false }
         guard let shown = shown as? String else { return true }
         return selected.compare(shown, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != .orderedSame
+    }
+
+    /// Whether the history shown is not the selected study's: it is another
+    /// patient's, or the same patient's in another database. A search across
+    /// the local databases lists a patient's studies of each, and each
+    /// database has its own history of the patient. A study without a
+    /// patient UID changes nothing, whichever its database.
+    public static func historyChanged(selected: Any?, shown: Any?, sameDatabase: Bool) -> Bool {
+        guard (selected as? NSString) != nil else { return false }
+        return !sameDatabase || patientChanged(selected: selected, shown: shown)
     }
 
     /// Whether a study is of the patient the history shows:

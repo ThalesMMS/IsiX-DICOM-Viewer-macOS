@@ -81,7 +81,6 @@ public enum ViewerPreferences {
     /// The zoom tool.
     public static let defaultRightTool = PreferenceKey<Int>("DEFAULTRIGHTTOOL", registered: "2")
     public static let displayCalciumScore = PreferenceKey<Int>("displayCalciumScore", registered: 0)
-    public static let displayCobbAngle = PreferenceKey<Bool>("displayCobbAngle", registered: "0")
     public static let displayCrossReferenceLines = PreferenceKey<Bool>("DisplayCrossReferenceLines", registered: "1")
     public static let displayDICOMOverlays = PreferenceKey<Bool>("DisplayDICOMOverlays", registered: "1")
     public static let emptyNameForNewROIs = PreferenceKey<Bool>("EmptyNameForNewROIs", registered: "0")
@@ -194,6 +193,14 @@ public enum ViewerPreferences {
     public static let seriesListVisible = PreferenceKey<Bool>("SeriesListVisible", registered: "1")
     /// "Previous" on the viewers of an older study of the patient: HorosPreviousStudyMark.
     public static let showPreviousExamLabel = PreferenceKey<Bool>("ShowPreviousExamLabel", registered: true)
+    /// What the study of a 2D viewer is compared with to be a previous exam: 0, as registered, the newest
+    /// study of the patient in the database the study is in; 1, the newest one open in a 2D viewer
+    /// (PreviousStudyRule.Reference, IsiXImaging). Registered as the integer the pop-up of the Viewers pane
+    /// writes; a value stored as the text "0" or "1" is read as that integer.
+    public static let previousExamReference = PreferenceKey<Int>("PreviousExamReference", registered: 0)
+    /// On, a 2D window alone on screen that shows a previous exam has that study's frame and fill. Off, as
+    /// registered, "Previous" on its image is all that says so (WindowFrameRule, IsiXImaging).
+    public static let previousExamColoursLoneWindow = PreferenceKey<Bool>("PreviousExamColoursLoneWindow", registered: false)
     public static let showScrollPositionPreview = PreferenceKey<Bool>("ShowScrollPositionPreview", registered: "1")
     public static let softwareInterpolation = PreferenceKey<Bool>("SOFTWAREINTERPOLATION", registered: "1")
     public static let softwareInterpolationMaximum = PreferenceKey<Int>("SOFTWAREINTERPOLATION_MAX", registered: "512")
@@ -350,7 +357,7 @@ public enum ViewerPreferences {
         calciumScoreCTType, checkForMultipleVolumesInSeries, clutBars, commandShiftHidesLabels, convertPETtoSUVautomatically, copySettings,
         customImageAnnotations, default2DViewerSeriesName, defaultFrameRate, defaultLeftTool, defaultMiddleTool,
         defaultModeForNonVolumicSeries, defaultMovieRate, defaultPETFusion, defaultPETWindowLevel, defaultRightTool,
-        displayCalciumScore, displayCobbAngle, displayCrossReferenceLines, displayDICOMOverlays, emptyNameForNewROIs,
+        displayCalciumScore, displayCrossReferenceLines, displayDICOMOverlays, emptyNameForNewROIs,
         firstClickOnlyActivatesViewer, fontName, fontSize, gantryTiltCorrectionPolicy, hangingProtocols, highDynamicRangePolicy, hotKeys,
         includeAllTiledViews, independentCRWLWW, keepStudiesTogetherOnSameScreen, labelFONTNAME, labelFONTSIZE,
         listPODComparativesIn2DViewer, loopScrollWheel, magnifyingLens, magnifyingLensInCorner,
@@ -370,7 +377,7 @@ public enum ViewerPreferences {
         roiThickness, sameStudy, savesROIs, scaleToFitOnOpen, screenCaptureSmartCropping, scrollWheelReversed,
         scrollThroughSeries, scrollThroughSeriesForCR, scrollThroughSeriesForDR, scrollThroughSeriesForDX,
         scrollThroughSeriesForMG, scrollThroughSeriesForOT, scrollThroughSeriesForRF, selectWindowScrollWheel,
-        seriesListVisible, showPreviousExamLabel, showScrollPositionPreview,
+        seriesListVisible, showPreviousExamLabel, previousExamReference, previousExamColoursLoneWindow, showScrollPositionPreview,
         softwareInterpolation, softwareInterpolationMaximum, splineForROI, squareWindowForPrinting, stackThickness,
         strechWindows, suvConversion, syntheticDWIBValue, tileWindowsOrderByStudyDate, tileWindowsOrderBySeriesList,
         reversesTileWindowsOrderByStudyDate,
@@ -536,7 +543,6 @@ public struct ROISettings: Sendable, Equatable {
     /// Whether the preferences were read: until then nothing is written back.
     public var loaded = false
     public var spline = false
-    public var displayCobbAngle = false
 
     /// The values before the preferences are read.
     public init() {}
@@ -562,7 +568,6 @@ public struct ROISettings: Sendable, Equatable {
         textIfMouseIsOver = store[ViewerPreferences.roiTextIfMouseIsOver]
         textNameOnly = store[ViewerPreferences.roiTextNameOnly]
         spline = store[ViewerPreferences.splineForROI]
-        displayCobbAngle = store[ViewerPreferences.displayCobbAngle]
         drawPlainEdge = store[ViewerPreferences.roiDrawPlainEdge]
         loaded = true
     }

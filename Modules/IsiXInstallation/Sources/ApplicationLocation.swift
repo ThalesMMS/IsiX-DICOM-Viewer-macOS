@@ -49,6 +49,10 @@ public enum MoveOffer {
         case suppressed
         /// An offer is already on screen.
         case inProgress
+        /// Files are being imported. Accepting ends this copy, and what it
+        /// had not imported yet would be left out: the offer waits for a
+        /// launch that finds no import under way.
+        case importing
         /// The copy already runs from an Applications folder.
         case installed
         /// The copy runs translocated and the folder it really is in is unknown.
@@ -64,7 +68,7 @@ public enum MoveOffer {
 
     /// `runningPath` is the bundle that runs; `originalPath`, for a
     /// translocated one, is where it really is.
-    public static func decide(isAppStore: Bool, suppressed: Bool, inProgress: Bool,
+    public static func decide(isAppStore: Bool, suppressed: Bool, inProgress: Bool, importing: Bool,
                               runningPath: String, originalPath: String?,
                               applicationDirectories: [String]) -> Decision {
         if isAppStore { return .skip(.appStore) }
@@ -82,6 +86,8 @@ public enum MoveOffer {
             && !ApplicationLocation.isNested(source) {
             return .skip(.installed)
         }
+        // Last: a copy that would not be offered anyway says why.
+        if importing { return .skip(.importing) }
         return .offer(source: source)
     }
 }

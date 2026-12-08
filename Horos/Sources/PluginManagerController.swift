@@ -39,18 +39,133 @@
 
 #if MACAPPSTORE
 import AppKit
+import IsiXPluginLoading
+import IsiXPreferences
 
+/// The plugin manager of the store package: the plugins that came inside the
+/// package, each with its switch, and nothing else. The package is sealed, so
+/// this window installs, removes, updates and downloads nothing, and shows no
+/// folder. The loader reads the switches as the application opens
+/// (`PluginChannelRule`): a change is for the next launch, which the window
+/// says under the list.
+///
+/// MainMenu.xib creates one with -init, gives it the plugin menus and sends
+/// it -showWindow: from the Plugins menu; the window is made in code, the
+/// first time it is asked for.
 @MainActor @objc(PluginManagerController)
 public final class PluginManagerController: NSWindowController {
     @IBOutlet @objc var filtersMenu: NSMenu?
     @IBOutlet @objc var roisMenu: NSMenu?
     @IBOutlet @objc var othersMenu: NSMenu?
     @IBOutlet @objc var dbMenu: NSMenu?
-    /// No plug-ins in the App Store build: the method the other build has, so
+
+    /// The plugins listed, in the order of their rows: the tag of a switch is
+    /// the place of its plugin here.
+    private var listed: [EmbeddedPlugin] = []
+    /// One switch per plugin, with the line its bundle describes it by.
+    private let rows = NSStackView()
+    private var windowMade = false
+
+    /// The width of the window's text, between its margins.
+    private static let textWidth: CGFloat = 420
+    private static let margin: CGFloat = 20
+    /// How far a plugin's description stands in from its switch, with the
+    /// spacing of the line it is in.
+    private static let descriptionInset: CGFloat = 12
+
+    /// The plugins of the former API the database window asks for at first
+    /// launch: this build loads none. The method the other build has, so
     /// that the browser's call compiles in both.
     @objc public func plugins() -> NSMutableArray! { NSMutableArray() }
     @objc public func refreshPluginList() {}
-    public override func showWindow(_ sender: Any?) {}
+
+    public override func showWindow(_ sender: Any?) {
+        if !windowMade {
+            windowMade = true
+            window = makeWindow()
+        }
+        fillRows()
+        super.showWindow(sender)
+    }
+
+    private func makeWindow() -> NSWindow {
+        rows.orientation = .vertical
+        rows.alignment = .leading
+        rows.spacing = 12
+
+        // Said once, under the list: what every change of a switch waits for.
+        let note = NSTextField(wrappingLabelWithString: NSLocalizedString("Restart IsiX DICOM Viewer to apply the changes to the plugins.", comment: ""))
+        note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        note.textColor = .secondaryLabelColor
+        note.preferredMaxLayoutWidth = Self.textWidth
+
+        let content = NSStackView(views: [rows, note])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 16
+        content.edgeInsets = NSEdgeInsets(top: Self.margin, left: Self.margin, bottom: Self.margin, right: Self.margin)
+        content.widthAnchor.constraint(equalToConstant: Self.textWidth + 2 * Self.margin).isActive = true
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: Self.textWidth + 2 * Self.margin, height: 120),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        window.title = NSLocalizedString("Plugin Manager", comment: "")
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.center()
+        return window
+    }
+
+    /// The rows as the package and the preferences are now: a plugin inside
+    /// the package that the rule gives a switch, on unless it was turned off.
+    private func fillRows() {
+        let rule = PluginManager.embeddedPluginRule()
+        listed = PluginManager.embeddedPlugins().filter { rule.hasSwitch($0.candidate) }
+        for view in rows.arrangedSubviews {
+            rows.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for (place, plugin) in listed.enumerated() {
+            let title = plugin.version.isEmpty ? plugin.name : "\(plugin.name) \(plugin.version)"
+            let toggle = NSButton(checkboxWithTitle: title, target: self, action: #selector(switchChanged(_:)))
+            toggle.tag = place
+            toggle.state = rule.verdict(for: plugin.candidate) == .switchedOff ? .off : .on
+            rows.addArrangedSubview(toggle)
+            guard let summary = plugin.summary else { continue }
+            let description = NSTextField(wrappingLabelWithString: summary)
+            description.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            description.textColor = .secondaryLabelColor
+            // The inset and the spacing of its line are taken from the width.
+            description.preferredMaxLayoutWidth = Self.textWidth - Self.descriptionInset - 8
+            let inset = NSView()
+            inset.widthAnchor.constraint(equalToConstant: Self.descriptionInset).isActive = true
+            inset.heightAnchor.constraint(equalToConstant: 1).isActive = true
+            let line = NSStackView(views: [inset, description])
+            line.spacing = 8
+            line.alignment = .top
+            rows.setCustomSpacing(2, after: toggle)
+            rows.addArrangedSubview(line)
+        }
+        // A package without plugins shows the line alone, at the top margin.
+        rows.isHidden = listed.isEmpty
+        if let window, let content = window.contentView {
+            content.layoutSubtreeIfNeeded()
+            window.setContentSize(content.fittingSize)
+        }
+    }
+
+    /// Keeps the switch of the row: the plugins turned off are what is
+    /// stored, and nothing is loaded or unloaded now.
+    @objc private func switchChanged(_ sender: NSButton) {
+        guard listed.indices.contains(sender.tag), let identifier = listed[sender.tag].identifier else { return }
+        let preferences = PreferencesSource.process.preferences
+        var switches = PluginSwitches(stored: preferences[ApplicationPreferences.embeddedPluginsSwitchedOff])
+        switches.set(sender.state == .on, for: identifier)
+        if switches.stored.isEmpty {
+            preferences.remove(ApplicationPreferences.embeddedPluginsSwitchedOff)
+        } else {
+            preferences.set(switches.stored, for: ApplicationPreferences.embeddedPluginsSwitchedOff)
+        }
+    }
 }
 #else
 import AppKit

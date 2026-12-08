@@ -10,7 +10,8 @@ in memory: an encapsulated PDF and a presentation state are merged, a zero-size
 CT is still refused, and an image class without pixel data is still an image
 with a problem, not a report. Raw data and the spatial registration family went
 to NOT READABLE the same way, on every retrieve of a study that carries them;
-they are merged, and a segmentation is still judged as an image.
+they are merged. A segmentation is judged by its frames: a BINARY one, one
+bit per pixel, and a label map are merged; one without a size is refused.
 """
 from pathlib import Path
 import subprocess
@@ -90,6 +91,17 @@ for (name, uid) in [("raw", "1.2.840.10008.5.1.4.1.1.66"), ("registration", "1.2
 // A segmentation is an image, and a raw data object that claims pixel data is judged as one.
 let emptySEG = write("seg0.dcm", file(uiElement(0x0008, 0x0016, "1.2.840.10008.5.1.4.1.1.66.4") + usElement(0x0028, 0x0010, 0) + usElement(0x0028, 0x0011, 0)))
 expect(!EnhancedImportTriage.assessPath(emptySEG).mayMergeIntoIncoming, "a zero-size segmentation is still refused")
+let segPixels = element(0x7fe0, 0x0010, "OB", Data(repeating: 0, count: 8))
+for (name, uid, bits) in [("binary", "1.2.840.10008.5.1.4.1.1.66.4", UInt16(1)), ("labelmap", "1.2.840.10008.5.1.4.1.1.66.7", UInt16(8))] {
+    let pixels = element(0x7fe0, 0x0010, "OB", Data(repeating: 0, count: 64 * Int(bits) / 8))
+    let path = write("seg-\(name).dcm", file(uiElement(0x0008, 0x0016, uid) + usElement(0x0028, 0x0010, 8) + usElement(0x0028, 0x0011, 8)
+                                            + usElement(0x0028, 0x0100, bits) + pixels))
+    let assessment = EnhancedImportTriage.assessPath(path)
+    expect(assessment.mayMergeIntoIncoming && assessment.recordedError == nil,
+           "a \(name) segmentation is merged: \(assessment.recordedError ?? "")")
+}
+let oneBitCT = write("ct-1bit.dcm", file(uiElement(0x0008, 0x0016, "1.2.840.10008.5.1.4.1.1.2") + usElement(0x0028, 0x0010, 8) + usElement(0x0028, 0x0011, 8) + usElement(0x0028, 0x0100, 1) + segPixels))
+expect(!EnhancedImportTriage.assessPath(oneBitCT).mayMergeIntoIncoming, "a 1-bit CT is still refused")
 let rawWithPixels = write("raw-pix.dcm", file(uiElement(0x0008, 0x0016, "1.2.840.10008.5.1.4.1.1.66") + usElement(0x0028, 0x0010, 0) + usElement(0x0028, 0x0011, 0) + element(0x7fe0, 0x0010, "OB", Data([1, 2]))))
 expect(!EnhancedImportTriage.assessPath(rawWithPixels).mayMergeIntoIncoming, "a raw data object that claims pixel data of size 0 by 0 is judged as an image")
 print("ok: non-pixel storage classes, raw data and spatial registrations included, pass the incoming gate; zero-size images still do not")

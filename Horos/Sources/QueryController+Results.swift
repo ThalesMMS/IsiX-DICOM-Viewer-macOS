@@ -588,9 +588,19 @@ extension QueryController {
                                       remoteCount: current ? NSNumber(value: remote)
                                           : judged ? NSNumber(value: reported > 0 ? reported : inventory.localUniqueCount) : nil)
         value.completeButExpectedAbsences = (current && inventory.isSatisfied) || judged
-        value.inventoryDetail = String(format: "%@%@\nInventory queried: %@\nManifest: %@",
-                                       inventory.inventoryConfirmed && !current ? "The remote count changed; retrieve again to refresh the inventory.\n" : "",
-                                       inventory.summary, QueryController.text(inventory.queriedAt as NSDate), inventory.path)
+        // The tooltip is read by the user: each sentence in their language.
+        let changed = inventory.inventoryConfirmed && !current
+            ? NSLocalizedString("The remote count changed; retrieve again to refresh the inventory.",
+                                comment: "tooltip of a retrieved row whose inventory is older than the node's count") + "\n"
+            : ""
+        let summary = inventory.summary(localized: {
+            NSLocalizedString($0, comment: "how a retrieve stands, in the notice of an incomplete retrieve")
+        })
+        value.inventoryDetail = String(format: "%@%@\n%@\n%@", changed, summary,
+                                       String(format: NSLocalizedString("Inventory queried: %@", comment: "tooltip of a retrieved row: when its inventory was asked for"),
+                                              DateFormatter.localizedString(from: inventory.queriedAt, dateStyle: .medium, timeStyle: .medium)),
+                                       String(format: NSLocalizedString("Manifest: %@", comment: "notice of an incomplete retrieve: the file of its inventory"),
+                                              inventory.path))
         if current { value.unsendableCount = inventory.unsendableUIDs.count }
         return value
     }

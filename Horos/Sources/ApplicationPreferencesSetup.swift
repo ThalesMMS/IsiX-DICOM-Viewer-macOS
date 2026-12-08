@@ -91,6 +91,8 @@ enum ApplicationPreferencesSetup {
 
         LaunchPreferenceMigrations.applyFixedValues(in: preferences)
         LaunchPreferenceMigrations.migrateAutoClean(in: preferences)
+        // Before a database is opened: the studies it holds were added before.
+        LaunchPreferenceMigrations.recordNotOpenedCountingStart(in: preferences, now: Date())
         LaunchPreferenceMigrations.correctQueryCharacterSet(in: preferences)
         migrateLinkSupport()
 

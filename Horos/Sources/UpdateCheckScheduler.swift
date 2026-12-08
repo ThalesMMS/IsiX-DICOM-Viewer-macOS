@@ -156,7 +156,8 @@ struct UpdateCheck {
             case .install:
                 UpdateInstaller.install(release,
                     confirmQuit: { graph.currentBrowser?.shouldTerminate(graph.appController) ?? true },
-                    quit: { graph.appController?.lifecycle.finishTermination(graph.appController) })
+                    // The updated copy opens as soon as this one has ended.
+                    quit: { graph.appController?.lifecycle.finishTerminationToReopen(graph.appController) })
             case .releasesPage:
                 NSWorkspace.shared.open(UpdateFeedClient.releasesURL) // URL_HOROS_UPDATE
             case .skip:

@@ -355,7 +355,7 @@ for needle, what in [
     ('ActivityThread.startUnlisted(name: retrieve.name ?? "", configure: { thread in', 'the thread of a transfer is not a second line in Activity'),
     ('thread.status = retrieve.status', 'the thread of a transfer begins with what the line shows'),
     ('}, resumes: { !turns.remaining.isEmpty }) {', 'a retrieve with nothing left to ask for does not go back in line'),
-    ('self.performRetrieve(handed.items, turns: turns)', 'each turn knows what the ones before it ended'),
+    ('self.performRetrieve(handed.items, turns: turns, getRefusals: getRefusals)', 'each turn knows what the ones before it ended'),
     ('guard back else { break }', 'a retrieve that yielded waits for its turn again'),
     ('RetrieveQueueActivity.resumingStatus(status, position: position)', 'a line that yielded says it waits to resume'),
     ('node?.setShowErrorMessage(false)', 'a transfer cancelled to yield raises no cancellation notice'),
@@ -369,7 +369,7 @@ for needle, what in [
     if needle not in controller:
         failures.append(f'QueryController: {what}')
 queued = controller[controller.index('nonisolated func performQueuedRetrieve('):controller.index('public nonisolated func performRetrieve(_ array: [Any]!)')]
-if queued.index('queue.finish(ticket)') < queued.index('self.performRetrieve(handed.items, turns: turns)'):
+if queued.index('queue.finish(ticket)') < queued.index('self.performRetrieve(handed.items, turns: turns, getRefusals: getRefusals)'):
     failures.append('performQueuedRetrieve: makes room before its retrieve ends')
 
 for needle, what in [

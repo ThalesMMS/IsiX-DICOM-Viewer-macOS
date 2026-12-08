@@ -445,7 +445,12 @@ extension SeriesMenuPresenter {
 
     /// Builds the menu when it needs it: the patient's studies the series
     /// list shows, each with its series, read once into a SeriesMenuModel;
-    /// then the contextual menu's submenu, and the views' colours.
+    /// then the contextual menu's submenu.
+    ///
+    /// The menu needs building only after a build of the series list
+    /// (SeriesListPresenter.build), which marked the windows, shown or
+    /// hidden, before asking for the menu: the menu reads the marks for the
+    /// highlight of the window's study and marks nothing itself.
     func build() {
         if viewer.horos_needsToBuildSeriesPopupMenu == false {
             return
@@ -517,10 +522,6 @@ extension SeriesMenuPresenter {
         viewer.horos_seriesPopupContextualMenu?.submenu = contextualMenu(from: model, read: read, inverted: inverted)
         viewer.horos_seriesPopupContextualMenu?.image = viewer.horos_seriesPopupMenu?.selectedItem?.image
         viewer.horos_seriesPopupContextualMenu?.title = viewer.currentSeries()?.name ?? NSLocalizedString("Unnamed", comment: "")
-
-        for case let v as DCMView in viewer.imageViews() ?? [] {
-            v.computeColor()
-        }
     }
 
     /// The name of a series as the menu writes it: cut to 50 characters.

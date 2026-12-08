@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXDICOMNetwork
 import PreferencePanes
 
 /// The date matrix of the pane's nib, read by DateEnumTransformer. Retained,
@@ -164,6 +165,11 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
 
     private var albumDBArray: NSArray?
 
+    /// The saved filters of smart albums the open database does not have, each
+    /// with the position it was read at. The table does not show them, and
+    /// leaving the pane saves them again as they are.
+    private var keptSmartAlbums: [(position: Int, entry: NSDictionary)] = []
+
     /// Retained by the former class on top of the nib's reference.
     @IBOutlet var smartAlbumsEditWindow: NSWindow?
     @IBOutlet var dateMatrix: NSMatrix?
@@ -238,53 +244,51 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
         return nil
     }
 
+    /// Lays the saved choice, which `sourcesArray` holds as it was read, over
+    /// the nodes Locations lists now. Nothing is written here: the pane saves
+    /// its choice when it is left.
     @objc(refreshSources)
     func refreshSources() {
-        UserDefaults.standard.set(sourcesArray, forKey: "comparativeSearchDICOMNodes")
-
         // DICOMweb nodes with Q&R on are offered after the DIMSE nodes.
-        let serversArray: NSMutableArray? = NSMutableArray(array: RISRequestServers.candidates())
-        let savedArray = UserDefaults.standard.array(forKey: "comparativeSearchDICOMNodes") as NSArray?
+        let servers = RISRequestServers.candidates()
+        let saved = (sourcesArray ?? NSMutableArray()).compactMap { $0 as? [String: Any] }
+        let rows = PACSOnDemandNodeTable.rows(saved: saved, servers: servers) { entry, server in
+            RISRequestServers.matches(saved: entry, server: server)
+        }
 
         self.willChangeValue(forKey: "sourcesArray")
 
         sourcesArray?.removeAllObjects()
 
-        for i in 0..<(savedArray?.count ?? 0) {
-            let saved = savedArray!.object(at: i) as AnyObject
-            let server = self.findCorrespondingServer(saved as? NSDictionary, inServers: serversArray)
-
-            //if( server && ([[server valueForKey:@"QR"] boolValue] == YES || [server valueForKey:@"QR"] == nil ))
-            sourcesArray?.add(dictionaryWithObjectsAndKeys([
-                ((saved as? NSObject)?.value(forKey: "activated"), "activated"),
-                (server?.value(forKey: "Description"), "name"),
-                (server?.value(forKey: "AETitle"), "AETitle"),
-                (RISRequestServers.addressAndPort(for: server as? [AnyHashable: Any]), "AddressAndPort"),
-                (server, "server"),
-            ]))
-
-            if let server = server {
-                serversArray?.remove(server)
+        for row in rows {
+            switch row {
+            case .listed(let entry, let server):
+                sourcesArray?.add(sourceRow(activated: saved[entry]["activated"], server: servers[server]))
+            case .unlisted(let entry):
+                // Its node is not listed now: turned off or renamed in
+                // Locations, or found on the network and away. The row stays
+                // as it was saved, so that leaving the pane does not forget a
+                // node the user chose; unticking it is what removes it.
+                sourcesArray?.add(NSMutableDictionary(dictionary: saved[entry]))
+            case .offered(let server):
+                sourcesArray?.add(sourceRow(activated: NSNumber(value: false), server: servers[server]))
             }
-        }
-
-        for i in 0..<(serversArray?.count ?? 0) {
-            let server = serversArray!.object(at: i) as? NSDictionary
-
-            //if( ([[server valueForKey:@"QR"] boolValue] == YES || [server valueForKey:@"QR"] == nil ))
-
-            sourcesArray?.add(dictionaryWithObjectsAndKeys([
-                (NSNumber(value: false), "activated"),
-                (server?.value(forKey: "Description"), "name"),
-                (server?.value(forKey: "AETitle"), "AETitle"),
-                (RISRequestServers.addressAndPort(for: server as? [AnyHashable: Any]), "AddressAndPort"),
-                (server, "server"),
-            ]))
         }
 
         sourcesTable?.reloadData()
 
         self.didChangeValue(forKey: "sourcesArray")
+    }
+
+    /// The row of a listed node, which is also what is saved for it.
+    private func sourceRow(activated: Any?, server: [String: Any]) -> NSMutableDictionary {
+        return dictionaryWithObjectsAndKeys([
+            (activated, "activated"),
+            (server["Description"], "name"),
+            (server["AETitle"], "AETitle"),
+            (RISRequestServers.addressAndPort(for: server), "AddressAndPort"),
+            (server as NSDictionary, "server"),
+        ])
     }
 
     /// -init, which the former class inherited from NSObject: a pane without
@@ -337,6 +341,7 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
     }
 
     private func willUnselectOnMainActor() {
+        followsSmartAlbums(false)
         self.mainView.window?.makeFirstResponder(nil)
 
         // Save DICOM Nodes
@@ -355,7 +360,7 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
 
         // Save Smart Albums
         self.setActivated(self)
-        UserDefaults.standard.set(smartAlbumsArray, forKey: "smartAlbumStudiesDICOMNodes")
+        UserDefaults.standard.set(smartAlbumsToSave(), forKey: "smartAlbumStudiesDICOMNodes")
 
         // Refresh Smart Albums
         BrowserController.currentBrowser()?.refreshAlbums()
@@ -376,92 +381,8 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
     }
 
     private func willSelectOnMainActor() {
-        // Smart Albums
-        let savedSmartAlbums = NSMutableArray()
-
-        // Create mutable version...
-        for case let d as NSDictionary in (UserDefaults.standard.object(forKey: "smartAlbumStudiesDICOMNodes") as? NSArray) ?? NSArray() {
-            savedSmartAlbums.add(NSMutableDictionary(dictionary: d))
-        }
-
-        self.willChangeValue(forKey: "smartAlbumsArray")
-
-        self.smartAlbumsArray = savedSmartAlbums
-
-        do {
-            try HorosObjCException.perform {
-                let dbRequest = NSFetchRequest<NSFetchRequestResult>()
-                dbRequest.entity = DicomDatabase.activeLocal()?.entity(forName: "Album")
-                dbRequest.predicate = NSPredicate(format: "smartAlbum == YES")
-
-                self.albumDBArray = nil
-
-                self.albumDBArray = (try? DicomDatabase.activeLocal()?.managedObjectContext?.fetch(dbRequest)) as NSArray?
-                self.albumDBArray = self.albumDBArray?.sortedArray(using: [NSSortDescriptor(key: "name", ascending: true)]) as NSArray?
-
-                // Add mising smart albums
-                for case let album as DicomAlbum in self.albumDBArray ?? NSArray() {
-                    if containsObject(self.smartAlbumsArray?.value(forKey: "name"), album.name) == false {
-                        // Is it a 'known' album : pre-fill it
-
-                        if AnyLanguage.says(album.name, "Just Acquired (last hour)") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("101", "date"), (NSArray(), "modality")]))
-                        }
-
-                        else if AnyLanguage.says(album.name, "Today MR") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("1", "date"), (NSArray(object: "MR"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Today CT") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("1", "date"), (NSArray(object: "CT"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Today US") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("1", "date"), (NSArray(object: "US"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Today MG") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("1", "date"), (NSArray(object: "MG"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Today CR") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("1", "date"), (NSArray(object: "CR"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Today XA") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("1", "date"), (NSArray(object: "XA"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Today RF") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("1", "date"), (NSArray(object: "RF"), "modality")]))
-                        }
-
-                        else if AnyLanguage.says(album.name, "Yesterday MR") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("2", "date"), (NSArray(object: "MR"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Yesterday CT") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("2", "date"), (NSArray(object: "CT"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Yesterday US") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("2", "date"), (NSArray(object: "US"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Yesterday MG") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("2", "date"), (NSArray(object: "MG"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Yesterday CR") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("2", "date"), (NSArray(object: "CR"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Yesterday XA") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("2", "date"), (NSArray(object: "XA"), "modality")]))
-                        } else if AnyLanguage.says(album.name, "Yesterday RF") {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (album.name, "name"), ("2", "date"), (NSArray(object: "RF"), "modality")]))
-                        }
-
-                        else {
-                            self.smartAlbumsArray?.add(dictionaryWithObjectsAndKeys([(NSNumber(value: false), "activated"), (album.name, "name"), ("0", "date"), (NSArray(), "modality")]))
-                        }
-                    }
-                }
-
-                // Delete unavailble smart albums preferences
-                let toBeRemoved = NSMutableArray()
-                for album in self.smartAlbumsArray ?? NSMutableArray() {
-                    if containsObject(self.albumDBArray?.value(forKey: "name"), (album as? NSDictionary)?.object(forKey: "name")) == false {
-                        toBeRemoved.add(album)
-                    }
-                }
-
-                self.smartAlbumsArray?.removeObjects(in: toBeRemoved as! [Any])
-            }
-        } catch {
-            if let e = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
-                _N2LogExceptionImpl(e, true, "-[OSIPACSOnDemandPreferencePane willSelect]")
-            }
-        }
-        self.didChangeValue(forKey: "smartAlbumsArray")
+        showSmartAlbums()
+        followsSmartAlbums(true)
 
         // History
         sourcesArray = (UserDefaults.standard.object(forKey: "comparativeSearchDICOMNodes") as AnyObject?)?.mutableCopy() as? NSMutableArray
@@ -470,6 +391,146 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
         }
 
         self.refreshSources()
+    }
+
+    /// Whether the pane hears that the saved filters follow a smart album the
+    /// database window deleted or renamed: while it is shown. The rows hold
+    /// the filters as they were read, and leaving the pane saves the rows, so
+    /// a change made meanwhile to what is saved would be undone.
+    private func followsSmartAlbums(_ follows: Bool) {
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: PACSOnDemandAlbumFilters.willFollowAlbum, object: nil)
+        center.removeObserver(self, name: PACSOnDemandAlbumFilters.didFollowAlbum, object: nil)
+        guard follows else { return }
+        center.addObserver(self, selector: #selector(smartAlbumFiltersWillFollowAlbum(_:)),
+                           name: PACSOnDemandAlbumFilters.willFollowAlbum, object: nil)
+        center.addObserver(self, selector: #selector(smartAlbumFiltersDidFollowAlbum(_:)),
+                           name: PACSOnDemandAlbumFilters.didFollowAlbum, object: nil)
+    }
+
+    /// The saved filters are about to follow an album: the rows are saved
+    /// first, as leaving the pane saves them, so that they follow it too.
+    @objc private func smartAlbumFiltersWillFollowAlbum(_ notification: Notification) {
+        UserDefaults.standard.set(smartAlbumsToSave(), forKey: "smartAlbumStudiesDICOMNodes")
+    }
+
+    /// The saved filters followed an album: the rows are read again, over the
+    /// albums the open database has now.
+    @objc private func smartAlbumFiltersDidFollowAlbum(_ notification: Notification) {
+        showSmartAlbums()
+    }
+
+    /// Reads the saved filters into the rows of the smart album table.
+    private func showSmartAlbums() {
+        // Create mutable version...
+        var savedSmartAlbums: [NSMutableDictionary] = []
+        for case let d as NSDictionary in (UserDefaults.standard.object(forKey: "smartAlbumStudiesDICOMNodes") as? NSArray) ?? NSArray() {
+            savedSmartAlbums.append(NSMutableDictionary(dictionary: d))
+        }
+
+        // The smart albums of the open database. When they cannot be read
+        // there is none to show, and every saved filter is kept aside.
+        var albumNames: [String?] = []
+        self.albumDBArray = nil
+
+        do {
+            try HorosObjCException.perform {
+                let dbRequest = NSFetchRequest<NSFetchRequestResult>()
+                dbRequest.entity = DicomDatabase.activeLocal()?.entity(forName: "Album")
+                dbRequest.predicate = NSPredicate(format: "smartAlbum == YES")
+
+                self.albumDBArray = (try? DicomDatabase.activeLocal()?.managedObjectContext?.fetch(dbRequest)) as NSArray?
+                self.albumDBArray = self.albumDBArray?.sortedArray(using: [NSSortDescriptor(key: "name", ascending: true)]) as NSArray?
+
+                albumNames = (self.albumDBArray ?? NSArray()).map { ($0 as? DicomAlbum)?.name }
+            }
+        } catch {
+            self.albumDBArray = nil
+            albumNames = []
+            if let e = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
+                _N2LogExceptionImpl(e, true, "-[OSIPACSOnDemandPreferencePane willSelect]")
+            }
+        }
+
+        // The table shows the filters of the albums this database has, then
+        // its albums that have none yet. A saved filter names its album and
+        // not the database the album is in, so the filter of an album that is
+        // not here may be that of another local database: it is kept as it is
+        // and saved again when the pane is left, never removed for not being
+        // shown.
+        let layout = PACSOnDemandAlbumTable.layout(saved: savedSmartAlbums.map { $0.object(forKey: "name") as? String },
+                                                   albums: albumNames)
+        let shownSmartAlbums = NSMutableArray()
+        for row in layout.rows {
+            switch row {
+            case .saved(let entry):
+                shownSmartAlbums.add(savedSmartAlbums[entry])
+            case .offered(let album):
+                shownSmartAlbums.add(firstSmartAlbumFilter(forAlbumNamed: albumNames[album]))
+            }
+        }
+        keptSmartAlbums = layout.kept.map { (position: $0, entry: savedSmartAlbums[$0]) }
+
+        self.willChangeValue(forKey: "smartAlbumsArray")
+        self.smartAlbumsArray = shownSmartAlbums
+        self.didChangeValue(forKey: "smartAlbumsArray")
+    }
+
+    /// The filter a smart album is first shown with: the one of an album a new
+    /// database comes with, known by its name in any language, and for any
+    /// other album no filter, not activated.
+    private func firstSmartAlbumFilter(forAlbumNamed name: String?) -> NSMutableDictionary {
+        // Is it a 'known' album : pre-fill it
+
+        if AnyLanguage.says(name, "Just Acquired (last hour)") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("101", "date"), (NSArray(), "modality")])
+        }
+
+        else if AnyLanguage.says(name, "Today MR") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("1", "date"), (NSArray(object: "MR"), "modality")])
+        } else if AnyLanguage.says(name, "Today CT") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("1", "date"), (NSArray(object: "CT"), "modality")])
+        } else if AnyLanguage.says(name, "Today US") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("1", "date"), (NSArray(object: "US"), "modality")])
+        } else if AnyLanguage.says(name, "Today MG") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("1", "date"), (NSArray(object: "MG"), "modality")])
+        } else if AnyLanguage.says(name, "Today CR") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("1", "date"), (NSArray(object: "CR"), "modality")])
+        } else if AnyLanguage.says(name, "Today XA") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("1", "date"), (NSArray(object: "XA"), "modality")])
+        } else if AnyLanguage.says(name, "Today RF") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("1", "date"), (NSArray(object: "RF"), "modality")])
+        }
+
+        else if AnyLanguage.says(name, "Yesterday MR") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("2", "date"), (NSArray(object: "MR"), "modality")])
+        } else if AnyLanguage.says(name, "Yesterday CT") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("2", "date"), (NSArray(object: "CT"), "modality")])
+        } else if AnyLanguage.says(name, "Yesterday US") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("2", "date"), (NSArray(object: "US"), "modality")])
+        } else if AnyLanguage.says(name, "Yesterday MG") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("2", "date"), (NSArray(object: "MG"), "modality")])
+        } else if AnyLanguage.says(name, "Yesterday CR") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("2", "date"), (NSArray(object: "CR"), "modality")])
+        } else if AnyLanguage.says(name, "Yesterday XA") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("2", "date"), (NSArray(object: "XA"), "modality")])
+        } else if AnyLanguage.says(name, "Yesterday RF") {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: true), "activated"), (name, "name"), ("2", "date"), (NSArray(object: "RF"), "modality")])
+        }
+
+        else {
+            return dictionaryWithObjectsAndKeys([(NSNumber(value: false), "activated"), (name, "name"), ("0", "date"), (NSArray(), "modality")])
+        }
+    }
+
+    /// What is saved for the smart albums: the rows of the table, with the
+    /// filters kept aside back at the positions they were read at.
+    private func smartAlbumsToSave() -> [Any]? {
+        guard let shown = smartAlbumsArray else {
+            return keptSmartAlbums.isEmpty ? nil : keptSmartAlbums.map { $0.entry }
+        }
+        return PACSOnDemandAlbumTable.saving(shown: Array(shown),
+                                             kept: keptSmartAlbums.map { (position: $0.position, entry: $0.entry as Any) })
     }
 
     public override func mainViewDidLoad() {

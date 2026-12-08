@@ -43,7 +43,7 @@ import AppKit
 // The state of the 2D viewer's toolbar and of what goes with it: the detached
 // toolbar panel and the floating thumbnails lists shown for the front viewer,
 // the browser following the image shown, the toolbar's customization palette,
-// the Cobb angle preference and the 12-bit display item. The selectors are
+// the former Cobb angle command and the 12-bit display item. The selectors are
 // those of the former Objective-C methods; the work is the viewer's
 // ViewerToolbarItemFactory.
 
@@ -68,10 +68,10 @@ public extension ViewerController {
         horos_toolbar?.runCustomizationPalette(sender)
     }
 
-    /// Shows or hides the Cobb angle; showing it shows every ROI's information.
+    /// Chooses the Cobb's Angle ROI tool; the selector stays for the plugins.
     @objc(switchCobbAngle:)
     func switchCobbAngle(_ sender: Any!) {
-        toolbarItems.switchCobbAngle()
+        setROIToolTag(.tDynAngle)
     }
 
     // MARK: - 12 bit

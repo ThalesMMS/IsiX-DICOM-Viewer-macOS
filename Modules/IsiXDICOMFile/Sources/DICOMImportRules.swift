@@ -313,8 +313,11 @@ public enum DICOMImportRules {
             if length == 0 { return "its pixel data is empty" }
             guard bitsAllocated > 0, samplesPerPixel > 0 else { return nil }
             let samples = storedSamplesPerPixel(Int(samplesPerPixel), photometricInterpretation: photometricInterpretation)
-            let expected = UInt64(rows) &* UInt64(columns) &* UInt64(samples)
-                &* UInt64((Int(bitsAllocated) + 7) / 8) &* UInt64(truncatingIfNeeded: max(1, frames))
+            let values = UInt64(rows) &* UInt64(columns) &* UInt64(samples) &* UInt64(truncatingIfNeeded: max(1, frames))
+            // One bit per value is packed across pixels and frames with no
+            // padding but at the very end (PS3.5 8.1.1), as binary
+            // segmentations and overlays store it; wider values take whole bytes.
+            let expected = bitsAllocated == 1 ? (values &+ 7) / 8 : values &* UInt64((Int(bitsAllocated) + 7) / 8)
             if UInt64(length) < expected {
                 return "its pixel data is \(length) bytes where \(expected) are needed for \(columns)x\(rows)"
             }

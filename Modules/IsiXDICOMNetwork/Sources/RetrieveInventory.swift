@@ -204,8 +204,15 @@ public final class RetrieveInventory: NSObject, Sendable {
         read { $0.sourceUIDs(ofDerived: uids) }
     }
 
-    public func recordPeerFailedUID(_ uid: String) {
-        change(saving: false) { $0.recordPeerFailedUID(uid) }
+    /// An instance the peer named in a Failed SOP Instance UID List: one it
+    /// cannot send. `requestStatus` is the final status of the C-MOVE or
+    /// C-GET that named it: after one that ended in failure, or in the
+    /// warning that the sub-operations are complete with some failed
+    /// (0xB000), the second pass of the same retrieve does not ask for the
+    /// instance again. After 0xA702, sub-operations refused for want of
+    /// resources, it does.
+    public func recordPeerFailedUID(_ uid: String, requestStatus: UInt? = nil) {
+        change(saving: false) { $0.recordPeerFailedUID(uid, requestStatus: requestStatus) }
     }
 
     /// After a C-GET, the instances it asked for that neither arrived nor were refused here are
@@ -216,13 +223,19 @@ public final class RetrieveInventory: NSObject, Sendable {
     /// failed sub-operations (0xB000, 0xA702, or success) counts: a refusal of the whole
     /// request (0xC000, an IMAGE level the peer does not support) says nothing of any
     /// instance. A count that does not match, or sub-operations still remaining, records
-    /// nothing.
+    /// nothing. Nor does a response whose list `named` some: the peer said which failed, and
+    /// what it neither sent nor named - a node that stops at its first failure counts the
+    /// rest as failed - is asked for again.
     ///
     /// Returns whether what was not sent is all instances of classes this retrieve does not
     /// offer to receive: expected absences, nothing to report.
     @discardableResult
-    public func recordUnsent(requested: [String], series: String, status: UInt, failed: UInt, remaining: UInt) -> Bool {
-        change(saving: false) { $0.recordUnsent(requested: requested, series: series, status: status, failed: failed, remaining: remaining) }
+    public func recordUnsent(requested: [String], series: String, status: UInt, failed: UInt, remaining: UInt,
+                             named: [String] = []) -> Bool {
+        change(saving: false) {
+            $0.recordUnsent(requested: requested, series: series, status: status, failed: failed, remaining: remaining,
+                            named: Set(named.filter { !$0.isEmpty }))
+        }
     }
 
     /// Asks the peer again for what it declared it cannot send: a forced retrieve.
@@ -243,6 +256,11 @@ public final class RetrieveInventory: NSObject, Sendable {
         change(saving: false) { $0.record(operation: operation, status: status, completed: completed, failed: failed,
                                           warnings: warnings, remaining: remaining) }
     }
+
+    /// The C-MOVE and C-GET requests of this attempt the peer answered: one
+    /// is recorded for each, whatever the answer said, and none for a request
+    /// no association carried to the peer.
+    public var answeredOperationCount: Int { read { $0.attemptOperations.count } }
 
     /// Of what one operation asks the peer for, how much this attempt has
     /// received: [received, asked]. It is the operation's progress when the
@@ -338,13 +356,17 @@ public final class RetrieveInventory: NSObject, Sendable {
 
     /// Two additional IMAGE-level rounds repair omissions without repeating a whole study.
     /// Received objects still awaiting import and previously unavailable objects are not requested again.
-    /// A failed sub-operation in this attempt may be transient, so it keeps its two recovery rounds.
+    /// A failed sub-operation in this attempt may be transient, so it keeps its two recovery rounds;
+    /// an instance the peer named as failed in the answer of a request it failed, or ended with
+    /// some sub-operations failed (0xB000), is not asked again.
     public func retrySeries(afterRound round: Int, cancelled: Bool) -> [String: [String]] {
         read { $0.retrySeries(afterRound: round, cancelled: cancelled) }
     }
 
     /// Every missing instance arrived in this attempt or is one the peer cannot send.
     @objc public var nothingLeftToAsk: Bool { read { $0.nothingLeftToAsk } }
+    /// What the study or series level asks for after the IMAGE level.
+    public var fallback: RetrieveFallback { read { $0.fallback } }
     @objc public var importedCount: Int { read { $0.importedCount } }
     @objc public var missingUIDs: [String] { read { $0.missingUIDs } }
     /// Received more than once, an object and its converted copy included.
@@ -374,5 +396,12 @@ public final class RetrieveInventory: NSObject, Sendable {
     @objc public var queriedAt: Date { read { $0.queriedAt } }
     @objc public var isComplete: Bool { read { $0.isComplete } }
     public var missingSeries: [String: [String]] { read { $0.missingSeries } }
+    /// How the retrieve stands, in English: the log's and the manifest's.
     @objc public var summary: String { read { $0.summary } }
+
+    /// The same, each sentence as `localized` gives it from its English key:
+    /// the app's catalogs, for a notice in the user's language.
+    public func summary(localized: (String) -> String) -> String {
+        read { $0.summary(localized: localized) }
+    }
 }

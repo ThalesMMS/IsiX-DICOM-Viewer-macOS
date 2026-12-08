@@ -85,6 +85,35 @@ import Testing
         #expect(abs(Double(acute) - atan(0.3) * 180 / .pi) < 1e-4)
     }
 
+    /// The Cobb's Angle ROI: two lines, the acute angle between them and the
+    /// other one, which with it makes 180°, never 360°.
+    @Test func cobbsAngleTellsTheAcuteAngleAndItsSupplement() {
+        let o = CGPoint(x: 0, y: 0)
+        // Lines 30° apart, drawn in either direction, and crossing or not.
+        let thirty = CGPoint(x: 10 * cos(Double.pi / 6), y: 10 * sin(Double.pi / 6))
+        let cases: [(CGPoint, CGPoint, CGPoint, CGPoint)] = [
+            (o, CGPoint(x: 10, y: 0), o, thirty),
+            (CGPoint(x: 10, y: 0), o, o, thirty),
+            (o, CGPoint(x: 10, y: 0), thirty, o),
+            (CGPoint(x: -10, y: 0), CGPoint(x: 10, y: 0), CGPoint(x: -thirty.x, y: -thirty.y + 5), CGPoint(x: thirty.x, y: thirty.y + 5)),
+        ]
+        for (a1, a2, b1, b2) in cases {
+            let acute = ROIPlanarGeometry.acuteAngle(betweenLine: a1, a2, andLine: b1, b2, spacingX: 0, spacingY: 0)
+            #expect(abs(acute - 30) < 1e-3, "\(a1) \(a2) \(b1) \(b2): \(acute)")
+            let other = ROIPlanarGeometry.supplementaryAngle(of: acute)
+            #expect(abs(other - 150) < 1e-3)
+            #expect(abs(acute + other - 180) < 1e-4)
+        }
+        // Perpendicular lines: both angles are right angles.
+        let right = ROIPlanarGeometry.acuteAngle(betweenLine: o, CGPoint(x: 0, y: 10), andLine: o, CGPoint(x: 10, y: 0),
+                                                 spacingX: 0, spacingY: 0)
+        #expect(abs(right - 90) < 1e-4 && abs(ROIPlanarGeometry.supplementaryAngle(of: right) - 90) < 1e-4)
+        // Parallel lines: no angle, and the other is a straight one.
+        let parallel = ROIPlanarGeometry.acuteAngle(betweenLine: o, CGPoint(x: 10, y: 0), andLine: CGPoint(x: 0, y: 5),
+                                                    CGPoint(x: 10, y: 5), spacingX: 0, spacingY: 0)
+        #expect(parallel == 0 && ROIPlanarGeometry.supplementaryAngle(of: parallel) == 180)
+    }
+
     @Test func distancesToALine() {
         let start = CGPoint(x: 0, y: 0), end = CGPoint(x: 10, y: 0)
         // The parameter along the line is a float, as it was: 0.4 is not exact.

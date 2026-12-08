@@ -130,6 +130,13 @@ final class ProcessGraph: Sendable {
     }
     var database: DicomDatabase? { nil }
 }
+// The Sources list of the database window, which a burn tells of the volume
+// it writes so that the list does not read it meanwhile; the estimate never
+// reaches it.
+@MainActor final class SourceList: NSObject {
+    func beginWriting(volumeAtPath path: String) {}
+    func endWritingVolumes() {}
+}
 // The single entry converts the files of a burn; the estimate never reaches it.
 struct DatabaseIngest {
     static let process = DatabaseIngest()
@@ -212,8 +219,10 @@ if is_swift("BurnerWindowController") and not arguments.revision:
     bridging = work / "bridging.h"
     bridging.write_text("#import <Foundation/Foundation.h>\n#import \"%s\"\n@interface DicomDatabase : NSObject\n@end\n"
                         % (ROOT / "Horos/Sources/HorosObjCException.h"))
+    # The object asks IsiXDatabase why a volume refuses to be written.
     module_flags = (isix_modules.module_flags("IsiXContracts", MODULES, MODULE_TARGET)
-                    + isix_modules.module_flags("IsiXPreferences", MODULES, MODULE_TARGET))
+                    + isix_modules.module_flags("IsiXPreferences", MODULES, MODULE_TARGET)
+                    + isix_modules.module_flags("IsiXDatabase", MODULES, MODULE_TARGET))
     # The main-actor hop of the SDK callbacks is the module's own function.
     # PreferencesSource is the application's own, over the stand-in graph.
     burner = object_probe.swift_dylib([stand_ins, ROOT / "Horos/Sources/MainActorCallbacks.swift",

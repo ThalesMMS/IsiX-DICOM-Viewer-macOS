@@ -545,36 +545,44 @@ extension QueryController {
         }
     }
 
-    /// Echoes every node of the window and shows the answer in its row.
+    /// Verifies every node of the window and shows each answer in its row.
+    /// The nodes are asked from this process, one after the other, on a
+    /// thread of their own: a row reads "verifying" from the click until its
+    /// own answer, and one that failed says why, as in Locations. Nothing is
+    /// shown as answered that did not answer.
     @IBAction @objc(verify:)
     public func verify(_ sender: Any?) {
-        let selectedRow = sourcesTable.selectedRow
+        let rows = sourcesArray.map { $0 as AnyObject }
+        // One verification at a time: a row still waiting belongs to the one that runs.
+        guard let table = sourcesVerifications, !rows.isEmpty, !table.isVerifying else { return }
 
-        progressIndicator.startAnimation(nil)
+        for row in rows { table.showVerification(.verifying, ofRow: row) }
+        progressIndicator?.startAnimation(nil)
 
-        willChangeValue(forKey: "sourcesArray")
-
-        for i in 0..<sourcesArray.count {
-            sourcesTable.selectRowIndexes(IndexSet(integer: i), byExtendingSelection: false)
-            sourcesTable.scrollRowToVisible(i)
-
-            guard let aServer = sourcesArray[i] as? NSMutableDictionary else { continue }
-
-            let status: Int32
-            switch dicomEcho(aServer.object(forKey: "server") as? [AnyHashable: Any]) {
-            case 0: status = -1
-            case -1: status = -2
-            default: status = 0
+        // The rows belong to the main thread, which gets each result; the
+        // thread reads only the settings of each node, as they are now.
+        let asked = UncheckedSendableBox(rows.map { (row: $0, server: ($0 as? NSDictionary)?.object(forKey: "server") as? [AnyHashable: Any]) })
+        let controller = self
+        ActivityThread.startUnlisted(name: "DICOM verification") { _ in
+            for node in asked.value {
+                let outcome = autoreleasepool { QueryController.verificationOutcome(ofServer: node.server) }
+                // The sentence in the user's language, with the condition under it.
+                let reason = outcome.failure == nil ? "" : outcome.text { NSLocalizedString($0, comment: "") }
+                let state = outcome.state
+                let row = UncheckedSendableBox(node.row)
+                onMainActor { controller.sourcesVerifications?.showVerification(state, reason: reason, ofRow: row.value) }
             }
-
-            aServer.setObject(NSNumber(value: status), forKey: "test" as NSString)
+            onMainActor { controller.progressIndicator?.stopAnimation(nil) }
         }
+    }
 
-        sourcesTable.selectRowIndexes(selectedRow >= 0 ? IndexSet(integer: selectedRow) : IndexSet(), byExtendingSelection: false)
-
-        didChangeValue(forKey: "sourcesArray")
-
-        progressIndicator.stopAnimation(nil)
+    /// The controller of the sources table, the one its nib binds the rows
+    /// to and makes the table's delegate: it keeps what each row shows of
+    /// the verification of its node, beside the rows, which are stored with
+    /// the window.
+    private var sourcesVerifications: DNDArrayController? {
+        let controller: Any? = sourcesTable?.infoForBinding(.content)?[.observedObject] ?? sourcesTable?.delegate
+        return controller as? DNDArrayController
     }
 
     // MARK: The nodes of the window

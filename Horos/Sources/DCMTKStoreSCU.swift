@@ -54,6 +54,23 @@ struct StoreSendFailure: Error {
         case network = "DICOM Network Failure"
         /// A failure of the send's own making, under NSGenericException's name.
         case generic = "NSGenericException"
+
+        /// What failed, as an alert titles it for the user, in their
+        /// language. The raw value stays the exception's name, which a plugin
+        /// may read, and the log's text.
+        var localizedTitle: String {
+            switch self {
+            case .store:
+                return NSLocalizedString("DICOM Network Failure (STORE-SCU)", comment: "alert of a failed DICOM send: what failed")
+            case .secureStore:
+                return NSLocalizedString("DICOM Network Failure (STORE-SCU TLS)", comment: "alert of a failed DICOM send: what failed")
+            case .network:
+                return NSLocalizedString("DICOM Network Failure", comment: "notice of a failed DICOM association: what failed")
+            // Only logged: the send records no failure of its own making.
+            case .generic:
+                return rawValue
+            }
+        }
     }
 
     let category: Category
@@ -303,8 +320,9 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
             // The reason used to be "see Console.app for more detailed
             // informations", and what was there to see was the standard error
             // of a released application.
+            // The alert says it in the user's language; the log in English.
             if recorded == nil {
-                recorded = StoreSendFailure(category: .store, reason: report.detail(limit: 5), logReason: report.logDetail(limit: 5))
+                recorded = StoreSendFailure(category: .store, reason: report.localizedDetail(limit: 5), logReason: report.logDetail(limit: 5))
             }
         } else {
             message = "Complete"

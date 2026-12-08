@@ -60,40 +60,13 @@ struct PlanarTransfer: Equatable {
     }
 }
 
-/// The 2D viewer's thick slab in mean, maximum or minimum mode: the
-/// slices `-[DCMPix computeThickSlab]` reduces, the first of them the frame's
-/// own pixels.
-///
-/// The host takes the `stack` slices centred on the current one and kept
-/// inside the series, keeps the first of them in its stack direction, then
-/// adds the others, and reduces
-/// in that order: `vDSP_vmax`/`vDSP_vmin`, or `vDSP_vadd` and a multiplication by
-/// `1.0f / count`. `PlanarSlabProjection` reduces the same
-/// slices in the same order, with IEEE arithmetic, so the projected image equals
-/// the host's bit for bit. The volume-rendering slab (modes 4 and 5) is a
-/// composite, not a reduction: `PlanarVolumeSlab`.
-struct PlanarSlab: Equatable {
-    let projection: ResliceProjection
-    /// The slices after the first one of the slab, in the host's order.
-    let others: Data
-    /// All the slices reduced, the first one included.
-    let count: Int
-
-    /// DCMPix's `stackMode`: 1 mean, 2 maximum, 3 minimum.
-    static func projection(stackMode: Int) -> ResliceProjection? {
-        switch stackMode {
-        case 1: return .mean
-        case 2: return .maximum
-        case 3: return .minimum
-        default: return nil
-        }
-    }
-}
-
 /// What the host bridge asks of the planar renderer for a 2D thick slab: the
 /// composite of the volume-rendering slab, here, and the slices a slab is
 /// made of, which PlanarThickSlabSlices.swift answers from the rule
-/// `computeThickSlab` follows.
+/// `computeThickSlab` follows. A slab in mean, maximum or minimum mode never
+/// reaches the renderer as slices: the bridge reduces it with the reduction
+/// `computeThickSlab` uses (`ThickSlabReduction.slab`) and hands the result
+/// over as the frame's pixels.
 @objc(HorosPlanarThickSlab)
 public final class PlanarThickSlab: NSObject {
     /// The volume-rendering slab's ARGB bytes, composed on the GPU by
@@ -130,6 +103,46 @@ struct PlanarVolumeSlab: Equatable {
     let tables: Data
 }
 
+/// One label mask over the slice an image shows: a label per image pixel, 8
+/// or 16 bits, rows from the top, and the palette its labels are drawn with,
+/// RGBA bytes with straight alpha, 256 labels a row, label 0 never drawn.
+/// The keys name the bytes - equal keys, equal bytes - so frames compare
+/// their masks, and the pass keeps their textures, without reading them.
+struct PlanarMaskPlane: Equatable {
+    /// A viewer lays at most this many.
+    static let maximumCount = 4
+
+    let labels: Data
+    let bytesPerLabel: Int
+    let width: Int, height: Int
+    let palette: Data
+    let paletteRows: Int
+    let planeKey: String, paletteKey: String
+
+    static func == (lhs: PlanarMaskPlane, rhs: PlanarMaskPlane) -> Bool {
+        lhs.planeKey == rhs.planeKey && lhs.paletteKey == rhs.paletteKey && lhs.width == rhs.width
+            && lhs.height == rhs.height && lhs.bytesPerLabel == rhs.bytesPerLabel && lhs.paletteRows == rhs.paletteRows
+    }
+
+    /// Whether the mask covers an image of `width` x `height` pixels and its
+    /// bytes are what it says; its textures are never larger than a texture.
+    func fits(width imageWidth: Int, height imageHeight: Int) -> Bool {
+        width == imageWidth && height == imageHeight && width <= PlanarMetalRenderer.maximumTextureSide
+            && height <= PlanarMetalRenderer.maximumTextureSide && (1...2).contains(bytesPerLabel)
+            && labels.count == width * height * bytesPerLabel && (1...256).contains(paletteRows)
+            && palette.count == paletteRows * 256 * 4 && !planeKey.isEmpty && !paletteKey.isEmpty
+    }
+}
+
+/// The masks of a snapshot, as the host puts them in its dictionary.
+final class PlanarMaskPlanes: NSObject {
+    let planes: [PlanarMaskPlane]
+
+    init(_ planes: [PlanarMaskPlane]) {
+        self.planes = planes
+    }
+}
+
 /// Immutable presentation of already decoded host pixels. Coordinates are
 /// supplied by DCMView/N3Geometry, not recomputed from DICOM by this renderer.
 struct PlanarFrame: Equatable {
@@ -145,15 +158,12 @@ struct PlanarFrame: Equatable {
     /// A scalar image's opacity table; nil without one, and for colour, whose
     /// table is already in `clut`.
     let transfer: PlanarTransfer?
-    /// The thick slab reduced before the window and the table; nil for a
-    /// single slice, which the host does not reduce either.
-    let slab: PlanarSlab?
     /// Colour bytes whose alpha byte is their own, which no table lays over,
     /// fused or not: the 12-bit LUT mode's packed bytes, and the
     /// volume-rendering slab's composite, opaque.
     let bytesCarryAlpha: Bool
-    /// The menu's convolution filter, run after the slab and before the window
-    /// and the table; nil without one.
+    /// The menu's convolution filter, run on the pixels (a thick slab's arrive
+    /// already reduced) before the window and the table; nil without one.
     let convolution: PlanarConvolution?
     /// The host's own 8-bit presentation: with a subtraction or a DICOM
     /// shutter the host prepares these bytes - vImage's half-precision gamma or
@@ -178,6 +188,10 @@ struct PlanarFrame: Equatable {
     /// alpha byte the fusion's alpha table has set. An array only because
     /// a struct cannot hold a value of its own type.
     private(set) var fusion: [PlanarFrame] = []
+    /// The label masks over the slice the image shows, in the order laid:
+    /// drawn by `PlanarMaskPass` over the finished picture. Empty without one,
+    /// and then nothing more is drawn or bound.
+    private(set) var masks: [PlanarMaskPlane] = []
 
     init(_ value: NSDictionary) throws {
         func fail() -> NSError { NSError(domain: "HorosPlanar", code: 1,
@@ -235,14 +249,6 @@ struct PlanarFrame: Equatable {
                     inverted: (value["transferInverted"] as? NSNumber)?.boolValue == true)
             }
         }
-        var slab: PlanarSlab?
-        if hostBytes == nil, let mode = value["slabMode"] {
-            guard let stackMode = (mode as? NSNumber)?.intValue, let projection = PlanarSlab.projection(stackMode: stackMode),
-                  let others = value["slabSlices"] as? Data, let count = (value["slabCount"] as? NSNumber)?.intValue,
-                  !isColor, count >= 2, count <= 2048, others.count == (count - 1) * data.count
-            else { throw fail() }
-            slab = PlanarSlab(projection: projection, others: others, count: count)
-        }
         var convolution: PlanarConvolution?
         if hostBytes == nil, let size = value["convolutionSize"] {
             guard let n = (size as? NSNumber)?.intValue, let kernel = value["convolutionKernel"] as? Data,
@@ -253,7 +259,7 @@ struct PlanarFrame: Equatable {
             else { throw fail() }
             convolution = made
         }
-        pixels = data; clut = table; identifier = id; self.transfer = transfer; self.slab = slab; self.convolution = convolution
+        pixels = data; clut = table; identifier = id; self.transfer = transfer; self.convolution = convolution
         self.hostBytes = hostBytes
         self.bytesCarryAlpha = bytesCarryAlpha
         self.colourTable = colourTable
@@ -317,6 +323,11 @@ struct PlanarFrame: Equatable {
             else { throw fail() }
             fusion = [frame]
         }
+        if let laid = value["masks"] {
+            guard let list = laid as? PlanarMaskPlanes, list.planes.count <= PlanarMaskPlane.maximumCount,
+                  list.planes.allSatisfy({ $0.fits(width: width, height: height) }) else { throw fail() }
+            masks = list.planes
+        }
     }
 
     /// This frame without the series fused over it: what its own textures hold.
@@ -328,15 +339,16 @@ struct PlanarFrame: Equatable {
 
     /// Equality of the inputs that actually reach `uploadPixels`, independent of presentation.
     /// Host bytes already include slab/filter/window; their optional colour table is applied here.
-    /// With floats, slab, convolution and transfer are part of the upload, while ordinary WL/WW,
-    /// mapping and the shader CLUT are uniforms/resources applied after sampling.
+    /// With floats, convolution and transfer are part of the upload, while ordinary WL/WW,
+    /// mapping and the shader CLUT are uniforms/resources applied after sampling. A thick
+    /// slab is in the floats themselves: the bridge hands it over reduced.
     func hasSameUpload(as other: PlanarFrame) -> Bool {
         guard width == other.width, height == other.height, softwareScale == other.softwareScale,
               (window.z == 0) == (other.window.z == 0) else { return false }
         if let hostBytes {
             return hostBytes == other.hostBytes && (window.z == 0 || colourTable == other.colourTable)
         }
-        return other.hostBytes == nil && pixels == other.pixels && slab == other.slab
+        return other.hostBytes == nil && pixels == other.pixels
             && convolution == other.convolution && transfer == other.transfer
     }
 
@@ -344,9 +356,10 @@ struct PlanarFrame: Equatable {
     /// samples, its ARGB bytes, or, with an opacity table, the display bytes
     /// `PlanarTransferPass` made from the float samples. An enlarged table image
     /// is enlarged after the table, from those bytes, as the host enlarges its
-    /// 8-bit buffer (`vImageScale_Planar8`, the same flags). A thick slab is
-    /// reduced first: the host windows, tables and enlarges the reduction. A
-    /// convolution filter follows the slab, as `-[DCMPix computefImage]` runs it.
+    /// 8-bit buffer (`vImageScale_Planar8`, the same flags). A thick slab's
+    /// samples arrive already reduced, as `-[DCMPix computefImage]` reduces
+    /// them before anything else: the host windows, tables and enlarges the
+    /// reduction. A convolution filter runs on those samples, then the table.
     /// Colour host bytes are tabled, then enlarged, in the order and with the
     /// vImage calls of `loadTextureIn:`.
     func uploadPixels(device: MTLDevice) throws -> (pixels: Data, format: MTLPixelFormat, bytesPerPixel: Int) {
@@ -359,9 +372,6 @@ struct PlanarFrame: Equatable {
             return (try PlanarFrame.enlarge(bytes: hostBytes, width: width, height: height, scale: softwareScale), .r8Unorm, 1)
         }
         var samples = pixels
-        if let slab {
-            samples = try PlanarSlabProjection.shared(for: device).project(slab, current: pixels, width: width, height: height)
-        }
         if let convolution, let transfer, softwareScale == 1, !convolution.colour {
             let bytes = try PlanarConvolutionPass.shared(for: device).apply(convolution, transfer: transfer,
                                                                             to: samples, width: width, height: height)
@@ -754,88 +764,6 @@ final class PlanarVolumeSlabPass {
     }
 }
 
-/// Reduces the stored slab samples directly, current slice first. Safe math
-/// preserves the host's accumulation order and multiplication by the reciprocal.
-/// Only immutable pipeline state and a command queue are shared; each call owns
-/// its inputs and output until its command has completed.
-final class PlanarSlabProjection {
-    private static let lock = NSLock()
-    // Access is confined to lock.withLock; remove this escape hatch when the
-    // registry moves into a Mutex that owns the dictionary.
-    nonisolated(unsafe) private static var projections: [UInt64: PlanarSlabProjection] = [:]
-
-    static func shared(for device: MTLDevice) throws -> PlanarSlabProjection {
-        try lock.withLock {
-            if let existing = projections[device.registryID] { return existing }
-            let created = try PlanarSlabProjection(device: device)
-            projections[device.registryID] = created
-            return created
-        }
-    }
-
-    private let device: MTLDevice
-    private let queue: MTLCommandQueue
-    private let pipeline: MTLComputePipelineState
-    private init(device: MTLDevice) throws {
-        self.device = device
-        guard let queue = device.makeCommandQueue() else { throw PlanarMetalRenderer.failure() }
-        self.queue = queue
-        let options = MTLCompileOptions()
-        options.mathMode = .safe
-        let library = try device.makeLibrary(source: #"""
-        #include <metal_stdlib>
-        using namespace metal;
-        struct Params { uint pixels; uint slices; uint mode; };
-        kernel void planarReduceSlab(device const float *current [[buffer(0)]],
-            device const float *others [[buffer(1)]], device float *output [[buffer(2)]],
-            constant Params &p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
-            if (i >= p.pixels) return;
-            float accumulated = current[i];
-            for (uint z = 0; z < p.slices - 1; ++z) {
-                float value = others[size_t(z) * p.pixels + i];
-                // vDSP's extrema propagate NaN; Metal max/min prefer a number.
-                if (isnan(accumulated) || isnan(value)) accumulated += value;
-                // vDSP chooses +0 for maximum and -0 for minimum when zero
-                // signs differ. Metal max/min may pick either equal operand.
-                else if (p.mode == 1) accumulated = accumulated == 0.0f && value == 0.0f
-                    ? as_type<float>(as_type<uint>(accumulated) & as_type<uint>(value)) : max(accumulated, value);
-                else if (p.mode == 2) accumulated = accumulated == 0.0f && value == 0.0f
-                    ? as_type<float>(as_type<uint>(accumulated) | as_type<uint>(value)) : min(accumulated, value);
-                else accumulated += value;
-            }
-            output[i] = p.mode == 3 ? accumulated * (1.0f / float(p.slices)) : accumulated;
-        }
-        """#, options: options)
-        guard let function = library.makeFunction(name: "planarReduceSlab") else { throw PlanarMetalRenderer.failure() }
-        pipeline = try device.makeComputePipelineState(function: function)
-    }
-
-    func project(_ slab: PlanarSlab, current: Data, width: Int, height: Int) throws -> Data {
-        guard width > 0, height > 0, slab.count >= 2,
-              current.count == width * height * MemoryLayout<Float>.size,
-              slab.others.count == (slab.count - 1) * current.count,
-              let first = current.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
-              let others = slab.others.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
-              let output = device.makeBuffer(length: current.count, options: .storageModeShared),
-              let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
-            throw PlanarMetalRenderer.failure()
-        }
-        struct Params { var pixels: UInt32; var slices: UInt32; var mode: UInt32 }
-        var params = Params(pixels: UInt32(width * height), slices: UInt32(slab.count), mode: UInt32(slab.projection.rawValue))
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(first, offset: 0, index: 0)
-        encoder.setBuffer(others, offset: 0, index: 1)
-        encoder.setBuffer(output, offset: 0, index: 2)
-        encoder.setBytes(&params, length: MemoryLayout<Params>.stride, index: 3)
-        encoder.dispatchThreads(MTLSize(width: width * height, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-        encoder.endEncoding()
-        command.commit(); command.waitUntilCompleted()
-        guard command.status == .completed else { throw command.error ?? PlanarMetalRenderer.failure() }
-        return Data(bytes: output.contents(), count: current.count)
-    }
-}
-
 /// Window, opacity table and polarity for a scalar image, on the GPU.
 ///
 /// One thread per source pixel writes the byte `applyNonLinearWLWWThread:`
@@ -1178,6 +1106,26 @@ final class PlanarMetalRenderer {
         if(!inside)discard_fragment();
         return colour;
     }
+    // A label mask over the finished picture, with the image's parameters:
+    // the label of the image pixel under the position, read as it is, never
+    // interpolated, in its palette colour, blended source-alpha over. Label
+    // 0, a label past the palette and a transparent entry leave the picture.
+    fragment float4 planarMaskFragment(Vertex in [[stage_in]], constant Params &p [[buffer(0)]],
+        texture2d<uint, access::read> labels [[texture(0)]], texture2d<float, access::read> palette [[texture(1)]]) {
+        // The location as planarShade computes it; the labels are the image's
+        // pixels, never enlarged.
+        float scale=min(p.output.x/p.geometry.z,p.output.y/p.geometry.w);
+        float2 size=p.geometry.zw*scale;
+        float2 point=(in.position.xy-(p.output.xy-size)*0.5)/size;
+        if(any(point<0.0)||any(point>=1.0))discard_fragment();
+        float2 pixel=p.mapping.xy+point.x*p.mapping.zw+point.y*p.geometry.xy;
+        if(any(pixel<0.0)||any(pixel>=float2(labels.get_width(),labels.get_height())))discard_fragment();
+        uint label=labels.read(uint2(pixel)).r;
+        if(label==0u||label/256u>=palette.get_height())discard_fragment();
+        float4 colour=palette.read(uint2(label%256u,label/256u));
+        if(colour.a<=0.0)discard_fragment();
+        return colour;
+    }
     """#
     let device: MTLDevice
     let queue: MTLCommandQueue
@@ -1222,6 +1170,9 @@ final class PlanarMetalRenderer {
             let colorFormat: MTLPixelFormat
             let sampleCount: Int
             let blending: Bool
+            /// A blend that leaves the target's alpha as it is: a layer laid
+            /// over a finished picture keeps it opaque.
+            var keepsTargetAlpha = false
         }
         private struct LibraryKey: Hashable {
             let device: UInt64
@@ -1263,6 +1214,7 @@ final class PlanarMetalRenderer {
                     attachment.rgbBlendOperation = .add; attachment.alphaBlendOperation = .add
                     attachment.sourceRGBBlendFactor = .sourceAlpha; attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
                     attachment.sourceAlphaBlendFactor = .sourceAlpha; attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                    if key.keepsTargetAlpha { attachment.sourceAlphaBlendFactor = .zero; attachment.destinationAlphaBlendFactor = .one }
                 }
                 let made = try device.makeRenderPipelineState(descriptor: descriptor)
                 // A failed compilation never publishes a pipeline; the next request can retry.

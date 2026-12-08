@@ -115,9 +115,10 @@ if 'TLSVerificationPolicy.normalise(tls.storedCertificateVerification)' not in s
 if re.search(r'certificateVerification = [^\n]*storedCertificateVerification', send.replace('normalise(tls.storedCertificateVerification)', '')):
     failures.append('the send hands DCMTK the stored verification setting as it is')
 
-# The query node and the Query window's echo are Swift: they read the
-# server's setting through the policy.
-for name in ('Horos/Sources/DCMTKQueryNode.swift', 'Horos/Sources/QueryController+Network.swift'):
+# The query node is Swift: it reads the server's setting through the policy.
+# The Query window's echo is an association of the node, with no reading of
+# its own.
+for name in ('Horos/Sources/DCMTKQueryNode.swift',):
     text = (root / name).read_text()
     readers = re.findall(r'^.*"TLSCertificateVerification".*$', text, re.M)
     if not readers:

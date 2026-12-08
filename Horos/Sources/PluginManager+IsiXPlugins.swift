@@ -10,6 +10,7 @@
 
 import AppKit
 import IsiXPluginLoading
+import IsiXPreferences
 import IsiXStorage
 
 /// The plugin manager's entries for `.isixplugin` bundles, the plugin API
@@ -20,10 +21,23 @@ import IsiXStorage
 /// goes to, and whether it may run or be installed, is decided by
 /// IsiXPluginLoading before any of its code is loaded, and IsiXPluginHost runs
 /// a version 1 plugin.
+///
+/// The store package has none of that discovery: it loads the version 1
+/// plugins inside itself that `PluginChannelRule` lets through, each with a
+/// switch the user keeps, and this is its only loader.
 extension PluginManager {
     @objc(loadIsiXPluginAtPath:)
     class func loadIsiXPlugin(atPath path: String!) {
-        #if !MACAPPSTORE
+        #if MACAPPSTORE
+        // Whoever asks, and whatever the path: only what the rule of the store
+        // package lets through is opened.
+        let verdict = PluginManager.embeddedPluginRule().verdict(for: EmbeddedPlugins.candidate(
+            forBundleAt: URL(fileURLWithPath: path ?? ""), plugInsFolder: Bundle.main.builtInPlugInsURL))
+        guard verdict == .load else {
+            NSLog("Plugin not loaded by the store package: %@ (%@)", path ?? "", String(describing: verdict))
+            return
+        }
+        #endif
         let diagnosticPath = (path as NSString?)?.resolvingAlias()
         guard DCMPix.isRunOsiriXInProtectedModeActivated() == false else {
             PluginManagerCAPIRecordLoad(diagnosticPath, NSLocalizedString("Blocked", comment: ""), NSLocalizedString("Loading is disabled by protected mode or the plugin signature policy. Check protected mode and obtain a compatible plugin from its author.", comment: ""))
@@ -58,11 +72,81 @@ extension PluginManager {
         case .incompatible:
             PluginManager.recordNotLoaded(diagnosticPath, state: NSLocalizedString("Incompatible", comment: ""), reason: outcome.reason)
             NSLog("IsiX plugin not loaded: %@: %@", resolved, outcome.reason)
+        case .duplicate:
+            // Nothing is wrong with the bundle: the list and the notice say
+            // that it is a second copy, and the notice which one.
+            PluginManager.recordNotLoaded(diagnosticPath,
+                                          state: NSLocalizedString("Duplicate plugin", comment: "State, in the plugins list, of a plugin that was not loaded because another one with its identifier was"),
+                                          reason: outcome.reason, duplicate: true)
+            NSLog("IsiX plugin not loaded, a duplicate: %@: %@", resolved, outcome.reason)
         case .failed:
             PluginManager.recordNotLoaded(diagnosticPath, state: NSLocalizedString("Load failed", comment: ""), reason: outcome.reason)
             NSLog("IsiX plugin load failed: %@: %@", resolved, outcome.reason)
         }
-        #endif
+    }
+
+    #if MACAPPSTORE
+    /// The rule of the store package, with the switches as the preferences
+    /// hold them now.
+    class func embeddedPluginRule() -> PluginChannelRule {
+        PluginChannelRule(channel: .appStore,
+                          switches: PluginSwitches(stored: PreferencesSource.process.preferences[ApplicationPreferences.embeddedPluginsSwitchedOff]))
+    }
+
+    /// The plugin bundles of the PlugIns folder of the application's package,
+    /// read from their files: the only folder the store package looks in.
+    class func embeddedPlugins() -> [EmbeddedPlugin] {
+        EmbeddedPlugins.list(inPlugInsFolder: Bundle.main.builtInPlugInsURL)
+    }
+
+    /// The discovery of the store package: every bundle inside the package is
+    /// offered to the version 1 loader, which asks the rule. Nothing is moved,
+    /// installed or removed, no folder of the user or of the computer is read,
+    /// and the command line names no plugin. A plugin the previous launch
+    /// did not finish loading is switched off before any is opened.
+    class func loadEmbeddedPlugins() {
+        PluginManager.switchOffEmbeddedPluginThatStoppedTheLaunch()
+        for plugin in PluginManager.embeddedPlugins() {
+            PluginManager.loadIsiXPlugin(atPath: plugin.url.path)
+        }
+    }
+
+    /// Reads the note the loader keeps while a plugin loads or runs
+    /// (`startProtectForCrash`), which a run that ended inside a plugin left
+    /// behind, and removes it. When it names a plugin inside the package that
+    /// was loading, that plugin is switched off, as the user would in the
+    /// plugin manager, and the user is told which one it was
+    /// (`EmbeddedPluginRecovery`): the package is sealed, so nothing is moved
+    /// or restored as the direct package does. The note is gone before the
+    /// alert, so this happens once.
+    class func switchOffEmbeddedPluginThatStoppedTheLaunch() {
+        let notePath: String = PluginManager.crashMarkerPath()
+        guard FileManager.default.fileExists(atPath: notePath) else { return }
+        // An unreadable note reads as an empty path, which is nobody's plugin.
+        let note = PluginCrashMarker(contents: (try? String(contentsOfFile: notePath, encoding: .utf8)) ?? "")
+        try? FileManager.default.removeItem(atPath: notePath)
+        let recovery = EmbeddedPluginRecovery(note: note, embedded: PluginManager.embeddedPlugins(), rule: PluginManager.embeddedPluginRule())
+        guard let stopped = recovery.stopped else {
+            NSLog("Plugin note left by the previous run: %@ (%@); no plugin is switched off", (note.pluginPath as NSString).lastPathComponent as NSString,
+                  note.phase.rawValue as NSString)
+            return
+        }
+        PreferencesSource.process.preferences.set(recovery.switches.stored, for: ApplicationPreferences.embeddedPluginsSwitchedOff)
+        NSLog("Plugin switched off: %@ did not finish loading in the previous launch", stopped.url.lastPathComponent as NSString)
+        _ = HorosAlertPanel.runInformational(
+            title: NSLocalizedString("Plugins", comment: ""),
+            message: String(format: NSLocalizedString("IsiX DICOM Viewer did not finish loading the plugin “%@” the last time it opened, so the plugin has been switched off. You can switch it on again in Plugin Manager.", comment: "The name of the plugin"),
+                            stopped.name as NSString),
+            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+    }
+    #endif
+
+    /// Whether an item whose target is this class is enabled. The "No plugins
+    /// available for this menu" items say that a menu is empty and lead
+    /// nowhere: they are text, disabled in every channel.
+    @MainActor @objc(validateMenuItem:)
+    class func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        item.action != NSSelectorFromString("noPlugins:")
     }
 
     /// Whether the bundle's metadata and executable make it loadable by its

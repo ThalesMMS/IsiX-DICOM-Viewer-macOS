@@ -5,13 +5,16 @@ A 2D image with a filter from *2D Viewer -> Convolution Filters* used to be refu
 by the planar snapshot (`horosPlanarHasPresentationFilter`), so a filtered series
 drew with «Original renderer (Metal paused)». The filter now runs in Metal where
 the host runs it: after a thick slab, before the window, the opacity table and
-any enlargement.
+any enlargement. A thick slab reaches the renderer already reduced, as the
+frame's pixels: the bridge reduces it with IsiXImaging's `ThickSlabReduction.slab`,
+and the filter runs on those pixels.
 
 The reference is the host's own code, the application's `DCMPix.o` linked as
 `tests/test-planar-thick-slab.py` links it: every filter the menu offers (read
 from the registered defaults, 3x3 and 5x5, symmetric and not, summing to zero or not)
 on a 37 x 29 scalar image whose values change sign, so the sums cancel; the same
-with a thick slab in mean, maximum and minimum under it; and on a colour image.
+with a thick slab in mean, maximum and minimum under it, reduced as the bridge
+reduces it; and on a colour image.
 The host filters with vImage:
 
 * scalar, `vImageConvolve_PlanarF`, which sums in an order of its own. No fixed
@@ -33,7 +36,7 @@ table follows the filter; at the high-quality interpolation's 2x the filtered
 floats go up as they are, for the fragment's bounded cubic.
 
 Also checked in the sources: the snapshot no longer refuses a filter and hands
-the kernel over; the renderer runs it after the slab and before the table.
+the kernel over; the renderer runs it before the table.
 
 `<git revision>` as an optional argument reads the sources from that revision,
 the negative control.
@@ -69,10 +72,11 @@ for key in ('convolutionSize', 'convolutionKernel', 'convolutionNormalization'):
     if 'snapshot["%s"]' % key not in snapshot:
         failures.append('the snapshot does not hand over ' + key)
 upload = renderer[renderer.index('func uploadPixels'):] if 'func uploadPixels' in renderer else ''
+upload = upload[:upload.find('\n    }\n') + 1]  # its body: the passes are defined further on
 if 'PlanarConvolutionPass' not in upload:
     failures.append('the upload does not run the convolution filter')
-elif not (upload.index('PlanarSlabProjection') < upload.index('PlanarConvolutionPass') < upload.index('PlanarTransferPass')):
-    failures.append('the filter does not run after the slab and before the opacity table, as the host runs it')
+elif 'PlanarTransferPass' not in upload or not upload.index('PlanarConvolutionPass') < upload.index('PlanarTransferPass'):
+    failures.append('the filter does not run before the opacity table, as the host runs it')
 if failures:
     for failure in failures:
         print('FAIL:', failure)
@@ -210,6 +214,7 @@ DRIVER = r'''
 import Foundation
 import Metal
 import Accelerate
+import IsiXImaging
 
 func expect(_ ok: Bool, _ reason: @autoclosure () -> String) { if !ok { print("FAIL: " + reason()); exit(1) } }
 func floats(_ data: Data) -> [Float] { data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) } }
@@ -234,6 +239,20 @@ func texture(_ image: MTLTexture, bytesPerPixel: Int) -> Data {
         var slices = [Data]()
         for _ in 0..<depth { slices.append(file.subdata(in: offset..<offset + plane)); offset += plane }
         let colourSource = file.subdata(in: offset..<offset + plane); offset += plane
+        // The slices where the series keeps them: the bridge reduces a slab by reading them there.
+        let stored: [UnsafePointer<Float>] = slices.map { slice in
+            let pointer = UnsafeMutablePointer<Float>.allocate(capacity: w * h)
+            _ = slice.copyBytes(to: UnsafeMutableBufferPointer(start: pointer, count: w * h))
+            return UnsafePointer(pointer)
+        }
+        // The slab the bridge hands over at slice 2, three slices, direction 0, in each mode: the
+        // slices the rule gives, the first folded with the others by the module's reduction.
+        let slab = PlanarThickSlab.sliceIndices(position: 2, stack: 3, direction: 0, count: depth).map { $0.intValue }
+        precondition(slab == [1, 2, 3], "a slab of three slices around slice 2")
+        let reducedSlabs: [Int: Data] = Dictionary(uniqueKeysWithValues: (1...3).map { mode in
+            (mode, ThickSlabReduction.slab(of: stored[slab[0]], count: w * h, slices: slab.dropFirst().map { stored[$0] }, mode: mode,
+                                           workers: ProcessInfo.processInfo.activeProcessorCount) as Data)
+        })
         let metal = try PlanarMetalRenderer(device: device)
         let pilot = PlanarMetal4Renderer.isSupported(device) ? try PlanarMetal4Renderer(device: device) : nil
         var gray = [UInt8]()
@@ -249,14 +268,9 @@ func texture(_ image: MTLTexture, bytesPerPixel: Int) -> Data {
                 "screenToPixel": [0.0, 0.0, Double(w), 0.0, 0.0, Double(h)], "viewSize": [w * scale, h * scale],
                 "softwareScale": scale]
             if mode > 0 {
-                // The slices computeThickSlab reduces at slice 2, three of them, direction 0, as the bridge asks:
-                // the slab centred on it, whose first slice is the frame's own pixels.
-                let slab = PlanarThickSlab.sliceIndices(position: 2, stack: 3, direction: 0, count: depth).map { $0.intValue }
-                precondition(slab == [1, 2, 3] && !colour, "a slab of three scalar slices around slice 2")
-                value["pixels"] = slices[slab[0]]
-                value["slabMode"] = mode
-                value["slabSlices"] = slab.dropFirst().reduce(into: Data()) { $0.append(slices[$1]) }
-                value["slabCount"] = slab.count
+                // A scalar slab's pixels are the reduction, as the bridge hands it over.
+                precondition(!colour, "a slab of scalar slices")
+                value["pixels"] = reducedSlabs[mode]!
             }
             if let filter {
                 var kernel = kernels[filter] + [Float](repeating: 0, count: 25 - kernels[filter].count)
@@ -291,8 +305,9 @@ func texture(_ image: MTLTexture, bytesPerPixel: Int) -> Data {
                 colourCases += 1
             } else {
                 expect(format == .r32Float, "\(label): the filtered image is not uploaded as floats")
-                // What the filter read: the slice, or the slab the host reduced (bit for bit).
+                // What the filter read: the slice, or the slab as the bridge reduced it, uploaded as it is.
                 let source = floats(try PlanarFrame(snapshot(nil, mode: mode)).uploadPixels(device: device).pixels)
+                expect(source == floats(mode > 0 ? reducedSlabs[mode]! : slices[2]), "\(label): the unfiltered upload is not the frame's pixels")
                 let got = floats(uploaded), expected = floats(host)
                 let n = sizes[filter], radius = n / 2
                 let weights = frame.convolution!.weights
@@ -349,7 +364,7 @@ func texture(_ image: MTLTexture, bytesPerPixel: Int) -> Data {
                PlanarTransferPass.shared(for: device).apply(tabled.transfer!, to: filtered, count: w * h),
                "the opacity table did not follow the filter")
         // Combined scalar passes must equal the separate passes, including
-        // slab inputs and the unchanged enlargement fallback, on both backends.
+        // reduced slabs and the unchanged enlargement fallback, on both backends.
         for filter in 0..<filterCount { for mode in 0...3 { for scale in [1, 2] {
             let frame = try PlanarFrame(snapshot(filter, mode: mode, scale: scale, table: true))
             let floatFrame = try PlanarFrame(snapshot(filter, mode: mode))

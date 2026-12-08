@@ -18,9 +18,13 @@ default annotations, which they look up in their main bundle, and with a
 super-sampling above the default in their argument domain, so that neither
 writes one into its preferences. A key the application dropped on purpose
 since that revision (DROPPED, with its reason) is taken out of the reference,
-and one it added since (ADDED, with its reason) out of what it registers. A
-key whose registered value the application changed on purpose (CHANGED, with
-the new value and its reason) is compared with that value.
+and one it added since (ADDED, with its reason) out of what it registers,
+whatever the type it is registered with: text, a Boolean, an integer or a real
+number. Each key of ADDED must be registered once, as one of those, by the
+application: one that is not there, or that holds a list or a table, fails
+here by its name instead of as a difference in the comparison. A key whose
+registered value the application changed on purpose (CHANGED, with the new
+value and its reason) is compared with that value.
 
     python3 tests/test-default-preferences-equivalence.py [--reference REV]
 """
@@ -53,6 +57,8 @@ DROPPED = {
 
 # Keys the application registers that DefaultsOsiriX.m never had, with the
 # feature that added them. They are taken out of what it registers before comparing.
+# SCALAR is what one of them may be registered as.
+SCALAR = r'(?:<string>[^<]*</string>|<string/>|<(?:true|false)/>|<integer>-?\d+</integer>|<real>[^<]*</real>)'
 ADDED = {
     'ModalityWorklistRefreshMinutes': 'the Modality Worklist window, which that revision did not have',
     'ArchiveExpansionLimitMegabytes': 'the most megabytes one import expands out of ZIP archives, a limit made since',
@@ -65,6 +71,8 @@ ADDED = {
     'SyntheticDWIBValue': 'the b-value the last synthetic diffusion-weighted image was asked at, an export made since',
     'PatientNameAnyWordOrder': 'the choice of whether a patient name is found whatever the order of its words, made since',
     'InvertsDocumentPagesInDarkMode': 'the choice of whether PDF pages and rendered structured reports are shown inverted in Dark Mode, made since',
+    'PreviousExamReference': 'the choice of what a previous exam is compared with, the database or the open viewers, made since',
+    'PreviousExamColoursLoneWindow': 'the choice of whether a viewer alone on screen has the colours of a previous exam, made since',
     'LinkSchemeSupport': 'the switch of the isix://, horos:// and osirix:// links, which that revision turned on with the XML-RPC server',
 }
 
@@ -194,11 +202,24 @@ with tempfile.TemporaryDirectory(prefix='horos-default-preferences-') as name:
     compile_checked(['xcrun', 'swiftc', '-swift-version', '6', *isix_modules.module_flags('IsiXPreferences', modules),
                      str(work / 'dump.swift'), '-o', str(swift_probe)])
 
+    # The filter of ADDED takes a key of each type out, and only that key.
+    sample = ('<dict>\n\t<key>A</key>\n\t<integer>-3</integer>\n\t<key>B</key>\n\t<string>0</string>\n\t<key>C</key>\n\t<true/>'
+              '\n\t<key>D</key>\n\t<real>0.5</real>\n\t<key>E</key>\n\t<string></string>\n\t<key>F</key>\n\t<integer>7</integer>\n</dict>')
+    for key in 'ABCDE':
+        sample, count = re.subn(r'\n\t<key>%s</key>\n\t%s(?=\n)' % (re.escape(key), SCALAR), '', sample)
+        if count != 1:
+            sys.exit(f'FAIL: the filter of the added keys does not take out the sample key {key}')
+    if sample != '<dict>\n\t<key>F</key>\n\t<integer>7</integer>\n</dict>':
+        sys.exit(f'FAIL: the filter of the added keys left {sample!r}')
+
     failed = False
     for label, flags, viewer, store in VARIANTS:
         current = run([str(swift_probe), viewer, store, *ARGUMENTS], bin)
         for key in ADDED:
-            current = re.sub(r'\n\t<key>%s</key>\n\t(?:<string>[^<]*</string>|<(?:true|false)/>)' % re.escape(key), '', current)
+            current, count = re.subn(r'\n\t<key>%s</key>\n\t%s(?=\n)' % (re.escape(key), SCALAR), '', current)
+            if count != 1 and label.startswith('application'):
+                failed = True
+                print(f'FAIL: {key}, a key added since, is not registered once as text, a Boolean or a number in the {label} defaults')
         expected = references[label]
         keys = expected.count('\n\t<key>')
         if current != expected:

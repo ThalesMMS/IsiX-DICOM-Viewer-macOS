@@ -26,7 +26,10 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 /// The destination of the move destination AE title `aeTitle`; nil when no
-/// node of Locations has that title.
-typedef IsiXDCMTKMoveDestination * _Nullable (^IsiXDCMTKMoveDestinationLookup)(NSString *aeTitle);
+/// node of Locations has that title. `peerAddress`, the numeric address of
+/// the peer that asked for the C-MOVE (nil when unknown), chooses among nodes
+/// that share the title.
+typedef IsiXDCMTKMoveDestination * _Nullable (^IsiXDCMTKMoveDestinationLookup)(NSString *aeTitle,
+                                                                             NSString * _Nullable peerAddress);
 
 NS_ASSUME_NONNULL_END

@@ -164,6 +164,153 @@ func read(_ dataset: FakeDataset, context: ImageAttributeReadingContext = ImageA
         #expect(!attributes.pixels.isRGB)
     }
 
+    /// A CT Image as a scanner writes it, with the Rescale Type `type`, or
+    /// none when nil, and `changes` over it (a nil value removes an attribute).
+    private func ctImage(rescaleType type: String?, _ changes: [String: Any?] = [:]) -> FakeDataset {
+        var values: [String: Any] = [
+            "SOPClassUID": "1.2.840.10008.5.1.4.1.1.2", "ImageType": ["ORIGINAL", "PRIMARY", "AXIAL"],
+            "Rows": NSNumber(value: 512), "Columns": NSNumber(value: 512), "BitsAllocated": NSNumber(value: 16), "BitsStored": NSNumber(value: 12),
+            "RescaleIntercept": "-1024", "RescaleSlope": "1", "PhotometricInterpretation": "MONOCHROME2",
+        ]
+        if let type { values["RescaleType"] = type }
+        for (name, value) in changes { values[name] = value }
+        return FakeDataset(values)
+    }
+
+    /// The rescale type the reading leaves an image that held `held` before.
+    private func rescaleType(of dataset: FakeDataset, held: String? = nil) throws -> String? {
+        var attributes = freshAttributes()
+        attributes.rescale.rescaleType = held
+        var reader = ImageAttributeReader(attributes: attributes, context: ImageAttributeReadingContext())
+        reader.readIdentification(from: dataset)
+        try reader.readImage(from: dataset)
+        return reader.attributes.rescale.rescaleType
+    }
+
+    /// Rescale Type is optional in a CT Image whose values are Hounsfield
+    /// units (PS 3.3 C.8.2.1), and scanners leave it out: such an image has
+    /// its unit all the same.
+    @Test func aCTImageThatStatesNoRescaleTypeIsInHounsfieldUnits() throws {
+        #expect(try rescaleType(of: ctImage(rescaleType: nil)) == "HU", "missing")
+        #expect(try rescaleType(of: ctImage(rescaleType: "")) == "HU", "empty")
+        #expect(try rescaleType(of: ctImage(rescaleType: "HU")) == "HU")
+        #expect(try rescaleType(of: ctImage(rescaleType: "houndsfield unit")) == "HU")
+        // Another unit stated stays the image's.
+        #expect(try rescaleType(of: ctImage(rescaleType: "MGML")) == "MGML")
+    }
+
+    /// US says the values are unspecified: the image has no unit, and its
+    /// rescale type is an empty text whatever it held before, never nil.
+    @Test func aRescaleTypeOfUnspecifiedIsNoUnit() throws {
+        #expect(try rescaleType(of: ctImage(rescaleType: "US")) == "")
+        #expect(try rescaleType(of: ctImage(rescaleType: "US"), held: "") == "")
+        #expect(try rescaleType(of: ctImage(rescaleType: "US"), held: "HU") == "")
+        // A secondary capture of a CT, which is not a CT Image, as well.
+        #expect(try rescaleType(of: ctImage(rescaleType: "US", ["SOPClassUID": "1.2.840.10008.5.1.4.1.1.7", "Modality": "CT"])) == "")
+    }
+
+    /// Hounsfield is implied only where the standard says so: not for a
+    /// localizer, a multi-energy acquisition, an object without a rescale or
+    /// an object of another kind.
+    @Test func noRescaleTypeIsHounsfieldOnlyForACTImageWithARescale() throws {
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["ImageType": ["ORIGINAL", "PRIMARY", "LOCALIZER"]])) == "")
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["0018,9361": "YES"])) == "")
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["0018,9361": "NO"])) == "HU")
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["RescaleIntercept": nil])) == "")
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["RescaleSlope": nil])) == "")
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["SOPClassUID": "1.2.840.10008.5.1.4.1.1.7", "Modality": "CT"])) == "",
+                "a secondary capture of a CT")
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["SOPClassUID": "1.2.840.10008.5.1.4.1.1.4"])) == "", "an MR image")
+        #expect(try rescaleType(of: ctImage(rescaleType: nil, ["SOPClassUID": nil])) == "")
+        // A multi-energy image that states its unit keeps it.
+        #expect(try rescaleType(of: ctImage(rescaleType: "HU", ["0018,9361": "YES"])) == "HU")
+    }
+
+    /// An Enhanced CT of three frames: the shared Pixel Value Transformation
+    /// item states the Rescale Type `shared`, or none when nil, and each
+    /// frame's item is `frame` beside its Plane Position.
+    private func enhancedCT(shared: String?, frame: [String: [FakeDataset]] = [:], _ values: [String: Any] = [:]) -> FakeDataset {
+        var transformation: [String: Any] = ["RescaleIntercept": "-1024", "RescaleSlope": "1"]
+        if let shared { transformation["RescaleType"] = shared }
+        let sharedGroups = FakeDataset(sequences: [
+            "PlaneOrientationSequence": [FakeDataset(["ImageOrientationPatient": ["1", "0", "0", "0", "1", "0"]])],
+            "PixelMeasuresSequence": [FakeDataset(["PixelSpacing": ["0.5", "0.5"], "SliceThickness": "2"])],
+            "FrameVOILUTSequence": [FakeDataset(["WindowCenter": "40", "WindowWidth": "400"])],
+            "PixelValueTransformationSequence": [FakeDataset(transformation)],
+        ])
+        let frames = ["10", "12", "14"].map { z in
+            FakeDataset(sequences: frame.merging(
+                ["PlanePositionSequence": [FakeDataset(["ImagePositionPatient": ["0", "0", z]])]]) { stated, _ in stated })
+        }
+        let object: [String: Any] = [
+            "SOPClassUID": "1.2.840.10008.5.1.4.1.1.2.1", "ImageType": ["ORIGINAL", "PRIMARY", "VOLUME", "NONE"],
+            "Rows": NSNumber(value: 64), "Columns": NSNumber(value: 64), "BitsAllocated": NSNumber(value: 16), "BitsStored": NSNumber(value: 12),
+            "PhotometricInterpretation": "MONOCHROME2",
+        ]
+        return FakeDataset(object.merging(values) { $1 },
+                           sequences: ["SharedFunctionalGroupsSequence": [sharedGroups], "Per-frameFunctionalGroupsSequence": frames])
+    }
+
+    /// The rescale type of each frame of an enhanced object of three frames.
+    private func rescaleTypes(of object: FakeDataset, held: String? = "") throws -> [String?] {
+        var context = ImageAttributeReadingContext()
+        context.numberOfFrames = 3
+        return try (0..<3).map { frame in
+            context.frame = frame
+            var attributes = freshAttributes()
+            attributes.rescale.rescaleType = held
+            var reader = ImageAttributeReader(attributes: attributes, context: context)
+            reader.readIdentification(from: object)
+            try reader.readImage(from: object)
+            return reader.attributes.rescale.rescaleType
+        }
+    }
+
+    /// An enhanced object states its Rescale Type once, in the shared Pixel
+    /// Value Transformation item. The items of a frame that are read after it
+    /// (plane position, pixel measures, the frame's window) carry none, and
+    /// reading them leaves the shared one standing.
+    @Test func anEnhancedFrameKeepsTheSharedRescaleType() throws {
+        #expect(try rescaleTypes(of: enhancedCT(shared: "HU")) == ["HU", "HU", "HU"])
+        #expect(try rescaleTypes(of: enhancedCT(shared: "houndsfield unit")) == ["HU", "HU", "HU"])
+        #expect(try rescaleTypes(of: enhancedCT(shared: "MGML")) == ["MGML", "MGML", "MGML"])
+
+        // Whatever else the frame's item holds.
+        let groups: [String: [FakeDataset]] = [
+            "PixelMeasuresSequence": [FakeDataset(["PixelSpacing": ["0.5", "0.5"]])],
+            "FrameVOILUTSequence": [FakeDataset(["WindowCenter": "50", "WindowWidth": "350"])],
+            "PixelValueTransformationSequence": [FakeDataset(["RescaleIntercept": "-1000", "RescaleSlope": "2"])],
+        ]
+        #expect(try rescaleTypes(of: enhancedCT(shared: "HU", frame: groups)) == ["HU", "HU", "HU"])
+        // A frame whose own item states an empty one states none.
+        let empty = ["PixelValueTransformationSequence": [FakeDataset(["RescaleIntercept": "-1000", "RescaleSlope": "2", "RescaleType": ""])]]
+        #expect(try rescaleTypes(of: enhancedCT(shared: "HU", frame: empty)) == ["HU", "HU", "HU"])
+    }
+
+    /// The Rescale Type a frame's own item states is the frame's.
+    @Test func anEnhancedFramesOwnRescaleTypeWins() throws {
+        func stating(_ type: String) -> [String: [FakeDataset]] {
+            ["PixelValueTransformationSequence": [FakeDataset(["RescaleIntercept": "0", "RescaleSlope": "1", "RescaleType": type])]]
+        }
+        #expect(try rescaleTypes(of: enhancedCT(shared: "HU", frame: stating("MGML"))) == ["MGML", "MGML", "MGML"])
+        #expect(try rescaleTypes(of: enhancedCT(shared: "US", frame: stating("HU"))) == ["HU", "HU", "HU"])
+        #expect(try rescaleTypes(of: enhancedCT(shared: nil, frame: stating("HU"))) == ["HU", "HU", "HU"])
+        // Unspecified in the frame's item: no unit, though the shared one names one.
+        #expect(try rescaleTypes(of: enhancedCT(shared: "HU", frame: stating("US"))) == ["", "", ""])
+    }
+
+    /// An enhanced object that states no Rescale Type, or says its values are
+    /// unspecified, has no unit: none is implied for it, and none is left
+    /// over from what the image held before the reading.
+    @Test func anEnhancedObjectThatStatesNoRescaleTypeHasNoUnit() throws {
+        for held in ["", "HU", nil] as [String?] {
+            #expect(try rescaleTypes(of: enhancedCT(shared: nil), held: held) == ["", "", ""], "held \(held ?? "nil")")
+            #expect(try rescaleTypes(of: enhancedCT(shared: "US"), held: held) == ["", "", ""], "held \(held ?? "nil")")
+        }
+        // The one the object states at its top level stands where no item states another.
+        #expect(try rescaleTypes(of: enhancedCT(shared: nil, ["RescaleType": "HU"])) == ["HU", "HU", "HU"])
+    }
+
     @Test func missingBitsStoredIsTheAllocatedWidth() throws {
         let attributes = try read(FakeDataset(["BitsAllocated": "16"])).attributes
         #expect(attributes.pixels.bitsStored == 16)

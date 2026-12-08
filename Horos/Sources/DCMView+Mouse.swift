@@ -433,7 +433,7 @@ extension DCMView {
                     self.horos_drawingROI = curROI.mouseRoiDown(tempPt, self.horos_scaleValue)
 
                     if self.horos_drawingROI == false {
-                        self.horos_curROI = nil
+                        ViewROIEditing.editingEnded(curROI, in: self)
                     }
 
                     if let current = self.horos_curROI, current.roImode == Int(ROI_selected) {
@@ -508,7 +508,7 @@ extension DCMView {
     private static func newROIName(for tool: ToolMode) -> String? {
         switch tool {
         case .tOval: return NSLocalizedString("Oval ", comment: "keep the space at the end of the string")
-        case .tDynAngle: return NSLocalizedString("Dynamic Angle ", comment: "keep the space at the end of the string")
+        case .tDynAngle: return NSLocalizedString("Cobb's Angle ", comment: "The name of a new ROI of the Cobb's Angle tool (two lines and the angle between them), numbered after it; keep the space at the end of the string")
         case .tTAGT: return NSLocalizedString("Perpendicular Distance ", comment: "keep the space at the end of the string")
         case .tAxis: return NSLocalizedString("Bone Axis ", comment: "keep the space at the end of the string")
         case .tOPolygon, .tCPolygon: return NSLocalizedString("Polygon ", comment: "keep the space at the end of the string")

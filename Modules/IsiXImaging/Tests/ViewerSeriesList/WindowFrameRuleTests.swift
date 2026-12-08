@@ -132,39 +132,176 @@ import Testing
         for active in [true, false] {
             for study in [SeriesIdentity.Study.current, .previous] {
                 #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: active, study: study,
-                                              studies: studies(opening: recent, shown: recent)) == Frame.none)
+                                              studies: studies(opening: recent, shown: recent), coloursLoneWindow: false) == Frame.none)
             }
         }
         // A window that shows nothing yet.
-        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current, studies: WindowStudies()) == Frame.none)
+        for colours in [true, false] {
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current, studies: WindowStudies(),
+                                          coloursLoneWindow: colours) == Frame.none)
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current,
+                                          studies: studies(opening: recent, shown: recent), coloursLoneWindow: colours) == Frame.none)
+        }
     }
 
     @Test func oneWindowOnScreenWithAnotherStudyHasTheFrameOfThatStudy() {
-        // An older study than the one it was opened with: the previous study's colour.
-        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current,
-                                      studies: studies(opening: recent, shown: older)) == .study(.previous))
-        // A more recent one, or one of the same day: the current study's colour.
-        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current,
-                                      studies: studies(opening: recent, shown: newer)) == .study(.current))
+        for colours in [true, false] {
+            // An older study than the one it was opened with: the previous study's colour.
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current,
+                                          studies: studies(opening: recent, shown: older), coloursLoneWindow: colours) == .study(.previous))
+            // A more recent one, or one of the same day: the current study's colour.
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current,
+                                          studies: studies(opening: recent, shown: newer), coloursLoneWindow: colours) == .study(.current))
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current,
+                                          studies: studies(opening: recent, shown: StudyReference(uid: "1.2.4", date: day(0, hour: 7))),
+                                          coloursLoneWindow: colours) == .study(.current))
+            // The other views of the window, as beside any active view.
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: false, study: .current,
+                                          studies: studies(opening: recent, shown: older), coloursLoneWindow: colours) == .neutral)
+            // Back to the study it was opened with, or opened again with the other: none.
+            var back = studies(opening: recent, shown: older)
+            back.show(recent)
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current, studies: back,
+                                          coloursLoneWindow: colours) == Frame.none)
+            var reopened = studies(opening: recent, shown: older)
+            reopened.reopen()
+            #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current, studies: reopened,
+                                          coloursLoneWindow: colours) == Frame.none)
+        }
+    }
+
+    /// A window alone on screen whose mark says previous, and nothing else:
+    /// the study it was opened with, or another that is not older than it.
+    @Test func oneWindowOnScreenMarkedPreviousHasThatFrameOnlyWhenTheUserWantsIt() {
+        // As the application is installed: no frame on the study it was opened with, and the frame of a window
+        // that shows another study stays in the colour of the current one.
         #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .previous,
-                                      studies: studies(opening: recent, shown: StudyReference(uid: "1.2.4", date: day(0, hour: 7)))) == .study(.current))
-        // The other views of the window, as beside any active view.
-        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: false, study: .current,
-                                      studies: studies(opening: recent, shown: older)) == .neutral)
-        // Back to the study it was opened with, or opened again with the other: none.
-        var back = studies(opening: recent, shown: older)
-        back.show(recent)
-        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current, studies: back) == Frame.none)
-        var reopened = studies(opening: recent, shown: older)
-        reopened.reopen()
-        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .current, studies: reopened) == Frame.none)
+                                      studies: studies(opening: older, shown: older), coloursLoneWindow: false) == Frame.none)
+        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .previous,
+                                      studies: studies(opening: recent, shown: newer), coloursLoneWindow: false) == .study(.current))
+        // Asked for: the previous study's colour on the active view, the neutral one on the others.
+        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .previous,
+                                      studies: studies(opening: older, shown: older), coloursLoneWindow: true) == .study(.previous))
+        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: false, study: .previous,
+                                      studies: studies(opening: older, shown: older), coloursLoneWindow: true) == .neutral)
+        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .previous,
+                                      studies: studies(opening: recent, shown: newer), coloursLoneWindow: true) == .study(.previous))
+        // A window that shows nothing yet has a mark of its own all the same.
+        #expect(WindowFrameRule.frame(severalOnScreen: false, isActive: true, study: .previous, studies: WindowStudies(),
+                                      coloursLoneWindow: true) == .study(.previous))
     }
 
     @Test func severalWindowsOnScreenTellTheActiveOne() {
-        for studies in [studies(opening: recent, shown: recent), studies(opening: recent, shown: older), WindowStudies()] {
-            #expect(WindowFrameRule.frame(severalOnScreen: true, isActive: true, study: .current, studies: studies) == .study(.current))
-            #expect(WindowFrameRule.frame(severalOnScreen: true, isActive: true, study: .previous, studies: studies) == .study(.previous))
-            #expect(WindowFrameRule.frame(severalOnScreen: true, isActive: false, study: .previous, studies: studies) == .neutral)
+        for colours in [true, false] {
+            for studies in [studies(opening: recent, shown: recent), studies(opening: recent, shown: older), WindowStudies()] {
+                #expect(WindowFrameRule.frame(severalOnScreen: true, isActive: true, study: .current, studies: studies,
+                                              coloursLoneWindow: colours) == .study(.current))
+                #expect(WindowFrameRule.frame(severalOnScreen: true, isActive: true, study: .previous, studies: studies,
+                                              coloursLoneWindow: colours) == .study(.previous))
+                #expect(WindowFrameRule.frame(severalOnScreen: true, isActive: false, study: .previous, studies: studies,
+                                              coloursLoneWindow: colours) == .neutral)
+            }
+        }
+    }
+
+    // MARK: The study of a window
+
+    @Test func besideOtherWindowsTheColoursAreThoseOfTheMark() {
+        for colours in [true, false] {
+            for marked in [SeriesIdentity.Study.current, .previous] {
+                for shown in [recent, older, newer] {
+                    #expect(WindowFrameRule.study(severalOnScreen: true, marked: marked, studies: studies(opening: recent, shown: shown),
+                                                  coloursLoneWindow: colours) == marked)
+                }
+                #expect(WindowFrameRule.study(severalOnScreen: true, marked: marked, studies: WindowStudies(), coloursLoneWindow: colours) == marked)
+            }
+        }
+    }
+
+    @Test func aWindowAloneHasTheColoursOfItsMarkOnlyWhenTheUserWantsThem() {
+        for window in [studies(opening: recent, shown: recent), studies(opening: recent, shown: newer), WindowStudies()] {
+            // As installed: the current study's colours, whatever the mark.
+            #expect(WindowFrameRule.study(severalOnScreen: false, marked: .previous, studies: window, coloursLoneWindow: false) == .current)
+            #expect(WindowFrameRule.study(severalOnScreen: false, marked: .current, studies: window, coloursLoneWindow: false) == .current)
+            // Asked for: the mark's.
+            #expect(WindowFrameRule.study(severalOnScreen: false, marked: .previous, studies: window, coloursLoneWindow: true) == .previous)
+            #expect(WindowFrameRule.study(severalOnScreen: false, marked: .current, studies: window, coloursLoneWindow: true) == .current)
+        }
+    }
+
+    @Test func aWindowAloneWithAnOlderStudyThanItWasOpenedWithHasTheColoursOfAPreviousOne() {
+        for colours in [true, false] {
+            // The newest study opened, then a series of the older one taken from the window's list: the
+            // study the window was opened with says previous, whatever the mark and the user's choice.
+            for marked in [SeriesIdentity.Study.current, .previous] {
+                #expect(WindowFrameRule.study(severalOnScreen: false, marked: marked, studies: studies(opening: recent, shown: older),
+                                              coloursLoneWindow: colours) == .previous)
+            }
+            #expect(WindowFrameRule.study(severalOnScreen: false, marked: .current, studies: studies(opening: recent, shown: newer),
+                                          coloursLoneWindow: colours) == .current)
+            // Back to the study it was opened with: the current one again.
+            var back = studies(opening: recent, shown: older)
+            back.show(recent)
+            #expect(WindowFrameRule.study(severalOnScreen: false, marked: .current, studies: back, coloursLoneWindow: colours) == .current)
+        }
+    }
+
+    @Test func previousIsSaidByTheMarkAndByAWindowAloneWithAnOlderStudyThanItWasOpenedWith() {
+        // The mark says it, beside other windows or alone, whatever the colours the window is given.
+        for several in [true, false] {
+            for window in [studies(opening: recent, shown: recent), studies(opening: recent, shown: newer), studies(opening: recent, shown: older),
+                           WindowStudies()] {
+                #expect(WindowFrameRule.showsPreviousStudy(severalOnScreen: several, marked: .previous, studies: window))
+            }
+            #expect(!WindowFrameRule.showsPreviousStudy(severalOnScreen: several, marked: .current, studies: studies(opening: recent, shown: recent)))
+            #expect(!WindowFrameRule.showsPreviousStudy(severalOnScreen: several, marked: .current, studies: studies(opening: recent, shown: newer)))
+            #expect(!WindowFrameRule.showsPreviousStudy(severalOnScreen: several, marked: .current, studies: WindowStudies()))
+        }
+        // Alone, with a mark that compares nothing: the study the window was opened with does.
+        #expect(WindowFrameRule.showsPreviousStudy(severalOnScreen: false, marked: .current, studies: studies(opening: recent, shown: older)))
+        // Beside other windows the mark compares them.
+        #expect(!WindowFrameRule.showsPreviousStudy(severalOnScreen: true, marked: .current, studies: studies(opening: recent, shown: older)))
+    }
+
+    /// The frame of the active view, the fill of the series shown and the
+    /// colour behind its number all ask `study`: wherever a frame is drawn in
+    /// the colour of a study, it is the study the others have. And a window
+    /// never has the colours of a previous exam without "Previous" on it.
+    @Test func theFrameHasTheColourOfTheStudyTheOtherMarksHave() {
+        let undated = StudyReference(uid: "1.2.5", date: nil)
+        let sameDay = StudyReference(uid: "1.2.4", date: day(0, hour: 7))
+        var windows = [WindowStudies(), studies(opening: recent, shown: recent)]
+        for opening in [recent, older, newer, undated] {
+            for shown in [recent, older, newer, undated, sameDay] {
+                windows.append(studies(opening: opening, shown: shown))
+            }
+        }
+        for several in [true, false] {
+            for colours in [true, false] {
+                for marked in [SeriesIdentity.Study.current, .previous] {
+                    for window in windows {
+                        let study = WindowFrameRule.study(severalOnScreen: several, marked: marked, studies: window, coloursLoneWindow: colours)
+                        let said = WindowFrameRule.showsPreviousStudy(severalOnScreen: several, marked: marked, studies: window)
+                        let context: Comment = "several \(several), colours \(colours), marked \(marked), \(window)"
+                        switch WindowFrameRule.frame(severalOnScreen: several, isActive: true, study: marked, studies: window, coloursLoneWindow: colours) {
+                        case .study(let framed):
+                            #expect(framed == study, context)
+                        case .none:
+                            // No frame: one window with the study it was opened with, in the current study's colours.
+                            #expect(!several && !window.showsAnotherStudy && study == .current, context)
+                        case .neutral:
+                            Issue.record("the active view has the neutral frame")
+                        }
+                        if study == .previous { #expect(said, context) }
+                        // Beside other windows, and alone when the user wants the colours there, the colours
+                        // and "Previous" say the same.
+                        if several || colours { #expect((study == .previous) == said, context) }
+                        // The study does not change with what it is asked for a second time: a mark read
+                        // through the rule and handed to it again names the same study.
+                        #expect(WindowFrameRule.study(severalOnScreen: several, marked: study, studies: window, coloursLoneWindow: colours) == study)
+                    }
+                }
+            }
         }
     }
 
@@ -172,12 +309,18 @@ import Testing
         let miniaturized = Presence(isVisible: false, isMiniaturized: true, isOnActiveSpace: true)
         let several = WindowFrameRule.severalOnScreen([onScreen, miniaturized])
         #expect(WindowFrameRule.frame(severalOnScreen: several, isActive: true, study: .current,
-                                      studies: studies(opening: recent, shown: recent)) == Frame.none)
+                                      studies: studies(opening: recent, shown: recent), coloursLoneWindow: false) == Frame.none)
         #expect(WindowFrameRule.frame(severalOnScreen: several, isActive: true, study: .current,
-                                      studies: studies(opening: recent, shown: older)) == .study(.previous))
+                                      studies: studies(opening: recent, shown: older), coloursLoneWindow: false) == .study(.previous))
+        // The window in the Dock has a newer study of the patient: the mark of the first says previous, and
+        // alone on screen it has that frame only when the user wants it.
+        #expect(WindowFrameRule.frame(severalOnScreen: several, isActive: true, study: .previous,
+                                      studies: studies(opening: recent, shown: recent), coloursLoneWindow: false) == Frame.none)
+        #expect(WindowFrameRule.frame(severalOnScreen: several, isActive: true, study: .previous,
+                                      studies: studies(opening: recent, shown: recent), coloursLoneWindow: true) == .study(.previous))
         // Out of the Dock again: the active window is told, as before.
         #expect(WindowFrameRule.frame(severalOnScreen: WindowFrameRule.severalOnScreen([onScreen, onScreen]), isActive: true, study: .current,
-                                      studies: studies(opening: recent, shown: recent)) == .study(.current))
+                                      studies: studies(opening: recent, shown: recent), coloursLoneWindow: false) == .study(.current))
     }
 
     @Test func whetherTheViewIsActiveIsAskedOnlyWhereAFrameIsDrawn() {
@@ -186,11 +329,18 @@ import Testing
             asked += 1
             return true
         }
-        _ = WindowFrameRule.frame(severalOnScreen: false, isActive: active(), study: .current, studies: studies(opening: recent, shown: recent))
+        _ = WindowFrameRule.frame(severalOnScreen: false, isActive: active(), study: .current, studies: studies(opening: recent, shown: recent),
+                                  coloursLoneWindow: false)
+        _ = WindowFrameRule.frame(severalOnScreen: false, isActive: active(), study: .previous, studies: studies(opening: recent, shown: recent),
+                                  coloursLoneWindow: false)
         #expect(asked == 0)
-        _ = WindowFrameRule.frame(severalOnScreen: false, isActive: active(), study: .current, studies: studies(opening: recent, shown: older))
-        _ = WindowFrameRule.frame(severalOnScreen: true, isActive: active(), study: .current, studies: studies(opening: recent, shown: recent))
-        #expect(asked == 2)
+        _ = WindowFrameRule.frame(severalOnScreen: false, isActive: active(), study: .current, studies: studies(opening: recent, shown: older),
+                                  coloursLoneWindow: false)
+        _ = WindowFrameRule.frame(severalOnScreen: true, isActive: active(), study: .current, studies: studies(opening: recent, shown: recent),
+                                  coloursLoneWindow: false)
+        _ = WindowFrameRule.frame(severalOnScreen: false, isActive: active(), study: .previous, studies: studies(opening: recent, shown: recent),
+                                  coloursLoneWindow: true)
+        #expect(asked == 3)
     }
 
     // MARK: Widths

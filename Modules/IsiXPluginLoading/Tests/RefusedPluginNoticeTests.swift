@@ -38,6 +38,24 @@ import Testing
         #expect(notice.take([next]).isEmpty)
     }
 
+    // A refused bundle is named by its file and the version it declares. A copy left out for
+    // another one with its identifier is named by where it is: the two may have one file name
+    // and one version, and a number in parentheses after a file name reads as a copy's.
+    @Test func aDuplicateIsNamedByWhereItIs() {
+        #expect(refusal("MRHeart.osirixplugin", "0.9.3").noticeName(noVersion: "no version") == "MRHeart.osirixplugin (0.9.3)")
+        #expect(refusal("MRHeart.osirixplugin", nil).noticeName(noVersion: "sem versão") == "MRHeart.osirixplugin (sem versão)")
+        let home = NSHomeDirectory()
+        let copy = RefusedPluginNotice.Refusal(path: home + "/Library/Application Support/IsiX/Plugins/ROIProbe.isixplugin", version: "1",
+                                               reason: "Another plugin with the identifier org.example.roiprobe is already loaded.", isDuplicate: true)
+        #expect(copy.noticeName(noVersion: "no version") == "~/Library/Application Support/IsiX/Plugins/ROIProbe.isixplugin")
+        #expect(copy.name == "ROIProbe.isixplugin")
+        let elsewhere = RefusedPluginNotice.Refusal(path: "/Library/Application Support/IsiX/Plugins/ROIProbe.isixplugin", version: nil,
+                                                    reason: "", isDuplicate: true)
+        #expect(elsewhere.noticeName(noVersion: "no version") == "/Library/Application Support/IsiX/Plugins/ROIProbe.isixplugin")
+        #expect(!refusal("A.isixplugin", "1").isDuplicate)
+        #expect(copy != RefusedPluginNotice.Refusal(path: copy.path, version: "1", reason: copy.reason))
+    }
+
     @Test func onlyTheNewRefusalsAreSaidInTheirOrder() throws {
         let (notice, directory) = try notice()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -77,6 +95,9 @@ import Testing
         let newerSystem = PluginInspection(bundleURL: url, manifest: nil,
                                            diagnostics: [.requiresNewerSystem(required: "27.0", running: "26.0")])
         #expect(newerSystem.foreignArchitectures == nil)
+        let underRosetta = PluginInspection(bundleURL: url, manifest: nil,
+                                            diagnostics: [.nativeCodeUnderRosetta(found: ["arm64"])])
+        #expect(underRosetta.foreignArchitectures == nil)
         #expect(PluginInspection(bundleURL: url, manifest: nil, diagnostics: []).foreignArchitectures == nil)
     }
 }

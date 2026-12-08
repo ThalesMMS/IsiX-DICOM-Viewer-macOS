@@ -120,46 +120,64 @@ public final class StoreReport: NSObject {
     }
 
     /// One line naming how many failed and of what kind, so a user who reads
-    /// only the notification knows where to look.
-    @objc public var summary: String {
+    /// only the notification knows where to look. In English, as the log has it.
+    @objc public var summary: String { summary(localized: { $0 }) }
+
+    /// The summary with each sentence as `localized` gives it: the identity
+    /// for the English of the log, the app's catalogs for the alert. Each is
+    /// one key, its English, whose counts and names are arguments.
+    private func summary(localized: (String) -> String) -> String {
         if entries.isEmpty {
-            return "Nothing was sent."
+            return localized("Nothing was sent.")
         }
         if isComplete {
-            return "\(sentCount) of \(sentCount) sent."
+            return String(format: localized("%ld of %ld sent."), sentCount, sentCount)
         }
         var kinds: [String] = []
         func count(_ label: String, _ matching: (Outcome) -> Bool) {
             let n = entries.filter { matching($0.outcome) }.count
-            if n > 0 { kinds.append("\(n) \(label)") }
+            if n > 0 { kinds.append(String(format: localized(label), n)) }
         }
-        count("the file could not be read or names no SOP Instance") {
+        count("%ld the file could not be read or names no SOP Instance") {
             if case .unreadable = $0 { return true }
             if case .withoutIdentity = $0 { return true }
             if case .notStorage = $0 { return true }
             return false
         }
-        count("the node accepted no presentation context") {
+        count("%ld the node accepted no presentation context") {
             if case .noPresentationContext = $0 { return true }
             return false
         }
-        count("the node refused the C-STORE") {
+        count("%ld the node refused the C-STORE") {
             if case .rejected = $0 { return true }
             return false
         }
-        count("the transmission failed") {
+        count("%ld the transmission failed") {
             if case .transportFailure = $0 { return true }
             return false
         }
-        return "\(sentCount) of \(entries.count) sent; \(failedCount) failed — "
-            + kinds.joined(separator: ", ") + "."
+        return String(format: localized("%ld of %ld sent; %ld failed — %@."), sentCount, entries.count, failedCount,
+                      kinds.joined(separator: ", "))
     }
 
     /// A line per file that did not arrive, saying which of the three things
     /// happened. Bounded, because a large send fails largely.
     @objc(detailWithLimit:)
     public func detail(limit: Int) -> String {
-        detail(limit: limit) { _, path in (path as NSString).lastPathComponent }
+        detail(limit: limit, localized: { $0 }) { _, path in (path as NSString).lastPathComponent }
+    }
+
+    /// `detail(limit:)` in the user's language, for the alert of the send;
+    /// `detail(limit:)` and `logDetail(limit:)` are the English of the log.
+    /// The names of the files, the SOP classes, the transfer syntaxes, the
+    /// DIMSE statuses and the DCMTK conditions stay as they are.
+    public func localizedDetail(limit: Int) -> String {
+        detail(limit: limit, localized: Self.translated) { _, path in (path as NSString).lastPathComponent }
+    }
+
+    /// A sentence of the report from the catalogs of the user's language, by its English.
+    private static func translated(_ key: String) -> String {
+        NSLocalizedString(key, comment: "a DICOM send: what became of the files that did not arrive, in the alert of the send")
     }
 
     /// `detail(limit:)` as the log may write it: each file told by its place
@@ -173,7 +191,7 @@ public final class StoreReport: NSObject {
     /// and a transfer syntax.
     @objc(logDetailWithLimit:)
     public func logDetail(limit: Int) -> String {
-        detail(limit: limit) { position, path in "file \(position) \(Self.logName(ofFileAtPath: path))" }
+        detail(limit: limit, localized: { $0 }) { position, path in "file \(position) \(Self.logName(ofFileAtPath: path))" }
     }
 
     /// The name of a file as the log may write it: how long it is.
@@ -184,41 +202,47 @@ public final class StoreReport: NSObject {
     }
 
     /// The summary and a line per file that did not arrive, each file told by
-    /// `naming` from its place among the files attempted, from 1, and its path.
-    private func detail(limit: Int, naming: (Int, String) -> String) -> String {
+    /// `naming` from its place among the files attempted, from 1, and its path,
+    /// and each sentence as `localized` gives it.
+    private func detail(limit: Int, localized: (String) -> String, naming: (Int, String) -> String) -> String {
+        let heading = summary(localized: localized)
         let failed = entries.enumerated().filter { !$0.element.outcome.succeeded }
         if failed.isEmpty {
-            return summary
+            return heading
         }
         let shown = failed.prefix(max(limit, 0))
-        var lines = shown.map { entry in "  " + sentence(naming: naming(entry.offset + 1, entry.element.path), entry.element.outcome) }
-        if failed.count > shown.count {
-            lines.append("  … and \(failed.count - shown.count) more")
+        var lines = shown.map { entry in
+            "  " + sentence(naming: naming(entry.offset + 1, entry.element.path), entry.element.outcome, localized: localized)
         }
-        return ([summary] + lines).joined(separator: "\n")
+        if failed.count > shown.count {
+            lines.append("  " + String(format: localized("… and %ld more"), failed.count - shown.count))
+        }
+        return ([heading] + lines).joined(separator: "\n")
     }
 
-    /// What happened to a file, told as `name`, in a sentence.
-    private func sentence(naming name: String, _ outcome: Outcome) -> String {
+    /// What happened to a file, told as `name`, in a sentence as `localized`
+    /// gives it.
+    private func sentence(naming name: String, _ outcome: Outcome, localized: (String) -> String) -> String {
+        func say(_ key: String, _ arguments: any CVarArg...) -> String {
+            String(format: localized(key), arguments: [name] + arguments)
+        }
         switch outcome {
+        // Never listed: the detail tells only the files that did not arrive.
         case .sent(let statusText):
             return "\(name): sent, \(statusText)."
         case .unreadable(let reason):
-            return "\(name): the file could not be read as DICOM — \(reason)."
+            return say("%@: the file could not be read as DICOM — %@.", reason)
         case .withoutIdentity:
-            return "\(name): the file has no SOP Class and SOP Instance UID, "
-                + "so no C-STORE could name what it holds."
+            return say("%@: the file has no SOP Class and SOP Instance UID, so no C-STORE could name what it holds.")
         case .notStorage(let sopClassUID):
-            return "\(name): \(sopClassUID) is not a storage SOP class, so it cannot be sent "
-                + "with a C-STORE."
+            return say("%@: %@ is not a storage SOP class, so it cannot be sent with a C-STORE.", sopClassUID)
         case .noPresentationContext(let sopClassUID, let transferSyntax):
-            return "\(name): the node accepted no presentation context for \(sopClassUID) "
-                + "in \(transferSyntax). The association is up — a successful C-ECHO says "
-                + "nothing about which SOP classes and transfer syntaxes it will take."
+            return say("%@: the node accepted no presentation context for %@ in %@. The association is up — a successful C-ECHO says nothing about which SOP classes and transfer syntaxes it will take.",
+                       sopClassUID, transferSyntax)
         case .rejected(let statusText):
-            return "\(name): the node answered the C-STORE with \(statusText)."
+            return say("%@: the node answered the C-STORE with %@.", statusText)
         case .transportFailure(let reason):
-            return "\(name): the transmission failed — \(reason)."
+            return say("%@: the transmission failed — %@.", reason)
         }
     }
 }

@@ -42,11 +42,15 @@ import numpy
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
+if any(a in ('-h', '--help') for a in sys.argv[1:]):
+    print(__doc__)
+    sys.exit(0)
 arguments = [a for a in sys.argv[1:] if a not in ('--plaque', '--tree')]
 plaque, tree = '--plaque' in sys.argv[1:], '--tree' in sys.argv[1:]
 if plaque and tree:
     sys.exit(__doc__)
-if len(arguments) != 1:
+# Any other option is a mistake, not the name of the destination.
+if len(arguments) != 1 or arguments[0].startswith('-'):
     sys.exit(__doc__)
 destination = Path(arguments[0])
 destination.mkdir(parents=True, exist_ok=True)

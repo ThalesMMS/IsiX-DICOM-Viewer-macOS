@@ -98,7 +98,7 @@ if 'browser.showEntireDatabase()\n' not in check or 'browser.refreshStudyList(wh
     failures.append('checkAndView: a study in the database stays unlisted, and unopened, while the server mode hides the browser')
 
 perform = method(query, '    public nonisolated func performRetrieve(_ array: [Any]!) {\n', END) + \
-    method(query, '    private nonisolated func performRetrieveOnThisThread(_ given: [Any], turns: RetrieveQueue.Turns?) {\n', END)
+    method(query, '    private nonisolated func performRetrieveOnThisThread(_ given: [Any], turns: RetrieveQueue.Turns?, getRefusals batchRefusals: GetBatchRefusal?) {\n', END)
 settle = method(query, '    nonisolated func settleRetrieveViewing(forItems items: [Any]!, cancelled: Bool) {\n', END)
 # Cancellation is read on the transfer thread, as the argument; settling hops
 # to the main thread itself.
@@ -129,8 +129,28 @@ if 'unstarted.removeObjects(in: selectedItems' not in retrieve:
     failures.append('items that did start a transfer would be settled twice')
 
 nudge = method(query, '    nonisolated func observeStoreCompletedNotification(_ notification: Notification) {\n', END)
-if 'importNudgeWanted(studyUID:' not in nudge or 'DatabaseIngest.process.requestImport()' not in nudge:
+if 'DatabaseIngest.process.instanceQueued(ofStudy: study)' not in nudge:
     failures.append('a completed C-STORE does not nudge the importer')
+
+# The nudge serves an item that waits for the study and a viewer that shows it,
+# whoever asked for the retrieve; the listener gives it without a query window.
+ingest = (root / 'Horos/Sources/DatabaseIngest.swift').read_text()
+queued = method(ingest, '    func instanceQueued(ofStudy studyUID: String) {\n', '\n    }\n')
+for what, needle in [('an item that waits for the study', 'RetrieveViewing.shared.importNudgeWanted(studyUID: studyUID, at: now)'),
+                     ('the progressive display preference', 'NetworkPreferences.progressiveRetrieveViewing'),
+                     ('the throttle of the viewer check', 'RetrieveViewing.shared.shownStudyCheckWanted(studyUID: studyUID, at: now)'),
+                     ('a viewer that shows the study', 'processGraph.viewersShow(studyInstanceUID: studyUID)')]:
+    if needle not in queued:
+        failures.append(f'an instance queued for import does not nudge the importer for {what}')
+if queued.find('onMainRunLoop') < 0 or queued.find('onMainRunLoop') > queued.find('viewersShow'):
+    failures.append('the displayed viewers are read off the main run loop')
+listener = (root / 'Horos/Sources/SCPDatabaseSession.swift').read_text()
+if 'DatabaseIngest.process.instanceQueued(ofStudy: studyInstanceUID)' not in listener:
+    failures.append('a C-STORE received with no query window open does not nudge the importer')
+# A pass that gives way to a loading viewer is asked again, not dropped.
+schedule = method(ingest, '    func schedulePass(over database: DicomDatabase) {\n', '\n    }\n')
+if 'passesYieldedToViewers.yield(pass.ingestIdentifier)' not in schedule or 'ingest.schedulePass(over: pass.database)' not in schedule:
+    failures.append('a pass that yields to a loading viewer is dropped instead of asked again')
 if 'name: NSNotification.Name("HorosDICOMStoreCompleted")' not in query:
     failures.append('the store-completed notification is not observed')
 

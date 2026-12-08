@@ -50,11 +50,6 @@ private let MPRPlaneObservationContext = IdentityToken()
 // The file-level static of the former CPRController.m.
 private let deg2rad: Float = Float(Double.pi / 180.0)
 
-/// An ivar of the former class that was assigned, not retained.
-private struct Unretained<T: AnyObject> {
-    unowned(unsafe) var object: T?
-}
-
 /// assert() of the Objective-C: checked in Debug only.
 @inline(__always)
 private func debugAssert(_ condition: @autoclosure () -> Bool) {
@@ -242,7 +237,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     private weak var queueTopAtPress: AnyObject? // The last undo entry as the press began: another one at its end is something new to undo.
     private var wheelRun: (plane: CPRMPRDCMView, entry: AnyObject?)? // The run of wheel steps under way and its undo entry: see planeWheelStep(in:).
 
-    /// viewer2D and fusedViewer2D: assigned, not retained.
+    /// viewer2D and fusedViewer2D: assigned, not retained; each viewer clears its field as it is released (UnretainedViewers).
     private unowned(unsafe) var viewer2D: ViewerController? = nil
     private unowned(unsafe) var fusedViewer2D: ViewerController? = nil
     /// hiddenVRController: made and retained by the initializer, a reference
@@ -257,10 +252,10 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     /// filesList, pixList and volumeData: assigned, not retained; the viewer
     /// that opened the CPR owns them.
-    private var filesListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
-    nonisolated(unsafe) private var pixListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
-    private unowned(unsafe) var _originalPix: DCMPix? = nil
-    private var volumeDataStorage = [Unretained<NSData>](repeating: Unretained(object: nil), count: Int(MAX4D))
+    var filesListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
+    nonisolated(unsafe) var pixListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
+    unowned(unsafe) var _originalPix: DCMPix? = nil
+    var volumeDataStorage = [Unretained<NSData>](repeating: Unretained(object: nil), count: Int(MAX4D))
     private var avoidReentry = false
     private var _highResolutionMode = false
 
@@ -736,6 +731,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         self.selectedInterpolationModeIvar = CPRInterpolationMode(CPRInterpolationModeNearestNeighbor.rawValue)
 
         self.viewer2D = viewer
+        UnretainedViewers.note(self, keeps: viewer) { $0.viewer2D = nil; $0.forgetViewerSeries() }
         self.keptViewerGraph = viewer?.sessionGraph
 
         var supported = true
@@ -803,6 +799,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         volumeDataStorage[0].object = volume
 
         fusedViewer2D = fusedViewer
+        UnretainedViewers.note(self, keeps: fusedViewer) { $0.fusedViewer2D = nil }
         _clippingRangeMode = 1
         _LOD = 1
         if _LOD < 1 {
@@ -1256,8 +1253,6 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 verticalSplit?.isVertical = true
             }
 
-    //    [shadingsPresetsController setWindowController: self];
-    //    [shadingsPresetsController addObserver:self forKeyPath:@"selectedObjects" options:0 context:CPRController.class];
             _ = zoomSync // It observes the Sync Zoom setting from now on.
         }
     }
@@ -1816,7 +1811,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         for case let r as ROI in roiListCopy {
             viewer2D?.delete(r.parent)
         }
-
+        (view as? CPRMPRDCMView)?.planeROIs.removeAll() // All of the view's ROIs: those of its other planes do not come back either.
         view?.curRoiList?.removeAllObjects()
 
         view?.setIndex(view?.curImage ?? 0)
@@ -3702,6 +3697,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             hiddenVRView = nil
             // The window can outlive this controller and still draw its planes: they let go of both now.
             for view in [mprView1, mprView2, mprView3] { view?.detachFromWindowController() }
+            // Once closed, the window no longer holds the viewer to its series, which it may free while this controller lives.
+            forgetViewerSeries()
 
             ob?.content = nil // To allow the dealloc of CPRController ! otherwise memory leak
             _ = self.renderLifecycle?.markClosed()

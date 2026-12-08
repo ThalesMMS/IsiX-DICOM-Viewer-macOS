@@ -81,10 +81,10 @@ struct ActivitySendTransport: DICOMSendTransport {
     }
 
     /// The alert a part that did not send all its files shows, as its
-    /// operation showed it.
+    /// operation showed it, in the user's language: what failed, then why.
     private static func report(_ failure: StoreSendFailure) {
         let message = String(format: "%@\r\r%@\r%@", NSLocalizedString("DICOM StoreSCU operation failed.", comment: ""),
-                             failure.category.rawValue, failure.reason)
+                             failure.category.localizedTitle, failure.reason)
         onMainRunLoop {
             HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Send Error", comment: ""), message: message,
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)

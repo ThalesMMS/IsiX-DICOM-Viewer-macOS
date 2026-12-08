@@ -46,8 +46,12 @@ extern "C" BOOL HorosDIMSEAssociationPDUIsValid(const unsigned char *, ptrdiff_t
 '''
 
 
-def build(folder, driver):
+def build(folder, driver, extra=(), extra_mrc=()):
+    """`extra` and `extra_mrc` are more files of the adapter the driver calls:
+    compiled with ARC and strict warnings, and without ARC, as the application
+    compiles each."""
     folder = Path(folder)
+    extra_mrc = list(extra_mrc)
     flags = dcmtk_flags('dcmqrdb', 'dcmnet', 'dcmtls', 'dcmjpls', 'dcmtkcharls', 'dcmjpeg', 'ijg8', 'ijg12', 'ijg16',
                         'dcmimage', 'dcmimgle')
     archives = [OPENSSL / 'lib/libssl.a', OPENSSL / 'lib/libcrypto.a', BUILD / 'OpenJPEG.build/Install/lib/libopenjp2.a']
@@ -62,10 +66,10 @@ def build(folder, driver):
     (folder / 'driver.mm').write_text(driver)
     includes = ['-I' + str(folder), '-I' + str(ADAPTERS), '-I' + str(OPENSSL / 'include'), *openjpeg]
     objects = []
-    for source in MRC_SOURCES + [CODEC, folder / 'stubs.mm', folder / 'driver.mm']:
+    for source in MRC_SOURCES + extra_mrc + [CODEC, folder / 'stubs.mm', folder / 'driver.mm']:
         language = 'c++' if source.suffix == '.cpp' else 'objective-c++'
         obj = folder / (source.stem + '.o')
-        arc = ['-fno-objc-arc'] if source in MRC_SOURCES else (['-fobjc-arc'] if language != 'c++' else [])
+        arc = ['-fno-objc-arc'] if source in MRC_SOURCES + extra_mrc else (['-fobjc-arc'] if language != 'c++' else [])
         built = subprocess.run(['xcrun', 'clang++', '-std=gnu++17', '-w', *includes, *arc, '-x', language, '-c', str(source),
                                 *flags[:2], '-o', str(obj)], capture_output=True, text=True)
         if built.returncode:
@@ -76,7 +80,7 @@ def build(folder, driver):
     executable = folder / 'check'
     # The adapter's own files: as the application compiles them, and without a warning.
     linked = subprocess.run(['xcrun', 'clang++', '-std=gnu++17', '-fobjc-arc', '-Wall', '-Werror', '-Wno-unused-parameter',
-                             *includes, *map(str, SOURCES), *objects, *flags, *map(str, archives),
+                             *includes, *map(str, SOURCES), *map(str, extra), *objects, *flags, *map(str, archives),
                              '-framework', 'Foundation', '-framework', 'Security', '-o', str(executable)],
                             capture_output=True, text=True)
     if linked.returncode:

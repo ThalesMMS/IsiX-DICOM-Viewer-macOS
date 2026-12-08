@@ -680,8 +680,8 @@ private:
                 auto& request = message->msg.CMoveRQ;
                 id<IsiXDCMTKListenerHost> host = listener_.host;
                 IsiXDCMTKMoveContext move(*database_, options, &listener_.config, STATUS_Pending, association_,
-                    request.MessageID, request.Priority, ^IsiXDCMTKMoveDestination *(NSString* aeTitle) {
-                        return [host moveDestinationForAETitle:aeTitle];
+                    request.MessageID, request.Priority, ^IsiXDCMTKMoveDestination *(NSString* aeTitle, NSString* peerAddress) {
+                        return [host moveDestinationForAETitle:aeTitle peerAddress:peerAddress];
                     });
                 move.setOurAETitle(calledAE);
                 move.setDumpsDatasets(listener_.dumpsDatasets);

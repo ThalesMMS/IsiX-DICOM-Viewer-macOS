@@ -126,6 +126,12 @@ final class ViewerRegistry: @unchecked Sendable {
     @MainActor var aliveViewers: [ViewerController] { [] }
 }
 
+// The 3D windows that keep a viewer unretained, told as it goes
+// (Window3DController.swift), have their own test (test-mpr-viewer-lifetime.py).
+@MainActor enum UnretainedViewers {
+    static func viewerIsReleased(_ viewer: ObjectIdentifier) {}
+}
+
 // The fusion's part for a viewer that goes (ViewerFusion.swift), tested there
 // too: the freed viewer ends its fusion, which the record shows.
 @MainActor final class ViewerFusion {

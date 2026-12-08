@@ -15,12 +15,16 @@ Compiled here with stand-in filters of the same class names:
 * a bundle that declares the title, in a submenu of its own: no second item;
 * another filter registered under the title (a compatible external bundle): no item;
 * the former T1 Fit Map plugin, of the same title, loaded with its own item: no second item;
-* nothing registered: no item.
+* nothing registered: no item;
+* in another language: the ROI Enhancement item shows the title of that language's
+  catalog, as its chart window does, and keeps the title its filter is registered
+  under, by which the viewer finds the filter; the others have one name.
 
 The source checks that `setMenus::::` adds them before it decides a menu is empty,
 and that the file is built into the app.
 """
 from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
@@ -98,6 +102,21 @@ expect(items(filters, "T1 Fit Map").count == 1, "an installed T1 Fit Map plugin 
 filters = NSMenu(title: "Image Filters"); rois = NSMenu(title: "ROI Tools")
 expect(NativeFilterMenus.addItems(for: NSDictionary(), filtersMenu: filters, roisMenu: rois).isEmpty
        && filters.items.isEmpty && rois.items.isEmpty, "nothing registered, no item")
+
+// Run again in another language, with that language's catalog beside the program: what the menu shows
+// is the catalog's title, and the item is still found, and its filter run, by the registered one.
+if CommandLine.arguments.contains("--shown") {
+    filters = NSMenu(title: "Image Filters"); rois = NSMenu(title: "ROI Tools")
+    NativeFilterMenus.addItems(for: natives, filtersMenu: filters, roisMenu: rois)
+    let item = items(rois, "ROI Enhancement").first
+    print("shown=\(item?.attributedTitle?.string ?? item?.title ?? "")")
+    expect(item != nil && rois.indexOfItem(withTitle: "ROI Enhancement") == 0, "the item is not found by the title its filter is registered under")
+    expect(items(filters, "T1 Fit Map").first?.attributedTitle == nil, "a filter without another name shows one")
+    NativeFilterMenus.addItems(for: natives, filtersMenu: filters, roisMenu: rois)
+    expect(rois.items.count == 1, "made again in another language, a second item")
+} else {
+    expect(roi.first?.attributedTitle == nil, "without a catalog the item shows something other than its title")
+}
 print(failed ? "FAILED" : "ok")
 exit(failed ? 1 : 0)
 '''
@@ -114,6 +133,16 @@ if not failures:
             run = subprocess.run([str(work / 'menus')], capture_output=True, text=True, timeout=60)
             if run.returncode != 0:
                 failures.append((run.stdout + run.stderr).strip())
+            # The same program in Portuguese, with the application's catalog of that language beside it.
+            catalog = root / 'Horos/Resources/pt-BR.lproj/Localizable.strings'
+            expected = json.loads(subprocess.check_output(['plutil', '-convert', 'json', '-o', '-', str(catalog)])).get('ROI Enhancement')
+            (work / 'pt-BR.lproj').mkdir()
+            (work / 'pt-BR.lproj/Localizable.strings').write_bytes(catalog.read_bytes())
+            shown = subprocess.run([str(work / 'menus'), '--shown', '-AppleLanguages', '(pt-BR)'], capture_output=True, text=True, timeout=60)
+            if shown.returncode != 0:
+                failures.append((shown.stdout + shown.stderr).strip())
+            elif not expected or expected == 'ROI Enhancement' or f'shown={expected}\n' not in shown.stdout:
+                failures.append(f'in Portuguese the ROI Enhancement item shows {shown.stdout.splitlines()[0]!r}, the catalog has {expected!r}')
 
 if failures:
     print('\n'.join('FAIL: ' + f if not f.startswith('FAIL') else f for f in failures))

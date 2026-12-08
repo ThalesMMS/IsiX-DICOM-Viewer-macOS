@@ -30,8 +30,8 @@ final class ListenerHost: NSObject, IsiXDCMTKListenerHost, @unchecked Sendable {
         SCPDatabaseSession(callingAETitle: callingAETitle)
     }
 
-    func moveDestination(forAETitle aeTitle: String) -> IsiXDCMTKMoveDestination? {
-        MoveDestinations.destination(forAETitle: aeTitle)
+    func moveDestination(forAETitle aeTitle: String, peerAddress: String?) -> IsiXDCMTKMoveDestination? {
+        MoveDestinations.destination(forAETitle: aeTitle, peerAddress: peerAddress)
     }
 
     func answersCommand(_ command: IsiXDCMTKListenerCommand) -> Bool {

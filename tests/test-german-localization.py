@@ -43,7 +43,7 @@ for key, value in catalog.items():
     original = english.get(key, key)
     assert value or not original, f'Empty translation: {key}'
     if key not in LITERAL_PERCENTAGES:
-        assert Counter(residual.FORMAT.findall(original)) == Counter(residual.FORMAT.findall(value)), key
+        assert residual.format_arguments(original) == residual.format_arguments(value), key
     else:
         assert original.count('%') == value.count('%'), key
     assert Counter(re.findall(r'%\{value\d+\}@', original)) == Counter(re.findall(r'%\{value\d+\}@', value)), key
@@ -53,7 +53,7 @@ for key, value in catalog.items():
 IDENTICAL_GERMAN = set('''April August November September Dilatation Division Erosion Element Engine Filter
 Format Fusion Global Index Info Interpolation Linear Mail Matrix Median Medium Name Navigation Navigator
 Oval Parallel Patient Polygon Port Position Radio Radius Rate Region Renderer Sagittal Schema Score Spline
-Standard Status Syntax System Tag Test Text Threads Upgrade Version Plugins'''.split())
+Standard Status Syntax System Tag Test Text Threads Upgrade Version Plugins Labels'''.split())
 EXTRA_TECHNICAL = {'3D MIP', '3D MPR', '3D SR', '3D VR', 'BILINEAR', 'Power Crust',
                   '10 im/s', '60 im/s', '%{value1}@ im/s',  # the cine rate, as it is written in every language
                   'Delaunay', 'Papyrus', 'Soundex', 'JPEG Baseline', 'JPEG Extended', 'RLE', 'HTTPS', 'TLS',
@@ -69,7 +69,9 @@ EXTRA_TECHNICAL = {'3D MIP', '3D MPR', '3D SR', '3D VR', 'BILINEAR', 'Power Crus
                   # The median of an ROI, written over the image: the German word.
                   'Median: %@%@',
                   # The line of the one filter of a 3D preset, in its summary: the German word.
-                  'Filter: %@'}
+                  'Filter: %@',
+                  # The manifest a retrieve read, in the notice of its failure: the German word.
+                  'Manifest: %@'}
 for key, value in catalog.items():
     original = english.get(key, key)
     if value != original or residual.is_residual(key, original):

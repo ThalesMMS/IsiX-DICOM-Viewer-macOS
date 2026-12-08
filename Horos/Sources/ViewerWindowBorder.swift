@@ -16,8 +16,9 @@ import IsiXImaging
 /// the series list ask here, so they draw the same frame or none.
 ///
 /// It gives the rule what it goes by: how many 2D windows are on screen, which
-/// the register counts, and the study the window was opened with and the one
-/// it shows, which the window's graph keeps. It also has the windows drawn
+/// the register counts, the study the window was opened with and the one it
+/// shows, which the window's graph keeps, and whether the Viewers pane gives a
+/// window alone on screen the colours of a previous exam. It also has the windows drawn
 /// again when one of those changes without the window being touched: another
 /// window goes to the Dock or comes back, closes, or the active Space changes.
 @MainActor
@@ -33,7 +34,8 @@ public final class ViewerWindowBorder: NSObject {
     public static func color(for viewer: ViewerController, active: Bool) -> NSColor? {
         guard let graph = viewer.sessionGraph else { return nil }
         switch WindowFrameRule.frame(severalOnScreen: graph.registry.severalViewersAreOnScreen, isActive: active,
-                                     study: SeriesListIdentification.study(of: viewer), studies: graph.windowStudies) {
+                                     study: SeriesListIdentification.study(of: viewer), studies: graph.windowStudies,
+                                     coloursLoneWindow: PreviousStudyMark.coloursLoneWindow) {
         case .none: return nil
         case .neutral: return SeriesListIdentification.neutralColor
         case .study(let study): return SeriesListIdentification.color(of: study)
@@ -71,7 +73,9 @@ public final class ViewerWindowBorder: NSObject {
     // MARK: - Drawing again
 
     /// What `viewers` go by changed: their views draw their frames again and
-    /// their lists recolour the cell that carries one.
+    /// their lists recolour the cell that carries one. A viewer whose list is
+    /// hidden makes no cell, and its build marks the windows all the same:
+    /// neither the frame nor "Previous" waits for a list to show.
     @objc(windowsChangedAmong:)
     public static func windowsChanged(among viewers: [ViewerController]) {
         for viewer in viewers where !viewer.windowWillClose() {
@@ -84,6 +88,15 @@ public final class ViewerWindowBorder: NSObject {
 
     /// The window of `viewer` closed: it stops watching the Spaces, and the
     /// `remaining` windows, one fewer on screen, draw their frames again.
+    ///
+    /// This is where the studies of the windows are marked without the
+    /// closed one: the viewer calls once its window no longer counts among
+    /// the displayed ones, which a view of the window that hears of the
+    /// closing cannot tell, since a view made with its window is told before
+    /// the viewer is. The build of any remaining window on screen marks them
+    /// all; when none is on screen, all in the Dock for instance, no build
+    /// does, and they are marked here (SeriesListDock.marksApartAfterClosing,
+    /// IsiXImaging).
     @objc(windowClosed:remaining:)
     public static func windowClosed(_ viewer: ViewerController, remaining: [ViewerController]) {
         if let observation = viewer.sessionGraph?.activeSpaceObservation {
@@ -91,6 +104,10 @@ public final class ViewerWindowBorder: NSObject {
             viewer.sessionGraph?.activeSpaceObservation = nil
         }
         windowsChanged(among: remaining)
+        if SeriesListDock.marksApartAfterClosing(remainingWindowsVisible: remaining.map { $0.window?.isVisible == true }),
+           let asking = remaining.first {
+            ViewerStudyColouring.markDisplayedViewers(asking: asking)
+        }
     }
 
     /// A window on another Space is not on screen: when the Space shown

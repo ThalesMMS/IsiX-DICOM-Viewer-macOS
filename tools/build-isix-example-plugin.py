@@ -19,6 +19,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / 'Examples' / 'IsiXPluginExample'
@@ -26,10 +27,20 @@ MINIMUM_SYSTEM = '15.0'
 
 
 def build(sdk, output, arch='arm64', name='IsiXPluginExample', module='IsiXPluginExample',
-          principal_class=None, info_changes=None, sources=None, link_kit=True, extra=(), plugin=EXAMPLE):
+          principal_class=None, info_changes=None, sources=None, link_kit=True, extra=(), plugin=EXAMPLE,
+          swift_version='6', optimize=False, resources=(), identity='-', objc_sources=(), bridging_header=None,
+          dsyms=None):
     """<output>/<name>.isixplugin from `plugin`, a folder with an Info.plist and
-    Sources/*.swift (the example by default). `arch` is arm64, x86_64 or
-    universal (both, joined with lipo)."""
+    its Swift sources under Sources/, in folders of their own or not (the example
+    by default). `arch` is arm64, x86_64 or universal (both, joined with lipo).
+    `swift_version` is the language mode of the sources and `optimize` compiles
+    them as a release build does. `objc_sources` are Objective-C files compiled
+    with clang (ARC, hidden symbols) and linked with the Swift; the Swift sees
+    them through `bridging_header`. `resources` are (file, path in
+    Contents/Resources) pairs copied into the bundle before it is signed with
+    `identity`, ad hoc by default. With `dsyms`, a folder, the Swift is compiled
+    with debug information and <dsyms>/<name>.isixplugin.dSYM receives it, for
+    every architecture of the binary, outside the bundle."""
     sdk, output, plugin = Path(sdk), Path(output), Path(plugin)
     bundle = output / f'{name}.isixplugin'
     if bundle.exists():
@@ -46,22 +57,56 @@ def build(sdk, output, arch='arm64', name='IsiXPluginExample', module='IsiXPlugi
         else:
             info[key] = value
     (bundle / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps(info))
-    files = [str(p) for p in (sources or sorted((plugin / 'Sources').glob('*.swift')))]
+    files = [str(p) for p in (sources or sorted((plugin / 'Sources').rglob('*.swift')))]
+    headers = [*objc_sources, *([bridging_header] if bridging_header else [])]
+    includes = sorted({str(Path(path).parent) for path in headers})
     slices = []
-    for slice_arch in (('arm64', 'x86_64') if arch == 'universal' else (arch,)):
-        binary = macos / (module if arch != 'universal' else f'{module}-{slice_arch}')
-        command = ['xcrun', 'swiftc', '-module-name', module, '-parse-as-library', '-swift-version', '6',
-                   '-target', f'{slice_arch}-apple-macos{MINIMUM_SYSTEM}', '-Xlinker', '-bundle',
-                   '-o', str(binary), *extra, *files]
-        if link_kit:
-            command[2:2] = ['-F', str(sdk), '-framework', 'IsiXPluginKit']
-        subprocess.run(command, check=True)
-        slices.append(binary)
+    with tempfile.TemporaryDirectory(prefix='isix-plugin-objects-') as scratch:
+        for slice_arch in (('arm64', 'x86_64') if arch == 'universal' else (arch,)):
+            target = f'{slice_arch}-apple-macos{MINIMUM_SYSTEM}'
+            objects = []
+            for index, source in enumerate(objc_sources):
+                obj = Path(scratch) / f'{slice_arch}-{index}-{Path(source).stem}.o'
+                subprocess.run(['xcrun', 'clang', '-c', '-target', target, '-fobjc-arc', '-fmodules',
+                                '-fvisibility=hidden', '-Os' if optimize else '-O0',
+                                *(f'-I{folder}' for folder in includes), '-o', str(obj), str(source)], check=True)
+                objects.append(str(obj))
+            binary = macos / (module if arch != 'universal' else f'{module}-{slice_arch}')
+            command = ['xcrun', 'swiftc', '-module-name', module, '-parse-as-library', '-swift-version', swift_version,
+                       '-target', target, '-Xlinker', '-bundle', *(['-O'] if optimize else []),
+                       *(['-g'] if dsyms else []),
+                       *(['-import-objc-header', str(bridging_header)] if bridging_header else []),
+                       *(flag for folder in includes for flag in ('-Xcc', f'-I{folder}')),
+                       '-o', str(binary), *extra, *files, *objects]
+            if link_kit:
+                command[2:2] = ['-F', str(sdk), '-framework', 'IsiXPluginKit']
+            subprocess.run(command, check=True)
+            slices.append(binary)
+    if dsyms:
+        # swiftc -g leaves <binary>.dSYM beside each slice it links; one dSYM
+        # with the DWARF of every slice goes out of the bundle, named as the
+        # archive's dSYMs folder names them.
+        target = Path(dsyms) / f'{name}.isixplugin.dSYM'
+        if target.exists():
+            shutil.rmtree(target)
+        produced = [Path(f'{binary}.dSYM') for binary in slices]
+        shutil.copytree(produced[0], target)
+        dwarf = target / 'Contents' / 'Resources' / 'DWARF'
+        for item in dwarf.iterdir():
+            item.unlink()
+        parts = [next((folder / 'Contents' / 'Resources' / 'DWARF').iterdir()) for folder in produced]
+        subprocess.run(['xcrun', 'lipo', '-create', *map(str, parts), '-output', str(dwarf / module)], check=True)
+        for folder in produced:
+            shutil.rmtree(folder)
     if arch == 'universal':
         subprocess.run(['xcrun', 'lipo', '-create', *map(str, slices), '-output', str(macos / module)], check=True)
         for binary in slices:
             binary.unlink()
-    subprocess.run(['codesign', '--force', '--sign', '-', str(bundle)], check=True, capture_output=True)
+    for source, destination in resources:
+        target = bundle / 'Contents' / 'Resources' / destination
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    subprocess.run(['codesign', '--force', '--sign', identity, str(bundle)], check=True, capture_output=True)
     return bundle
 
 

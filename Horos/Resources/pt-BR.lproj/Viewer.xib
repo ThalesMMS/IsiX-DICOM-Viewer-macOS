@@ -377,7 +377,7 @@
                                         <action selector="setROITool:" target="-2" id="2004"/>
                                     </connections>
                                 </menuItem>
-                                <menuItem title="Ângulo Dinâmico" tag="27" id="2003">
+                                <menuItem title="Ângulo de Cobb" tag="27" id="2003">
                                     <modifierMask key="keyEquivalentModifierMask"/>
                                     <connections>
                                         <action selector="setROITool:" target="-2" id="2005"/>

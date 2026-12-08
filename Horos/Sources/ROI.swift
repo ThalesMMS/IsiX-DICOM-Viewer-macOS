@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 import IsiXPreferences
 import IsiXROI
 
@@ -258,6 +259,12 @@ public class ROI: NSObject, NSCoding {
     final var layerPixelsWidth: Int32 = 0, layerPixelsHeight: Int32 = 0, layerPixelsRowBytes: Int32 = 0
     /// The segments of the textual box lines written by setTextualBoxLine(_:segments:), by line number.
     final var textualBoxSegments: NSDictionary?
+    /// What names this ROI across sessions, the same once the series is
+    /// saved and opened again; nil until something asks for it, so that a
+    /// ROI nobody asked about is archived as it always was. Archived in the
+    /// place of the tie to a ratio, and read from the tie of a ROI that has
+    /// one (ROIPersistentIdentifier); a copy of the ROI does not take it.
+    final var persistentID: UUID?
 
     // MARK: Notifications
 
@@ -267,6 +274,7 @@ public class ROI: NSObject, NSCoding {
     /// database repair - tells them there, keeping the ROI until they have
     /// been told.
     final func postChange(_ userInfo: [AnyHashable: Any]? = nil) {
+        if ROI.changesQuietly { return }
         if Thread.isMainThread {
             NotificationCenter.default.post(name: .OsirixROIChange, object: self, userInfo: userInfo)
         } else {
@@ -295,17 +303,54 @@ public class ROI: NSObject, NSCoding {
     /// that looks for one there (ROI-Enhancement's list, on a viewer being
     /// closed) crashed on it.
     static func decodingQuietly<T>(_ body: () -> T) -> T {
-        let dictionary = Thread.current.threadDictionary
-        let previous = dictionary[quietDecodingKey]
-        dictionary[quietDecodingKey] = true
         var result: T?
-        let raised = HorosObjCException.caught { result = body() }
-        dictionary[quietDecodingKey] = previous
-        if let raised { raised.raise() }
+        marking(quietDecodingKey) { result = body() }
         return result!
     }
 
+    /// Runs `body` with `key` marked on this thread. An NSException that
+    /// `body` raises unwinds past a defer, so it is caught to take the mark
+    /// off the thread and raised again.
+    private static func marking(_ key: String, _ body: () -> Void) {
+        let dictionary = Thread.current.threadDictionary
+        let previous = dictionary[key]
+        dictionary[key] = true
+        let raised = HorosObjCException.caught(body)
+        dictionary[key] = previous
+        if let raised { raised.raise() }
+    }
+
     private static var decodesQuietly: Bool { Thread.current.threadDictionary[quietDecodingKey] != nil }
+
+    private static let quietChangesKey = "HorosROIQuietChanges"
+
+    /// Runs `body` with the ROIs it makes and changes on this thread silent:
+    /// they do not post OsirixROIChange, neither when made nor when their
+    /// name or mode is set. For ROIs made or changed many at a time, which
+    /// the caller then announces once: thousands of ROIs told one by one to
+    /// every observer of the application take most of the time of making
+    /// them. A ROI that leaves still says so.
+    static func changingQuietly<T>(_ body: () throws -> T) throws -> T {
+        var result: Result<T, any Error>?
+        marking(quietChangesKey) { result = Result { try body() } }
+        return try result!.get()
+    }
+
+    private static var changesQuietly: Bool { Thread.current.threadDictionary[quietChangesKey] != nil }
+
+    private static let announcedReleaseKey = "HorosROIAnnouncedRelease"
+
+    /// Runs `body` with the ROIs deallocated in it on this thread silent:
+    /// they do not post OsirixRemoveROI as they go. For ROIs taken out of
+    /// their lists many at a time by a caller that has told the observers of
+    /// each one's removal, with the ROI: the notice each would give again as
+    /// it is deallocated doubles what every observer of the application
+    /// hears. A ROI something else keeps past `body` says so when it goes.
+    static func releasingAnnounced(_ body: () -> Void) {
+        marking(announcedReleaseKey, body)
+    }
+
+    private static var releasesAnnounced: Bool { Thread.current.threadDictionary[announcedReleaseKey] != nil }
 
     // MARK: Class settings
 
@@ -436,7 +481,7 @@ public class ROI: NSObject, NSCoding {
         if AnnotationLevel.revealROIs() {
             ROI.setViewDefaults()
         }
-        postOnMainThreadOnly(.OsirixROIChange)
+        if !ROI.changesQuietly { postOnMainThreadOnly(.OsirixROIChange) }
     }
 
     /// A brush ROI of the `tWidth` × `tHeight` bytes of `tBuff`, whose upper
@@ -497,7 +542,7 @@ public class ROI: NSObject, NSCoding {
         if AnnotationLevel.revealROIs() {
             ROI.setViewDefaults()
         }
-        postOnMainThreadOnly(.OsirixROIChange)
+        if !ROI.changesQuietly { postOnMainThreadOnly(.OsirixROIChange) }
     }
 
     /// An archived ROI arrives from outside Horos - in an SR received by
@@ -563,6 +608,7 @@ public class ROI: NSObject, NSCoding {
         _displayCalciumScoring = record.displayCalciumScoring
         _groupID = record.groupID
         ratioLink = ROIRatioLink(archived: record.link as String?)
+        persistentID = ROIPersistentIdentifier.identifier(archived: record.link as String?)
 
         if _type == .tLayerROI, let layer = record.layerImage {
             layerImageJPEG = layer
@@ -645,6 +691,10 @@ public class ROI: NSObject, NSCoding {
         record.displayCalciumScoring = _displayCalciumScoring
         record.groupID = _groupID
         record.link = ratioLink == .none ? nil : ratioLink.archived as NSString
+        // A ROI without a tie writes its identifier, when it has one, where the tie goes.
+        if ratioLink == .none, let persistentID {
+            record.link = ROIPersistentIdentifier.archived(link: .none, identifier: persistentID) as NSString
+        }
         if _type == .tLayerROI {
             if layerImageJPEG == nil { generateEncodedLayerImage() }
             record.layerImage = layerImageJPEG
@@ -798,9 +848,12 @@ public class ROI: NSObject, NSCoding {
     deinit {
         _parentROI = nil
         // The notification center may keep the ROI in an autorelease pool: it
-        // is drained before the ROI is gone.
-        autoreleasepool {
-            postOnMainThreadOnly(.OsirixRemoveROI)
+        // is drained before the ROI is gone. Nothing is said of a ROI whose
+        // removal was told as it left its list (releasingAnnounced).
+        if !ROI.releasesAnnounced {
+            autoreleasepool {
+                postOnMainThreadOnly(.OsirixRemoveROI)
+            }
         }
         prepareForRelease()
         free(_textureBuffer)
@@ -1322,7 +1375,7 @@ public class ROI: NSObject, NSCoding {
         var mean: Float = 0, min: Float = 0, max: Float = 0, total: Float = 0, dev: Float = 0
         _pix?.computeROI(self, &mean, &total, &dev, &min, &max)
         let median = self.median.isFinite ? String(format: "%.3f", self.median) : NSLocalizedString("N/A", comment: "")
-        let unit = _pix?.suvConverted == true ? "SUV" : (_pix?.rescaleType ?? "")
+        let unit = PixelValueUnit.name(rescaleType: _pix?.rescaleType, suvConverted: _pix?.suvConverted == true)
         return String(format: "%@\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%@\t%@", (_name ?? "(null)") as NSString, Double(mean), Double(min), Double(max),
                       Double(total), Double(dev), median as NSString, unit as NSString)
     }

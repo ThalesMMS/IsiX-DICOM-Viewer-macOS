@@ -36,32 +36,71 @@ public final class DicomNodeConfiguration: NSObject {
         return "\(server["Address"] ?? ""):\(server["Port"] ?? "")"
     }
 
-    /// The retrieve modes, as `DICOMRetrieveMode` numbers them.
+    /// What the translators are told of the settings and their values.
+    private static let comment = "a setting of a DICOM node, in the notice of a network failure"
+
+    /// The retrieve modes, as `DICOMRetrieveMode` numbers them: the names of
+    /// the services, which no language changes.
     static func retrieveMode(_ value: Int) -> String {
         switch DICOMRetrieveMode(rawValue: value) {
         case .cMove: return "C-MOVE"
         case .cGet: return "C-GET"
         case .wado: return "WADO"
         case .dicomWeb: return "DICOMweb"
-        case nil: return "unknown (\(value))"
+        case nil: return String(format: NSLocalizedString("unknown retrieve mode %ld", value: "unknown (%ld)", comment: comment), value)
         }
     }
 
-    /// The transfer syntax choices, as the node editor numbers them.
+    /// The transfer syntax choices, as the node editor numbers them, in the
+    /// user's language.
     static func transferSyntax(_ value: Int) -> String {
         switch value {
-        case 0: return "explicit little endian"
-        case 1: return "JPEG 2000 lossless"
-        case 2: return "JPEG 2000 lossy 10:1"
-        case 3: return "JPEG 2000 lossy 20:1"
-        case 4: return "JPEG 2000 lossy 50:1"
-        case 5: return "JPEG lossless"
-        case 6: return "JPEG high quality"
-        case 7: return "JPEG medium quality"
-        case 8: return "JPEG low quality"
-        case 9: return "implicit little endian"
+        case 0: return NSLocalizedString("explicit little endian", comment: comment)
+        case 1: return NSLocalizedString("JPEG 2000 lossless", comment: comment)
+        case 2: return NSLocalizedString("JPEG 2000 lossy 10:1", comment: comment)
+        case 3: return NSLocalizedString("JPEG 2000 lossy 20:1", comment: comment)
+        case 4: return NSLocalizedString("JPEG 2000 lossy 50:1", comment: comment)
+        case 5: return NSLocalizedString("JPEG lossless", comment: comment)
+        case 6: return NSLocalizedString("JPEG high quality", comment: comment)
+        case 7: return NSLocalizedString("JPEG medium quality", comment: comment)
+        case 8: return NSLocalizedString("JPEG low quality", comment: comment)
+        case 9: return NSLocalizedString("implicit little endian", comment: comment)
         case 10: return "RLE"
-        default: return "choice \(value)"
+        default: return String(format: NSLocalizedString("transfer syntax choice %ld", value: "choice %ld", comment: comment), value)
+        }
+    }
+
+    /// A setting that is on or off, a node activated or not, and one left
+    /// empty, in the user's language.
+    static func onOff(_ on: Bool) -> String {
+        on ? NSLocalizedString("on (node setting)", value: "on", comment: comment)
+            : NSLocalizedString("off (node setting)", value: "off", comment: comment)
+    }
+
+    static func yesNo(_ yes: Bool) -> String {
+        yes ? NSLocalizedString("yes (node setting)", value: "yes", comment: comment)
+            : NSLocalizedString("no (node setting)", value: "no", comment: comment)
+    }
+
+    static var unset: String { NSLocalizedString("(none) (node setting)", value: "(none)", comment: comment) }
+
+    /// The name of a setting as the block gives it, in the user's language;
+    /// the settings themselves are kept by their fixed names.
+    static func label(_ key: String) -> String {
+        switch key {
+        case "calling AE title": return NSLocalizedString("calling AE title", comment: comment)
+        case "called AE title": return NSLocalizedString("called AE title", comment: comment)
+        case "address": return NSLocalizedString("address (node setting)", value: "address", comment: comment)
+        case "port": return NSLocalizedString("port (node setting)", value: "port", comment: comment)
+        case "retrieve": return NSLocalizedString("retrieve (node setting)", value: "retrieve", comment: comment)
+        case "transfer syntax": return NSLocalizedString("transfer syntax", comment: comment)
+        case "TLS": return "TLS"
+        case "activated": return NSLocalizedString("activated (node setting)", value: "activated", comment: comment)
+        case "WADO url": return NSLocalizedString("WADO url", comment: comment)
+        case "WADO port": return NSLocalizedString("WADO port", comment: comment)
+        case "WADO https": return "WADO https"
+        case "WADO transfer syntax": return NSLocalizedString("WADO transfer syntax", comment: comment)
+        default: return key
         }
     }
 
@@ -77,24 +116,25 @@ public final class DicomNodeConfiguration: NSObject {
         return nil
     }
 
-    /// The settings, in a fixed order, one per line.
+    /// The settings, in a fixed order, one per line. Their values are in the
+    /// user's language where they are words; AE titles, addresses, ports and
+    /// the names of services stay as they are.
     @objc(settingsForServer:callingAETitle:)
     public static func settings(forServer server: [String: Any],
                                 callingAETitle: String?) -> [String: String] {
         var settings: [String: String] = [:]
-        settings["calling AE title"] = callingAETitle ?? "(none)"
-        settings["called AE title"] = text(server, "AETitle") ?? "(none)"
-        settings["address"] = text(server, "Address") ?? "(none)"
-        settings["port"] = text(server, "Port") ?? "(none)"
+        settings["calling AE title"] = callingAETitle ?? unset
+        settings["called AE title"] = text(server, "AETitle") ?? unset
+        settings["address"] = text(server, "Address") ?? unset
+        settings["port"] = text(server, "Port") ?? unset
         settings["retrieve"] = retrieveMode(number(server, "retrieveMode") ?? 0)
         settings["transfer syntax"] = transferSyntax(number(server, "TransferSyntax") ?? 0)
-        settings["TLS"] = (number(server, "TLSEnabled") ?? 0) != 0 ? "on" : "off"
-        settings["activated"] = (server["Activated"] == nil
-                                 || (number(server, "Activated") ?? 1) != 0) ? "yes" : "no"
+        settings["TLS"] = onOff((number(server, "TLSEnabled") ?? 0) != 0)
+        settings["activated"] = yesNo(server["Activated"] == nil || (number(server, "Activated") ?? 1) != 0)
         if (number(server, "retrieveMode") ?? 0) == 2 {
-            settings["WADO url"] = text(server, "WADOUrl") ?? "(none)"
-            settings["WADO port"] = text(server, "WADOPort") ?? "(none)"
-            settings["WADO https"] = (number(server, "WADOhttps") ?? 0) != 0 ? "on" : "off"
+            settings["WADO url"] = text(server, "WADOUrl") ?? unset
+            settings["WADO port"] = text(server, "WADOPort") ?? unset
+            settings["WADO https"] = onOff((number(server, "WADOhttps") ?? 0) != 0)
             settings["WADO transfer syntax"] = transferSyntax(number(server, "WADOTransferSyntax") ?? 0)
         }
         return settings
@@ -109,32 +149,15 @@ public final class DicomNodeConfiguration: NSObject {
     public static func description(forServer server: [String: Any],
                                    callingAETitle: String?) -> String {
         let settings = self.settings(forServer: server, callingAETitle: callingAETitle)
-        let lines = order.compactMap { key -> String? in
-            guard let value = settings[key] else { return nil }
-            return "  \(key.padding(toLength: 21, withPad: " ", startingAt: 0))\(value)"
+        // In the user's language, the heading, the names and the values that
+        // are words; in a fixed order, which is what two reports are compared by.
+        let present = order.filter { settings[$0] != nil }
+        // Counted as the padding counts, which cuts a longer name.
+        let width = max(21, (present.map { label($0).utf16.count }.max() ?? 0) + 1)
+        let lines = present.map { key in
+            "  \(label(key).padding(toLength: width, withPad: " ", startingAt: 0))\(settings[key] ?? "")"
         }
-        return (["Node configuration:"] + lines).joined(separator: "\n")
-    }
-
-    /// Where two configurations differ, so the block from a machine that works
-    /// and the block from one that does not can be compared without reading
-    /// them line by line.
-    @objc(differencesBetweenServer:andServer:callingAETitle:otherCallingAETitle:)
-    public static func differences(betweenServer first: [String: Any],
-                                   andServer second: [String: Any],
-                                   callingAETitle: String?,
-                                   otherCallingAETitle: String?) -> [String] {
-        let a = settings(forServer: first, callingAETitle: callingAETitle)
-        let b = settings(forServer: second, callingAETitle: otherCallingAETitle)
-        var differences: [String] = []
-        for key in order {
-            let left = a[key]
-            let right = b[key]
-            if left == nil && right == nil { continue }
-            if left != right {
-                differences.append("\(key): \(left ?? "(not set)") vs \(right ?? "(not set)")")
-            }
-        }
-        return differences
+        let heading = NSLocalizedString("Node configuration:", comment: "heading of the node's settings in a notice of a network failure")
+        return ([heading] + lines).joined(separator: "\n")
     }
 }

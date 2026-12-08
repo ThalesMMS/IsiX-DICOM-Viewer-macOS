@@ -227,6 +227,8 @@ extension Thread {
 struct StoreSendFailure: Error {
     enum Category: String {
         case store = "DICOM Network Failure (STORE-SCU)"
+        /// As the alert titles it: the harness has no catalogs.
+        var localizedTitle: String { rawValue }
     }
     let category: Category
     let reason: String
@@ -428,6 +430,8 @@ enum DICOMNodeService {
 
 @MainActor final class ViewerController: NSObject {
     static func areLoadingViewers() -> Bool { false }
+    // No viewer is displayed: the process graph asks which studies they show.
+    static func getDisplayedStudies() -> NSArray! { NSArray() }
 }
 // The register of the viewers, a member of the process graph.
 nonisolated final class ViewerRegistry: Sendable {}

@@ -63,6 +63,9 @@ struct ThumbnailRequest: @unchecked Sendable {
     /// Whether the row is a series, whose images get their own thumbnails;
     /// for a study, each series' thumbnail stored in the database is used.
     let imageLevel: Bool
+    /// The database the images are of, where their identifiers are looked
+    /// up: the one the window shows, or the one of a row a search brought
+    /// from another local database.
     let database: DicomDatabase?
     /// The preview list that was shown when the load was asked for, only
     /// compared by identity.

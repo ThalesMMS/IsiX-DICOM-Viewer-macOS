@@ -104,5 +104,13 @@ stale = sorted(entry for entry in residual.EXACT - NAMES_FOR_ANOTHER_CHECK if en
 assert not stale, ("every language has its own text for these entries of tools/host-localization-residual.py; "
                    "take them off the list:\n" + "\n".join(repr(entry) for entry in stale))
 assert len(english_nibs) > 2000 and len(needed) > 300, "the nibs or the catalogs were not read"
+# The language tests compare a translation's formats by what they read: a numbered conversion reads the argument
+# of its number, an unnumbered one the next argument, and a text that mixes the two reads the wrong ones.
+same = residual.format_arguments
+assert same("%ld of %@") == same("%2$@: %1$ld") == same("%1$ld de %2$@"), "numbered arguments in another order"
+assert same("%ld of %@") != same("%@ de %ld"), "unnumbered arguments must keep the English order"
+assert same("%ld of %@") != same("%2$@ %ld"), "a text that numbers some arguments and not others"
+assert same("%ld of %@") != same("%1$ld %1$ld"), "an argument read twice instead of another"
+assert same("100%% of %{value1}@") == same("%{value1}@ : 100%%") != same("%{value1}@"), "the signs and bindings that read no argument"
 print(f"PASS: residual English values are listed, and the {len(residual.EXACT)} entries of the list are still needed by a language "
-      "or held by no catalog; no comment of the English catalog limits a text to ASCII")
+      "or held by no catalog; no comment of the English catalog limits a text to ASCII; formats compare by what they read")

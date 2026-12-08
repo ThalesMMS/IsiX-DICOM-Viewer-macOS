@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 import Synchronization
 
 /// The part of each series' frames that holds an image, for the fit to the
@@ -90,7 +91,7 @@ enum OpeningContentBounds {
                             found.state.withLock { $0.compatible = false }
                             return
                         }
-                        let hu = pix.modalityString == "CT" && pix.rescaleType == "HU"
+                        let hu = PixelValueUnit.isHounsfieldCT(rescaleType: pix.rescaleType, modality: pix.modalityString)
                         var bounds = HorosContentRect()
                         // Unknown/empty content contributes the full frame; it
                         // must not let a small positive slice over-zoom the stack.

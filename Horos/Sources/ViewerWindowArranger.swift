@@ -272,13 +272,22 @@ final class ViewerWindowArranger: NSObject {
     /// same array), unless its window is closing: a request made while it
     /// closes opens a new viewer.
     func findViewer(nibName: String?, pixList: AnyObject?) -> NSWindowController? {
-        for window in NSApp.windows {
-            guard let controller = window.windowController, let name = controller.windowNibName, let nibName, name == nibName else { continue }
-            if ViewerMessages.object(controller, "pixList") === pixList && !Self.windowWillClose(controller) {
+        for controller in Self.openControllers() {
+            guard let name = controller.windowNibName, let nibName, name == nibName else { continue }
+            if ViewerMessages.object(controller, "pixList") === pixList {
                 return controller
             }
         }
         return nil
+    }
+
+    /// The controllers of the app's windows, without those whose window is
+    /// closing or closed. Such a controller can outlive its window, and a 3D
+    /// window keeps the series of its viewer without retaining it: the viewer
+    /// may have freed that series since, and asking the controller for it
+    /// then reads freed memory. So it is left out before it is asked.
+    private static func openControllers() -> [NSWindowController] {
+        NSApp.windows.compactMap(\.windowController).filter { !windowWillClose($0) }
     }
 
     /// [controller windowWillClose], for the controllers that answer it
@@ -288,11 +297,12 @@ final class ViewerWindowArranger: NSObject {
         return ViewerMessages.bool(controller, "windowWillClose")
     }
 
-    /// The window controllers that show `pixList` (the same array).
+    /// The window controllers that show `pixList` (the same array), their
+    /// windows not closing.
     func findRelatedViewers(pixList: AnyObject?) -> [NSWindowController] {
         var related: [NSWindowController] = []
-        for window in NSApp.windows {
-            guard let controller = window.windowController, controller.responds(to: NSSelectorFromString("pixList")) else { continue }
+        for controller in Self.openControllers() {
+            guard controller.responds(to: NSSelectorFromString("pixList")) else { continue }
             if ViewerMessages.object(controller, "pixList") === pixList {
                 related.append(controller)
             }

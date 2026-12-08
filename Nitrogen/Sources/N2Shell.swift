@@ -110,7 +110,11 @@ import IOKit
             .takeRetainedValue() as? String
     }
 
-    /// The address the host's own name resolves to, or that name when it resolves to none.
+    /// The IPv4 address of this computer: the one the host's own name
+    /// resolves to, or that name when it resolves to none. A name that
+    /// resolves to the loopback, as a computer's own name does with many
+    /// resolvers, says nothing of where the computer is reached: the address
+    /// of the interface its traffic leaves by is answered then.
     class func ip() -> String! {
         var name = [CChar](repeating: 0, count: 128)
         gethostname(&name, 127)
@@ -118,16 +122,40 @@ import IOKit
               host.pointee.h_addrtype == AF_INET else {
             return name.withUnsafeBufferPointer { $0.baseAddress.map { String(cString: $0) } }
         }
-        let address = first.withMemoryRebound(to: in_addr.self, capacity: 1) { $0.pointee }
-        return String(cString: inet_ntoa(address))
+        // The entry is bytes, at any address: read as they lie, since a
+        // rebound pointer must be aligned for in_addr and traps when it is not.
+        let address = UnsafeRawPointer(first).loadUnaligned(as: in_addr.self)
+        return N2HostAddress.answer(resolved: String(cString: inet_ntoa(address)), routed: N2HostAddress.routed,
+                                    interfaces: N2HostAddress.interfaceAddresses)
     }
 
-    /// The hardware address of en0, as ipconfig gives it, each byte in two digits; nil when it gives none.
+    /// The hardware address of en0, each byte in two digits, in lower case; nil
+    /// when en0 has none. It is read from the interface. The packet of en0's
+    /// DHCP lease, where it was read before, names the same address, but is
+    /// there only while en0 holds a lease: a Mac connected through another
+    /// interface, or with an address set by hand, answered nil.
     class func mac() -> String! {
-        let packet = execute("/usr/sbin/ipconfig", arguments: ["getpacket", "en0"], outStatus: nil) ?? ""
-        let prefix = "chaddr = "
-        for line in packet.components(separatedBy: .newlines) where line.hasPrefix(prefix) {
-            return line.dropFirst(prefix.count).components(separatedBy: ":").map { $0.count < 2 ? "0" + $0 : $0 }.joined(separator: ":")
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0 else { return nil }
+        defer { freeifaddrs(interfaces) }
+        var next = interfaces
+        while let interface = next {
+            next = interface.pointee.ifa_next
+            guard let address = interface.pointee.ifa_addr, Int32(address.pointee.sa_family) == AF_LINK,
+                  String(cString: interface.pointee.ifa_name) == "en0" else { continue }
+            // The link-level address follows the interface's name in the data
+            // of the sockaddr_dl, read byte by byte: the address handed over
+            // is not always aligned for the structure.
+            let link = UnsafeRawPointer(address)
+            func byte(_ field: PartialKeyPath<sockaddr_dl>) -> Int {
+                Int(link.load(fromByteOffset: MemoryLayout<sockaddr_dl>.offset(of: field)!, as: UInt8.self))
+            }
+            let start = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data)! + byte(\.sdl_nlen)
+            let length = byte(\.sdl_alen)
+            let bytes = length > 0 && start + length <= byte(\.sdl_len)
+                ? Array(UnsafeRawBufferPointer(start: link + start, count: length)) : []
+            guard !bytes.isEmpty else { return nil }
+            return bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
         }
         return nil
     }
@@ -135,6 +163,74 @@ import IOKit
     /// getuid().
     class func userId() -> Int32 {
         Int32(bitPattern: getuid())
+    }
+}
+
+/// The IPv4 address this computer is reached at, for a host name that
+/// resolves to the loopback.
+enum N2HostAddress {
+    /// Whether `address`, in dotted form, is of the loopback network.
+    static func isLoopback(_ address: String) -> Bool {
+        address.hasPrefix("127.")
+    }
+
+    /// What is answered for the address the host name resolved to: itself,
+    /// unless it is the loopback; then the address the traffic leaves from,
+    /// else the first address of an interface that is up, else itself, on a
+    /// computer with no network. The two are asked only when needed.
+    static func answer(resolved: String, routed: () -> String?, interfaces: () -> [String]) -> String {
+        guard isLoopback(resolved) else { return resolved }
+        if let routed = routed(), !isLoopback(routed) { return routed }
+        return interfaces().first { !isLoopback($0) } ?? resolved
+    }
+
+    /// The address the system would send from to a host outside every local
+    /// network: that of the interface of the default route. A datagram
+    /// socket is connected, which chooses the route and sends nothing, to an
+    /// address reserved for documentation. Nil without a route.
+    static func routed() -> String? {
+        let descriptor = socket(AF_INET, SOCK_DGRAM, 0)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var destination = sockaddr_in()
+        destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        destination.sin_family = sa_family_t(AF_INET)
+        destination.sin_port = in_port_t(9).bigEndian
+        destination.sin_addr = in_addr(s_addr: inet_addr("192.0.2.1"))
+        let connected = withUnsafePointer(to: &destination) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+        var local = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(descriptor, $0, &length) }
+        }
+        guard named == 0, local.sin_family == sa_family_t(AF_INET), local.sin_addr.s_addr != 0 else { return nil }
+        return String(cString: inet_ntoa(local.sin_addr))
+    }
+
+    /// The IPv4 addresses of the interfaces that are up and running and are
+    /// not the loopback, in the order the system lists them.
+    static func interfaceAddresses() -> [String] {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0 else { return [] }
+        defer { freeifaddrs(interfaces) }
+        var addresses: [String] = []
+        var next = interfaces
+        while let interface = next {
+            next = interface.pointee.ifa_next
+            let flags = Int32(interface.pointee.ifa_flags)
+            guard let address = interface.pointee.ifa_addr, Int32(address.pointee.sa_family) == AF_INET,
+                  flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0 else { continue }
+            // Read as the bytes lie: the address handed over is not always
+            // aligned for the structure.
+            let inet = UnsafeRawPointer(address).loadUnaligned(as: sockaddr_in.self)
+            addresses.append(String(cString: inet_ntoa(inet.sin_addr)))
+        }
+        return addresses
     }
 }
 

@@ -62,6 +62,31 @@ final class HorosApplicationInstaller: NSObject {
     static let suppressKey = ApplicationPreferences.moveToApplicationsFolderAlertSuppressed
     private static var inProgress = false
 
+    /// Whether files are being imported, asked before the offer: accepting
+    /// ends this copy, and an import cut short is not taken up by the copy
+    /// that opens. The application gives it at launch.
+    static var importsUnderWay: @MainActor () -> Bool = { false }
+
+    /// Waits for the imports under way and lets none begin after them, once
+    /// the move is accepted and before anything of it is done: an import may
+    /// have begun behind the offer, cutting it short would leave it to
+    /// nobody, since the copy that opens does not take it up, and the notice
+    /// of the wait is made of resources of this copy, which the move puts in
+    /// the Trash. The application gives it at launch.
+    static var awaitImports: @MainActor () -> Void = {}
+
+    /// Lets imports begin again, for a move that was accepted and did not
+    /// end this copy.
+    static var resumeImports: @MainActor () -> Void = {}
+
+    /// Ends this copy once the one in Applications is ready to open. The
+    /// application gives its orderly quit: a plain `exit()` destroys the
+    /// static objects of the DICOM library on this thread while the listener
+    /// still reads them. By then this copy may be in the Trash: what ends it
+    /// loads nothing from its bundle. Without the application, the process
+    /// ends at once and destroys nothing.
+    static var leave: @MainActor () -> Void = { _exit(0) }
+
     /// The Applications folder to move to: IsiXInstallation's rule, with
     /// whether the user's folder already holds an application.
     static func preferredDirectory(user: URL?, local: URL, manager: FileManager = .default) -> URL {
@@ -85,6 +110,8 @@ final class HorosApplicationInstaller: NSObject {
             return .declined
         case .install: break
         }
+        // Before the source is copied, replaced or put in the Trash.
+        awaitImports()
         let staging = context.destination.deletingLastPathComponent()
             .appendingPathComponent(".horos-install-\(UUID().uuidString).app")
         defer { operations.discard(staging) }
@@ -125,7 +152,8 @@ final class HorosApplicationInstaller: NSObject {
         let original = ApplicationLocation.isTranslocated(running.path) ? originalURL(ofTranslocated: running) : nil
         let decision = MoveOffer.decide(isAppStore: DistributionChannel.isAppStore,
                                         suppressed: PreferencesSource.process.preferences[suppressKey],
-                                        inProgress: inProgress, runningPath: running.path, originalPath: original?.path,
+                                        inProgress: inProgress, importing: importsUnderWay(),
+                                        runningPath: running.path, originalPath: original?.path,
                                         applicationDirectories: directories.map(\.path))
         guard case .offer(let sourcePath) = decision else { return }
         let source = URL(fileURLWithPath: sourcePath).standardizedFileURL
@@ -144,12 +172,16 @@ final class HorosApplicationInstaller: NSObject {
         let result = run(context, defaults: PreferencesSource.process.preferences, operations: HorosNativeInstallOperations())
         switch result {
         case .activatedExisting, .installed:
-            exit(0)
+            // The copy in Applications opens when this process has ended.
+            leave()
         case .failed(let reason):
+            resumeImports()
             let alert = NSAlert()
             alert.messageText = NSLocalizedString("Could not move to Applications folder", comment: "")
             alert.informativeText = reason
             alert.runModal()
+        case .authorizationCancelled:
+            resumeImports()
         default: break
         }
         #endif
