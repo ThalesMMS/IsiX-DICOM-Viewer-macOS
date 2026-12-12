@@ -45,11 +45,12 @@ WINDOWS = {
         'saved': 'outline.autosaveTableColumns = true',
         'fitted': 'PaneFit.fitColumns(of: outline)',
         'spaced': 'outline.intercellSpacing = NSSize(width: 3, height: 2)',
-        # The swatch, the name, the slice, the count, the measure and the three states.
+        # The swatch, the name, the slice, the count, the measure, the diameters and the three states.
         'widths': re.compile(r'column\("color", "", (\d+)|let name = column\("name", [^\n]*?, (\d+)\)|column\("slice", [^\n]*?, (\d+)\)'
-                             r'|column\("count", "#", (\d+)\)|column\("measure", [^\n]*?, (\d+)\)'),
+                             r'|column\("count", "#", (\d+)\)|column\("measure", [^\n]*?, (\d+)\)'
+                             r'|column\("diameters", [^\n]*?, (\d+)\)'),
         'repeated': (re.compile(r'column\(check\.rawValue, title, (\d+),'), 3),
-        'columns': 8,
+        'columns': 9,
         # The margins of a list with no border, then the divider and the inspector, 250 points wide as it opens.
         'around': 29 + 1 + 250,
         'default': re.compile(r'window\.setContentSize\(NSSize\(width: (\d+), height: 460\)\)'),

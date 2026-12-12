@@ -75,7 +75,13 @@ import IsiXROI
     }
 }
 
-/// The undo and redo of a viewer's ROIs.
+/// A reversible operation on the volume shares the order of edits with
+/// the ROI snapshots without copying or replacing any of the viewer's ROIs.
+@MainActor protocol ViewerPixelEdit: AnyObject {
+    func apply(in viewer: ViewerController, undo: Bool) -> Bool
+}
+
+/// The undo and redo of a viewer's ROIs and volume edits.
 @MainActor enum ViewerUndoQueue {
     /// The queue a step takes its state from.
     enum Direction {
@@ -155,6 +161,22 @@ import IsiXROI
         }
     }
 
+    static func recordPixels(_ edit: any ViewerPixelEdit, in viewer: ViewerController) {
+        viewer.horos_redoQueue?.removeAllObjects()
+        let policy = policy(of: viewer)
+        guard policy.isEnabled, let queue = viewer.horos_undoQueue else { return }
+        queue.add(edit)
+        if policy.dropsOldest(count: queue.count) { queue.removeObject(at: 0) }
+    }
+
+    static func discardPixels(in viewer: ViewerController) {
+        for queue in [viewer.horos_undoQueue, viewer.horos_redoQueue].compactMap({ $0 }) {
+            for i in (0..<queue.count).reversed() where queue.object(at: i) is any ViewerPixelEdit {
+                queue.removeObject(at: i)
+            }
+        }
+    }
+
     /// Undoes or redoes one step: the current state goes to the other queue
     /// and the last state of this one is restored; a beep with none.
     ///
@@ -175,9 +197,19 @@ import IsiXROI
             NSSound.beep()
             return
         }
-        let state = viewer.prepareObject(forUndo: (from.lastObject as? ViewerUndoState)?.kind)
-        if let to { viewerArrayAdd(state, to: to) }
-        viewer.executeUndo(from)
+        if let edit = from.lastObject as? any ViewerPixelEdit {
+            guard edit.apply(in: viewer, undo: direction == .undo) else {
+                from.removeLastObject()
+                NSSound.beep()
+                return
+            }
+            from.removeLastObject()
+            to?.add(edit)
+        } else {
+            let state = viewer.prepareObject(forUndo: (from.lastObject as? ViewerUndoState)?.kind)
+            if let to { viewerArrayAdd(state, to: to) }
+            viewer.executeUndo(from)
+        }
         objc_setAssociatedObject(viewer, &lastStepKey, signature(of: viewer), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 

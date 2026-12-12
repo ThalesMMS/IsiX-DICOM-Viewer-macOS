@@ -78,6 +78,8 @@ public final class ROIWindow: NSWindowController, NSComboBoxDataSource {
     /// The "Show label" check box: whether the ROI's label, its name and
     /// measurements, is written beside it on the image.
     @IBOutlet var showLabelButton: NSButton!
+    private var axesButton: NSButton?
+    private var labelSpacing: NSLayoutConstraint?
 
     @IBOutlet var name: NSComboBox!
     /// A MyNSTextView in the nib.
@@ -317,6 +319,7 @@ public final class ROIWindow: NSWindowController, NSComboBoxDataSource {
         thicknessSlider?.floatValue = roi?.thickness ?? 0
         opacitySlider?.floatValue = roi?.opacity ?? 0
         showLabelButton?.state = (roi?.displayTextualData ?? true) ? .on : .off
+        updateAxesButton()
 
         name?.stringValue = roi?.name ?? ""
         name?.selectText(self)
@@ -476,6 +479,59 @@ public final class ROIWindow: NSWindowController, NSComboBoxDataSource {
         if allWithSameName() { setAllMatchingROIsToSameParams(as: roi, withNewName: roi?.name) }
     }
 
+    /// Insert the option below Show label only while inspecting an automatic
+    /// structure. The original row spacing returns for other ROI types.
+    private func updateAxesButton() {
+        guard let link = roi?.structureLink else {
+            axesButton?.removeFromSuperview()
+            axesButton = nil
+            labelSpacing?.isActive = true
+            labelSpacing = nil
+            return
+        }
+        if axesButton == nil, let label = showLabelButton, let panel = label.superview,
+           let gap = panel.constraints.first(where: {
+               $0.secondItem === label && $0.secondAttribute == .bottom && $0.firstAttribute == .top
+           }), let next = gap.firstItem as? NSView {
+            let button = NSButton(checkboxWithTitle: NSLocalizedString("Show 3D diameters", comment: "Automatic brush ROI"),
+                                  target: self, action: #selector(setAxesShown(_:)))
+            button.toolTip = NSLocalizedString("Project the three diameters of this structure onto each slice.", comment: "Automatic brush ROI")
+            button.controlSize = label.controlSize
+            button.font = label.font
+            button.translatesAutoresizingMaskIntoConstraints = false
+            panel.addSubview(button)
+            labelSpacing = gap
+            gap.isActive = false
+            NSLayoutConstraint.activate([
+                button.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+                button.trailingAnchor.constraint(lessThanOrEqualTo: panel.trailingAnchor, constant: -10),
+                button.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 5),
+                next.topAnchor.constraint(equalTo: button.bottomAnchor, constant: gap.constant)
+            ])
+            axesButton = button
+        }
+        axesButton?.state = link.showsAxes ? .on : .off
+    }
+
+    /// Display choices follow the measured group in this phase, independently
+    /// of manual ROIs that happen to share its name.
+    private func updateStructure(_ change: (ROI) -> Void) {
+        guard let edited = roi, let group = edited.structureLink?.group(named: edited.name), let viewer = curController,
+              let slices = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex)) else { return }
+        let members = slices.all.joined().filter { $0.structureLink?.group(named: $0.name) == group }
+        guard members.contains(where: { $0 === edited }) else { return }
+        for member in members {
+            change(member)
+            ROIEventEmitter.changed(member)
+        }
+        viewer.needsDisplayUpdate()
+    }
+
+    @objc private func setAxesShown(_ sender: NSButton) {
+        let shown = sender.state == .on
+        updateStructure { $0.structureLink?.showsAxes = shown }
+    }
+
     /// Shows or hides the label of the ROI on the image, and with "All with
     /// same name" checked the labels of the ROIs of its name. The ROI itself
     /// stays drawn and selectable. The choice is the ROI's own
@@ -484,6 +540,10 @@ public final class ROIWindow: NSWindowController, NSComboBoxDataSource {
     public func setLabelShown(_ sender: NSButton!) {
         guard let edited = roi else { return }
         let shown = sender.state == .on
+        if edited.structureLink != nil {
+            updateStructure { $0.displayTextualData = shown }
+            return
+        }
         edited.displayTextualData = shown
         ROIEventEmitter.changed(edited)
 

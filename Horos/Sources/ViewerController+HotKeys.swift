@@ -76,6 +76,7 @@ private let hotKeyToolCrossTable: [Int32] = [
     -1,                                        // tDynAngle      27
     -1,                                        // tCurvedROI     28
     -1,                                        // tTAGT          29
+    -1,                                        // tStructureBrush 30
 ]
 
 extension ViewerController {

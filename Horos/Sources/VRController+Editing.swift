@@ -41,6 +41,7 @@
 import Cocoa
 import IsiXImaging
 import IsiXPreferences
+import IsiXSegmentation
 
 /// What a slice read from its file again does not get back from it: the
 /// slice interval its 2D viewer worked out, which the formats that are not
@@ -139,8 +140,8 @@ extension VRController {
         let tag = (sender as AnyObject?)?.tag ?? 0
         growingRegionWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
         if tag == 0 {
-            processGraph.preferences.set(Float(1125), for: VolumeRenderingPreferences.vrGrowingRegionValue)
-            processGraph.preferences.set(Float(1750), for: VolumeRenderingPreferences.vrGrowingRegionInterval)
+            processGraph.preferences.set(CTBoneRemoval.center, for: VolumeRenderingPreferences.vrGrowingRegionValue)
+            processGraph.preferences.set(CTBoneRemoval.interval, for: VolumeRenderingPreferences.vrGrowingRegionInterval)
         }
     }
 

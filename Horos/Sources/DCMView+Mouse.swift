@@ -112,9 +112,9 @@ extension DCMView {
 
         if self.beginLengthClick(event) { return }
 
-        if self.horos__mouseDownTimer != nil {
-            self.deleteMouseDownTimer()
-        }
+        if self.horos__mouseDownTimer != nil { self.deleteMouseDownTimer() }
+        if ViewerBoneRemoval.begin(in: self, event: event) { return }
+        if ViewerStructureBrush.begin(in: self, event: event) { return }
 
         if event.type == .leftMouseDown {
             let timer = Timer.scheduledTimer(timeInterval: self.timeIntervalForDrag, target: self,
@@ -304,12 +304,11 @@ extension DCMView {
             }
         }
 
-        // ROI TOOLS
-        if self.roiTool(tool) == true && self.horos_crossMove == -1 {
-            self.horos_mouseDraggedForROIUndo = false
-
-            if !self.horos_mouseDraggedForROIUndo {
-                self.horos_mouseDraggedForROIUndo = true
+        let usesROI = self.roiTool(tool) && self.horos_crossMove == -1
+        let menuHit = usesROI && event.type == .rightMouseDown && roiHit && !self.horos_drawingROI
+        if usesROI {
+            self.horos_mouseDraggedForROIUndo = !menuHit
+            if !menuHit {
                 wc?.inputAddToUndoQueue("roi")
             }
 
@@ -319,8 +318,9 @@ extension DCMView {
         }
 
         self.horos_currentMouseEventTool = tool
-
-        self.mouseDragged(with: event)
+        // A context click must not paint an initial dab or consume an undo
+        // step. A real drag records its own first edit.
+        if !menuHit { self.mouseDragged(with: event) }
     }
 
     /// Whether the point is on a ROI: on its handles first, then anywhere on it.
@@ -527,6 +527,11 @@ extension DCMView {
         if self.horos_lengthClickEvent != nil { self.finishLengthClick(event); return }
         if self.shouldIgnoreHiddenCursorEvent(event) { return }
         if self.event(toPlugins: event) { return }
+        if horos_currentMouseEventTool == .tBonesRemoval {
+            horos_currentMouseEventTool = ToolMode(rawValue: -1)!
+            return
+        }
+        if ViewerStructureBrush.track(in: self, event: event, finished: true) { return }
 
         self.horos_mouseDragging = false
 

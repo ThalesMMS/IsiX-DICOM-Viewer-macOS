@@ -424,6 +424,28 @@ final class FlatToolbarItem: NSToolbarItem {
 @objc(HorosToolPaletteCell)
 public final class ToolPaletteCell: NSButtonCell {
 
+    /// The planar palette has a trailing ROI cell and its pull-down. The
+    /// customization palette can ask for this same matrix several times.
+    static func insertBeforeROI(in matrix: NSMatrix, tag: Int, image: NSImage, title: String, help: String) {
+        let last = matrix.numberOfColumns - 1
+        guard last > 0, matrix.cell(withTag: tag) == nil, let container = matrix.superview,
+              let button = matrix.cell(atRow: 0, column: last - 1)?.copy() as? NSButtonCell,
+              let artwork = image.copy() as? NSImage else { return }
+        let selected = matrix.selectedTag()
+        artwork.isTemplate = true
+        button.image = artwork
+        button.tag = tag
+        button.title = title
+        button.setAccessibilityLabel(title)
+        button.state = .off
+        matrix.insertColumn(last, with: [button])
+        matrix.selectCell(withTag: selected)
+        matrix.setToolTip(help, for: button)
+        matrix.sizeToCells()
+        // The nib reserves two points at the leading edge and fifteen for the arrow.
+        container.widthAnchor.constraint(greaterThanOrEqualTo: matrix.widthAnchor, constant: 17).isActive = true
+    }
+
     /// The preference that picks the look: 0, the default, frames the
     /// segments; 1 is AppKit's accent circle.
     @objc public static let selectionStyleKey = "ToolPaletteSelectionStyle"

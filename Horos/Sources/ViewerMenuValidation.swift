@@ -274,8 +274,8 @@ struct ViewerMenuItemState: Sendable, Equatable {
             state.isEnabled = true
             state.checkState = (viewer.keyImageCheck?.state ?? .off).rawValue
         case #selector(ViewerController.setROITool(_:)), #selector(ViewerController.setDefaultTool(_:)), #selector(ViewerController.setDefaultToolMenu(_:)):
-            state.isEnabled = true
             let tool = ToolMode(rawValue: Int16(truncatingIfNeeded: item.tag))!
+            state.isEnabled = tool != .tStructureBrush || ViewerStructureCommand.canUseBrush(in: viewer)
             state.keyEquivalent = hotKey(choosing: tool)
             state.isChecked = item.tag == Int(imageView?.currentTool.rawValue ?? 0)
             state.toolImage = tool

@@ -324,6 +324,9 @@
 		47610AAC8CB84439BF14485E /* BrowserPreviewPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 831261C315854F9D94128D83 /* BrowserPreviewPane.swift */; };
 		DD10B9CB52204AE489FDA6FC /* ViewerPresentationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B44E40461C5A446782C13BC1 /* ViewerPresentationState.swift */; };
 		1D9F4459B3C344908CECC211 /* ViewerBrushROIs.swift in Sources */ = {isa = PBXBuildFile; fileRef = D182578298894327AE1E70D9 /* ViewerBrushROIs.swift */; };
+		8E5210AD3F4148448F400DF7 /* ViewerStructureBrush.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08DA5341480342D99D979C3A /* ViewerStructureBrush.swift */; };
+		4F058B1699864DD4B16C722E /* ViewerBoneRemoval.swift in Sources */ = {isa = PBXBuildFile; fileRef = 996FD2C28549481693BEBC66 /* ViewerBoneRemoval.swift */; };
+		D96487C125A04632877F4E2A /* ViewerStructureTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8E60C708FAE4C0581BC2266 /* ViewerStructureTrace.swift */; };
 		7685BA849A8144079EC4454C /* ViewerVolumeLengths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 526FACA681344B2981663A4B /* ViewerVolumeLengths.swift */; };
 		171C7855F6C44C29AD27B7F7 /* ViewerROIVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD6C9F3177284A8DB5E91ED0 /* ViewerROIVolume.swift */; };
 		C736F28E120949DC9EA2319A /* ViewerROIInterchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E009409027545E6B722FA76 /* ViewerROIInterchange.swift */; };
@@ -2128,6 +2131,7 @@
 		DD1EB901C5F64B4341044666 /* MyNSTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28192857233E5E3607469D3A /* MyNSTextView.swift */; };
 		912FBBEB91418BB473202BA9 /* ROIWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0888A69F4A389BD78B061681 /* ROIWindow.swift */; };
 		C1618FFC66CCA36B370279F6 /* ROIManagerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE2D2CB33D3E15054376A1A3 /* ROIManagerController.swift */; };
+		FC265B35AD5D4DC4B6F9182A /* ROIGroupMeasurements.swift in Sources */ = {isa = PBXBuildFile; fileRef = 262A287F482D40F38D2C83A4 /* ROIGroupMeasurements.swift */; };
 		47C1ECF9320A0E4CCFCD402F /* ROIDefaultsWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2303D77981ABC9E5340F76C6 /* ROIDefaultsWindow.swift */; };
 		CC5761E1CBC5672F07ED5D0D /* HistoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22683B9D634320B36CC50BCE /* HistoView.swift */; };
 		E32E8969B0BB67ACB04D9156 /* HistogramWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 862B29A73A32DB3049864768 /* HistogramWindow.swift */; };
@@ -2782,6 +2786,9 @@
 		831261C315854F9D94128D83 /* BrowserPreviewPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BrowserPreviewPane.swift"; sourceTree = "<group>"; };
 		B44E40461C5A446782C13BC1 /* ViewerPresentationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerPresentationState.swift"; sourceTree = "<group>"; };
 		D182578298894327AE1E70D9 /* ViewerBrushROIs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerBrushROIs.swift"; sourceTree = "<group>"; };
+		08DA5341480342D99D979C3A /* ViewerStructureBrush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerStructureBrush.swift"; sourceTree = "<group>"; };
+		996FD2C28549481693BEBC66 /* ViewerBoneRemoval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerBoneRemoval.swift"; sourceTree = "<group>"; };
+		A8E60C708FAE4C0581BC2266 /* ViewerStructureTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerStructureTrace.swift"; sourceTree = "<group>"; };
 		526FACA681344B2981663A4B /* ViewerVolumeLengths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerVolumeLengths.swift"; sourceTree = "<group>"; };
 		FD6C9F3177284A8DB5E91ED0 /* ViewerROIVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerROIVolume.swift"; sourceTree = "<group>"; };
 		4E009409027545E6B722FA76 /* ViewerROIInterchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerROIInterchange.swift"; sourceTree = "<group>"; };
@@ -4661,6 +4668,7 @@
 		28192857233E5E3607469D3A /* MyNSTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyNSTextView.swift; sourceTree = "<group>"; };
 		0888A69F4A389BD78B061681 /* ROIWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ROIWindow.swift; sourceTree = "<group>"; };
 		DE2D2CB33D3E15054376A1A3 /* ROIManagerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ROIManagerController.swift; sourceTree = "<group>"; };
+		262A287F482D40F38D2C83A4 /* ROIGroupMeasurements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ROIGroupMeasurements.swift; sourceTree = "<group>"; };
 		2303D77981ABC9E5340F76C6 /* ROIDefaultsWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ROIDefaultsWindow.swift; sourceTree = "<group>"; };
 		22683B9D634320B36CC50BCE /* HistoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoView.swift; sourceTree = "<group>"; };
 		862B29A73A32DB3049864768 /* HistogramWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistogramWindow.swift; sourceTree = "<group>"; };
@@ -7282,6 +7290,7 @@
 				22683B9D634320B36CC50BCE /* HistoView.swift */,
 				2303D77981ABC9E5340F76C6 /* ROIDefaultsWindow.swift */,
 				DE2D2CB33D3E15054376A1A3 /* ROIManagerController.swift */,
+				262A287F482D40F38D2C83A4 /* ROIGroupMeasurements.swift */,
 				0888A69F4A389BD78B061681 /* ROIWindow.swift */,
 				AB80EBA30AF1F5B600E7E934 /* AYDicomPrint */,
 				BF952BA206C9C7F40063B562 /* Single Window */,
@@ -7489,6 +7498,9 @@
 				831261C315854F9D94128D83 /* BrowserPreviewPane.swift */,
 				B44E40461C5A446782C13BC1 /* ViewerPresentationState.swift */,
 				D182578298894327AE1E70D9 /* ViewerBrushROIs.swift */,
+				08DA5341480342D99D979C3A /* ViewerStructureBrush.swift */,
+				996FD2C28549481693BEBC66 /* ViewerBoneRemoval.swift */,
+				A8E60C708FAE4C0581BC2266 /* ViewerStructureTrace.swift */,
 				526FACA681344B2981663A4B /* ViewerVolumeLengths.swift */,
 				FD6C9F3177284A8DB5E91ED0 /* ViewerROIVolume.swift */,
 				4E009409027545E6B722FA76 /* ViewerROIInterchange.swift */,
@@ -10300,6 +10312,7 @@
 				CC5761E1CBC5672F07ED5D0D /* HistoView.swift in Sources */,
 				47C1ECF9320A0E4CCFCD402F /* ROIDefaultsWindow.swift in Sources */,
 				C1618FFC66CCA36B370279F6 /* ROIManagerController.swift in Sources */,
+				FC265B35AD5D4DC4B6F9182A /* ROIGroupMeasurements.swift in Sources */,
 				912FBBEB91418BB473202BA9 /* ROIWindow.swift in Sources */,
 				DD1EB901C5F64B4341044666 /* MyNSTextView.swift in Sources */,
 				F973A09196173211783A1C9B /* DarkBox.swift in Sources */,
@@ -10601,6 +10614,9 @@
 				47610AAC8CB84439BF14485E /* BrowserPreviewPane.swift in Sources */,
 				DD10B9CB52204AE489FDA6FC /* ViewerPresentationState.swift in Sources */,
 				1D9F4459B3C344908CECC211 /* ViewerBrushROIs.swift in Sources */,
+				8E5210AD3F4148448F400DF7 /* ViewerStructureBrush.swift in Sources */,
+				4F058B1699864DD4B16C722E /* ViewerBoneRemoval.swift in Sources */,
+				D96487C125A04632877F4E2A /* ViewerStructureTrace.swift in Sources */,
 				7685BA849A8144079EC4454C /* ViewerVolumeLengths.swift in Sources */,
 				171C7855F6C44C29AD27B7F7 /* ViewerROIVolume.swift in Sources */,
 				C736F28E120949DC9EA2319A /* ViewerROIInterchange.swift in Sources */,

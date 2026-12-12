@@ -1104,10 +1104,7 @@ extension DCMView {
                             // If we are not in the main thread (iChat), we want to be sure to keep our ROIs
                             if let r = list?.object(at: i) as? ROI {
                                 if resetData { r.recompute() }
-                                r.curView = self
-                                let pix = self.curDCM
-                                r.draw(self.horos_scaleValue, Float(Double(pix?.pwidth ?? 0) / 2.0), Float(Double(pix?.pheight ?? 0) / 2.0),
-                                          Float(pix?.pixelSpacingX ?? 0), Float(pix?.pixelSpacingY ?? 0))
+                                r.draw(self.horos_scaleValue, in: self, viewer: is2DViewer ? viewer : nil)
                             }
                             i -= 1
                         }

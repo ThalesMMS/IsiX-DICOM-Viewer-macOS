@@ -38,6 +38,8 @@ import IsiXPreferences
     /// The colour tables, opacity tables and convolution filters of the viewer.
     let colourTables: ViewerColourTables
 
+    lazy var structureMeasurements = ViewerStructureMeasurements()
+
     /// The study the window was opened with and the one it shows, which the
     /// frame of the window goes by (ViewerWindowBorder).
     var windowStudies = WindowStudies()

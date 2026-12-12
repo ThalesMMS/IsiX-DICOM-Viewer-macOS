@@ -61,9 +61,11 @@ public enum ViewInput {
         public static let cross: Int16 = 8
         public static let text: Int16 = 13
         public static let camera3D: Int16 = 18
+        public static let boneRemoval: Int16 = 21
         public static let windowLevelBlended: Int16 = 22
         public static let repulsor: Int16 = 23
         public static let roiSelector: Int16 = 25
+        public static let structureBrush: Int16 = 30
     }
 
     /// The modifier keys of an event, with NSEvent.ModifierFlags' raw values.
@@ -146,7 +148,7 @@ public enum ViewInput {
 
     /// The cursors DCMView shows.
     public enum Cursor: Sendable, Equatable {
-        case arrow, cross, openHand, rotate, zoom, contrast, stack, iBeam, crosshair, rotate3DCamera
+        case arrow, cross, openHand, rotate, zoom, contrast, stack, iBeam, crosshair, rotate3DCamera, boneRemoval
     }
 
     /// The cursor of a tool: a cross for the ROI tools, then each tool's own.
@@ -159,8 +161,9 @@ public enum ViewInput {
         case Tool.windowLevel: return .contrast
         case Tool.next: return .stack
         case Tool.text: return .iBeam
-        case Tool.rotate3D, Tool.cross, Tool.repulsor, Tool.roiSelector: return .crosshair
+        case Tool.rotate3D, Tool.cross, Tool.repulsor, Tool.roiSelector, Tool.structureBrush: return .crosshair
         case Tool.camera3D: return .rotate3DCamera
+        case Tool.boneRemoval: return .boneRemoval
         default: return .arrow
         }
     }

@@ -304,6 +304,7 @@ private let maxScreens = 10
         case Catalog.keyImages:
             control(NSLocalizedString("Key Images", comment: ""), toolTip: nil, view: viewer.horos_keyImages)
         case Catalog.tools:
+            installBoneRemoval(in: viewer)
             newItem.label = NSLocalizedString("Mouse button function", comment: "")
             newItem.paletteLabel = NSLocalizedString("Mouse button function", comment: "")
             newItem.toolTip = NSLocalizedString("Change the mouse button function", comment: "")
@@ -611,6 +612,16 @@ private let maxScreens = 10
 
     // MARK: - The Tools item
 
+    /// Extend the existing palette, including in saved toolbars. Keep the
+    /// ROI cell last so its pull-down stays attached to it in every language.
+    private func installBoneRemoval(in viewer: ViewerController) {
+        guard let matrix = viewer.horos_toolsMatrix, let image = NSImage(named: "bonesRemoval") else { return }
+        ToolPaletteCell.insertBeforeROI(in: matrix, tag: Int(ToolMode.tBonesRemoval.rawValue), image: image,
+            title: NSLocalizedString("Remove Bone", comment: "Planar CT tool"),
+            help: NSLocalizedString("Click a bone to remove the connected region in this CT volume. Undo with ⌘Z.", comment: "Planar CT tool"))
+        ViewerBoneRemoval.updateButton(in: viewer)
+    }
+
     /// The radios name only the button: the item's label already says they
     /// are mouse buttons, and "Button" three times took the room the radios
     /// need to sit centred under the palette. The titles come from the
@@ -652,7 +663,7 @@ private let maxScreens = 10
     static func isROIPaletteTool(_ tool: ToolMode) -> Bool {
         switch tool {
         case .tMesure, .tAngle, .tROI, .tOval, .tText, .tArrow, .tOPolygon, .tCPolygon, .tPencil, .t2DPoint,
-             .tPlain, .tRepulsor, .tROISelector, .tDynAngle, .tAxis, .tTAGT:
+             .tPlain, .tStructureBrush, .tRepulsor, .tROISelector, .tDynAngle, .tAxis, .tTAGT:
             return true
         default:
             return false
@@ -694,6 +705,7 @@ private let maxScreens = 10
         }
 
         let toolMode = ToolMode(rawValue: Int16(truncatingIfNeeded: tag))!
+        if toolMode == .tStructureBrush && !ViewerStructureCommand.canUseBrush(in: viewer) { return }
         if Self.isROIPaletteTool(toolMode) {
             viewer.setROIToolTag(toolMode)
         } else {
@@ -728,6 +740,7 @@ private let maxScreens = 10
         let tag = Int(objcIntValue(note?.userInfo?["toolIndex"]))
         guard tag >= 0 else { return }
         let tool = ToolMode(rawValue: Int16(truncatingIfNeeded: tag))!
+        if tool == .tStructureBrush && !ViewerStructureCommand.canUseBrush(in: viewer) { return }
 
         viewer.horos_imageView?.currentToolMiddle = tool
 
@@ -741,8 +754,9 @@ private let maxScreens = 10
         // The right button opens the contextual menu when it is released, so it
         // cannot finish a ROI; the left and middle buttons can.
         let drawsROIs = button != Self.rightButtonTag
-        viewer.horos_toolsMatrix?.cell(atRow: 0, column: 5)?.isEnabled = drawsROIs
+        viewer.horos_toolsMatrix?.cells.last?.isEnabled = drawsROIs
         viewer.horos_popupRoi?.isEnabled = drawsROIs
+        ViewerBoneRemoval.updateButton(in: viewer)
 
         switch button {
         case Self.rightButtonTag:
@@ -767,6 +781,11 @@ private let maxScreens = 10
             ctag = Int32(truncatingIfNeeded: objcTag(sender))
         }
 
+        // Pixel editing belongs to the window where the tool was chosen.
+        if ctag == Int32(ToolMode.tBonesRemoval.rawValue) {
+            _ = ViewerBoneRemoval.select(in: viewer)
+            return
+        }
         let name: Notification.Name
         switch objcTag(viewer.horos_buttonToolMatrix?.selectedCell()) {
         case Self.leftButtonTag: name = .OsirixDefaultToolModified

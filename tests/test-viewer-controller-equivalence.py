@@ -132,6 +132,17 @@ final class ViewerRegistry: @unchecked Sendable {
     static func viewerIsReleased(_ viewer: ObjectIdentifier) {}
 }
 
+@MainActor enum ViewerStructureCommand {
+    static func installBrush(in viewer: ViewerController) {}
+}
+
+// This harness exercises the viewer lifecycle without CT tools or ROI drawing.
+@MainActor enum ViewerBoneRemoval {
+    static func updateButton(in viewer: ViewerController) {}
+}
+
+@MainActor final class ViewerStructureMeasurements {}
+
 // The fusion's part for a viewer that goes (ViewerFusion.swift), tested there
 // too: the freed viewer ends its fusion, which the record shows.
 @MainActor final class ViewerFusion {

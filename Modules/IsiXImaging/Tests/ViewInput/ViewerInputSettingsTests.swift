@@ -80,12 +80,9 @@ import IsiXPreferences
         #expect(map.command(forTyped: "dbl-click + alt") == .sync3DPosition)
         #expect(map.command(forTyped: "dbl-click + cmd") == .setKeyImage)
         // Every factory action is a command of a 2D view or one it leaves alone.
-        for action in map.actions.values {
-            if let command = ViewerKeyCommand.HotKey(action: action) {
-                #expect(command != .tool(action: 29))
-            } else {
-                #expect([29, 30, 31, 32].contains(action))
-            }
+        #expect(map.command(forTyped: "x") == .tool(action: 29))
+        for action in map.actions.values where ViewerKeyCommand.HotKey(action: action) == nil {
+            #expect([30, 31, 32].contains(action))
         }
     }
 
@@ -110,10 +107,10 @@ import IsiXPreferences
         #expect(ViewerKeyCommand.HotKey(action: 0) == .defaultWindowLevel)
         #expect(ViewerKeyCommand.HotKey(action: 11) == .flipVertical)
         #expect(ViewerKeyCommand.HotKey(action: 12) == .flipHorizontal)
-        for action: Int32 in Array(13...28) + [33, 34, 40] {
+        for action: Int32 in Array(13...29) + [33, 34, 40] {
             #expect(ViewerKeyCommand.HotKey(action: action) == .tool(action: action))
         }
-        for action: Int32 in 29...32 { #expect(ViewerKeyCommand.HotKey(action: action) == nil) }
+        for action: Int32 in 30...32 { #expect(ViewerKeyCommand.HotKey(action: action) == nil) }
         #expect(ViewerKeyCommand.HotKey(action: 35) == .status(0))
         #expect(ViewerKeyCommand.HotKey(action: 39) == .status(4))
         #expect(ViewerKeyCommand.HotKey(action: 41) == .opacityPreset(1))

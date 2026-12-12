@@ -1156,7 +1156,7 @@ struct ViewerROIPixelFill: @unchecked Sendable {
     /// Shows `tool` in the palette's last cell and selects that cell, without
     /// choosing the tool for a mouse button.
     static func show(_ tool: ToolMode, in viewer: ViewerController) {
-        let cell = viewer.horos_toolsMatrix?.cell(atRow: 0, column: 5)
+        let cell = viewer.horos_toolsMatrix?.cells.last
         cell?.tag = Int(tool.rawValue)
         // The image is computed before the message, as Objective-C evaluated
         // the argument even for a nil cell.
@@ -1164,7 +1164,7 @@ struct ViewerROIPixelFill: @unchecked Sendable {
         cell?.image = image
         cell?.image?.size = ToolsMenuIconSize
 
-        viewer.horos_toolsMatrix?.selectCell(atRow: 0, column: 5)
+        viewer.horos_toolsMatrix?.selectCell(withTag: Int(tool.rawValue))
     }
 
     /// Shows `tool` in the palette and makes it the default tool.

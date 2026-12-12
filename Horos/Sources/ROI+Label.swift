@@ -635,6 +635,13 @@ extension ROI {
         if _textNameOnly {
             // The name alone: no statistics, so nothing is computed.
             _textualBoxLine2 = nil; _textualBoxLine3 = nil; _textualBoxLine4 = nil; _textualBoxLine5 = nil; _textualBoxLine6 = nil
+        } else if structureLink != nil && !_displayCalciumScoring {
+            if !ROI.settings.textNameOnly, let measurements = structureMeasurements {
+                _textualBoxLine2 = measurements.volumeText as NSString?
+                if let dimensions = measurements.dimensionsText {
+                    _textualBoxLine3 = (dimensions + " mm") as NSString
+                }
+            }
         } else if !ROI.settings.textNameOnly {
             if rtotal == -1 { computeStatistics(of: viewImage) }
             let area = plainArea()

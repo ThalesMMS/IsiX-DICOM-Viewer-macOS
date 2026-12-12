@@ -49,6 +49,24 @@ import IsiXPreferences
 // preferences through their typed keys; which tool an event uses and which
 // cursor a tool shows are IsiXImaging's ViewInput rules.
 
+private extension ViewInput.Cursor {
+    @MainActor var appKitCursor: NSCursor {
+        switch self {
+        case .cross: NSCursor.crossCursor()
+        case .openHand: NSCursor.openHand
+        case .rotate: NSCursor.rotateCursor()
+        case .zoom: NSCursor.zoomCursor()
+        case .contrast: NSCursor.contrastCursor()
+        case .stack: NSCursor.stackCursor()
+        case .iBeam: NSCursor.iBeam
+        case .crosshair: NSCursor.crosshair
+        case .rotate3DCamera: NSCursor.rotate3DCameraCursor()
+        case .boneRemoval: NSCursor.bonesRemovalCursor()
+        case .arrow: NSCursor.arrow
+        }
+    }
+}
+
 extension DCMView {
 
     // MARK: - Tools
@@ -58,13 +76,15 @@ extension DCMView {
     /// and a double-click with the zoom or rotate tool resets the zoom or
     /// turns the image.
     public func horosSetCurrentTool(_ i: ToolMode) {
+        if horos_currentTool == .tBonesRemoval && i != .tBonesRemoval { ViewerBoneRemoval.cancel(in: window) }
         if i != self.horos_currentTool { self.cancelLengthPlacement() }
         var keepROITool = (i == .tROISelector || i == .tRepulsor || self.horos_currentTool == .tROISelector || self.horos_currentTool == .tRepulsor)
 
         keepROITool = keepROITool || self.roiTool(self.horos_currentTool) || self.roiTool(i)
         self.horos_currentTool = i
 
-        if self.is2DViewer() {
+        // A volume edit is armed explicitly in this window only.
+        if self.is2DViewer(), i != .tBonesRemoval {
             PreferencesSource.process.preferences.set(Int(self.horos_currentTool.rawValue), for: ViewerPreferences.defaultLeftTool)
         }
 
@@ -195,20 +215,7 @@ extension DCMView {
 
     @objc(setCursorForView:)
     public dynamic func setCursorForView(_ tool: ToolMode) {
-        let c: NSCursor
-        switch ViewInput.cursor(for: tool.rawValue, drawsROIs: self.roiTool(tool)) {
-        case .cross: c = NSCursor.crossCursor()
-        case .openHand: c = NSCursor.openHand
-        case .rotate: c = NSCursor.rotateCursor()
-        case .zoom: c = NSCursor.zoomCursor()
-        case .contrast: c = NSCursor.contrastCursor()
-        case .stack: c = NSCursor.stackCursor()
-        case .iBeam: c = NSCursor.iBeam
-        case .crosshair: c = NSCursor.crosshair
-        case .rotate3DCamera: c = NSCursor.rotate3DCameraCursor()
-        case .arrow: c = NSCursor.arrow
-        }
-
+        let c = ViewInput.cursor(for: tool.rawValue, drawsROIs: self.roiTool(tool)).appKitCursor
         if c !== self.horos_cursor {
             self.horos_cursor = c
         }

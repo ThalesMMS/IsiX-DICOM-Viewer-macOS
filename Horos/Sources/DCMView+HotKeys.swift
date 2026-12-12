@@ -129,6 +129,10 @@ extension DCMView {
             // mouse functions
         case .tool(let toolAction):
             let tool = ViewerController.getToolEquivalent(toHotKey: toolAction).rawValue
+            if tool == ToolMode.tBonesRemoval.rawValue {
+                guard is2DViewer(), let viewer = windowController as? ViewerController else { return false }
+                return ViewerBoneRemoval.select(in: viewer)
+            }
             if tool >= 0 {
                 NotificationCenter.default.post(name: .OsirixDefaultToolModified, object: nil, userInfo: ["toolIndex": NSNumber(value: Int32(tool))])
             }

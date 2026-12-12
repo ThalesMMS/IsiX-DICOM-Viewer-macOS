@@ -69,6 +69,8 @@ import Testing
         #expect(ViewInput.cursor(for: T.cross, drawsROIs: false) == .crosshair)
         #expect(ViewInput.cursor(for: T.repulsor, drawsROIs: false) == .crosshair)
         #expect(ViewInput.cursor(for: T.roiSelector, drawsROIs: false) == .crosshair)
+        #expect(ViewInput.cursor(for: T.structureBrush, drawsROIs: false) == .crosshair)
+        #expect(ViewInput.cursor(for: T.boneRemoval, drawsROIs: false) == .boneRemoval)
         #expect(ViewInput.cursor(for: T.camera3D, drawsROIs: false) == .rotate3DCamera)
         #expect(ViewInput.cursor(for: T.windowLevelBlended, drawsROIs: false) == .arrow)
     }

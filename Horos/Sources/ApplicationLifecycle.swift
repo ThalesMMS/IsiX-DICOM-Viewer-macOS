@@ -456,6 +456,7 @@ import IsiXStorage
     func didFinishLaunching() {
         ViewerController.installROIInterchangeMenuItems()
         ViewerLengthRatio.installMenuItem()
+        ViewerStructureCommand.installMenuItem()
         ViewerController.installRegistrationMenuItems()
         ViewerController.installSeriesListPlacementMenuItems()
         ViewerController.installRegisteredGIFMenuItems()

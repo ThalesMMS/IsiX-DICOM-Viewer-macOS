@@ -572,7 +572,7 @@
   "Horos/Sources/ROIDeletionSuccessor.swift": {"kvc": 3},
   "Horos/Sources/ROIEnhancement.swift": {"ns_collection": 8},
   "Horos/Sources/ROILabelPresentation.swift": {"force_cast": 1, "nonisolated_unsafe": 1, "ns_collection": 4},
-  "Horos/Sources/ROIManagerController.swift": {"background_start": 1, "force_cast": 1, "notification_post": 7, "ns_collection": 4},
+  "Horos/Sources/ROIManagerController.swift": {"force_cast": 1, "notification_post": 7, "ns_collection": 4},
   "Horos/Sources/ROISaveJob.swift": {"objc_exception": 1},
   "Horos/Sources/ROISeriesPropagation.swift": {"kvc": 2, "ns_collection": 10},
   "Horos/Sources/ROIVolume.swift": {"kvc": 17, "notification_post": 1, "ns_collection": 7},
@@ -787,7 +787,7 @@
  "hub_classes": {
   "AppController": 934,
   "BrowserController": 7034,
-  "DCMView": 9858,
+  "DCMView": 9854,
   "DicomDatabase": 1297,
   "ViewerController": 7333
  },

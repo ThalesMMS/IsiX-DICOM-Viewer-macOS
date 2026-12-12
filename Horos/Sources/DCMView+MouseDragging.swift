@@ -154,13 +154,14 @@ extension DCMView {
             self.horos_replayingLengthDrag = false
             Unmanaged.passUnretained(downEvent).release()
         }
-        if self.horos_curImage < 0 {
-            return
-        }
+        if self.horos_curImage < 0 { return }
 
         if self.shouldIgnoreHiddenCursorEvent(event) { return }
 
         if self.event(toPlugins: event) { return }
+
+        if horos_currentMouseEventTool == .tBonesRemoval { return }
+        if ViewerStructureBrush.track(in: self, event: event, finished: false) { return }
 
         self.deleteLens()
 

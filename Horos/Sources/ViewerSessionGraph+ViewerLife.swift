@@ -106,6 +106,7 @@ extension ViewerSessionGraph {
         viewer.horos_displayOnlyKeyImages = false
 
         viewer.horos_imageView?.drawing = true
+        ViewerBoneRemoval.updateButton(in: viewer)
 
         viewer.setSyncButtonBehavior(viewer)
         // A new viewer of a study already shown keeps the series lock of the
@@ -261,6 +262,7 @@ extension ViewerSessionGraph {
         }
 
         if let popupRoi = viewer.horos_popupRoi {
+            ViewerStructureCommand.installBrush(in: viewer)
             for i in 0..<popupRoi.numberOfItems {
                 guard let item = popupRoi.item(at: i), item.image == nil else { continue }
                 item.image = viewer.image(forROI: ToolMode(rawValue: Int16(truncatingIfNeeded: item.tag))!)
@@ -413,6 +415,7 @@ extension ViewerSessionGraph {
         guard let viewer, let window = viewer.window, window.isEqual(view?.window) else { return }
 
         viewer.horos_imageView = view
+        ViewerBoneRemoval.updateButton(in: viewer)
 
         if (view?.columns ?? 0) != 1 || (view?.rows ?? 0) != 1 {
             view?.updateTilingViews()

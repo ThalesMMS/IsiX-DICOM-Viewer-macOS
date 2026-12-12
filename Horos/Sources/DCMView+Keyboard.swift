@@ -115,8 +115,8 @@ extension DCMView {
         } else if (c == 13 || c == 3 || c == 32) && self.is2DViewer() == true { // Return - Enter - Space
             wc?.inputPlayStop(wc?.inputFindPlayStopButton())
         } else if c == 27 { // Escape
-            // Full screen is left first; otherwise Escape removes the patient crosshair.
             if self.is2DViewer() == true {
+                if ViewerBoneRemoval.cancel(in: window) || ViewerStructureTrace.cancel(in: window) { return }
                 if wc?.inputFullScreenON() == true {
                     wc?.inputOffFullScreen()
                 } else {

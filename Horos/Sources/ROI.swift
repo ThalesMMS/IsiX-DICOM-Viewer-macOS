@@ -41,6 +41,7 @@ import Cocoa
 import IsiXImaging
 import IsiXPreferences
 import IsiXROI
+import IsiXSegmentation
 
 /// Region of Interest on a 2D image: a length (tMesure), a rectangle (tROI),
 /// an oval, an open or closed polygon, an angle, a text, an arrow, a pencil
@@ -265,6 +266,11 @@ public class ROI: NSObject, NSCoding {
     /// place of the tie to a ratio, and read from the tie of a ROI that has
     /// one (ROIPersistentIdentifier); a copy of the ROI does not take it.
     final var persistentID: UUID?
+
+    final var structureLink: ROIStructureLink?
+    /// Supplied for the current planar draw only. Measurements are derived
+    /// from the live masks, never restored from an earlier label.
+    final var structureMeasurements: ROIGroupMeasurements?
 
     // MARK: Notifications
 
@@ -629,6 +635,21 @@ public class ROI: NSObject, NSCoding {
             if layerColor == nil { valid = false }
         }
         _displayTextualData = record.displayTextualData
+        if _type == .tPlain {
+            if let link = ROIStructureLink.read(record.link as String?) {
+                structureLink = link.structure
+                persistentID = link.identifier
+            } else if ratioLink == .none, record.link == nil || persistentID != nil,
+                      abs(_opacity - 0.48) < 0.0001, let name = _name as String?,
+                      let link = ROIStructureLink.legacy(name: name, opacity: _opacity,
+                          format: NSLocalizedString("Structure %ld", comment: "Name of a new set of brush ROIs"),
+                          anatomy: CTStructureTrace.Result.localizedAnatomy) {
+                // Older automatic masks often already have an individual
+                // plugin identifier. Keep it alongside the new group link.
+                structureLink = link
+                _displayTextualData = true
+            }
+        }
         canResizeLayer = record.canResizeLayer
         _selectable = record.selectable
         _locked = record.locked
@@ -694,6 +715,9 @@ public class ROI: NSObject, NSCoding {
         // A ROI without a tie writes its identifier, when it has one, where the tie goes.
         if ratioLink == .none, let persistentID {
             record.link = ROIPersistentIdentifier.archived(link: .none, identifier: persistentID) as NSString
+        }
+        if _type == .tPlain, let structureLink {
+            record.link = structureLink.archived(identifier: persistentID) as NSString
         }
         if _type == .tLayerROI {
             if layerImageJPEG == nil { generateEncodedLayerImage() }
@@ -801,6 +825,7 @@ public class ROI: NSObject, NSCoding {
         c._displayCalciumScoring = _displayCalciumScoring
         c._groupID = _groupID
         c.ratioLink = ratioLink
+        c.structureLink = structureLink
         if c._type == .tLayerROI {
             c.layerImageJPEG = layerJPEG
             c._layerImage = layerImage

@@ -179,6 +179,9 @@ extension ROI {
 
         case .tPlain:
             drawBrush(scaleValue, offsetx, offsety, highlightIfSelected, bsf, interpolate)
+            if structureLink?.showsAxes == true, let diameters = structureMeasurements?.diameters, let image = viewImage {
+                drawStructureAxes(diameters, image: image, scale: scaleValue, x: offsetx, y: offsety, backing: bsf)
+            }
             ROIGL.lineWidth(1.0 * bsf)
             ROIGL.color3f(1.0, 1.0, 1.0)
             if labelled() { labelBrush() }
@@ -388,6 +391,38 @@ extension ROI {
             ROIGL.vertex3f(screenXDr, screenYUpL, 0)
             ROIGL.vertex3f(screenXUpL, screenYDr, 0)
             ROIGL.vertex3f(screenXDr, screenYDr, 0)
+            ROIGL.end()
+        }
+    }
+
+    /// Project the measured axes through the same image transform as the
+    /// brush. Their ends are display marks, never editable length ROIs.
+    private func drawStructureAxes(_ dimensions: ROIVolumeDiameters, image: DCMPix,
+                                   scale: Float, x: Float, y: Float, backing: Float) {
+        guard image.isOriginDefined, image.pixelSpacingX > 0, image.pixelSpacingY > 0 else { return }
+        var o = [Double](repeating: 0, count: 9)
+        image.orientationDouble(&o)
+        let plane = ROISlicePlane(origin: SIMD3(image.originX, image.originY, image.originZ),
+            rowDirection: SIMD3(o[0], o[1], o[2]), columnDirection: SIMD3(o[3], o[4], o[5]),
+            columnSpacing: image.pixelSpacingX, rowSpacing: image.pixelSpacingY)
+        let axes = [dimensions.major, dimensions.width, dimensions.depth].map { $0.projected(on: plane) }
+        func vertices() {
+            for axis in axes {
+                ROIGL.vertex2f((Float(axis.start.x) - x) * scale, (Float(axis.start.y) - y) * scale)
+                ROIGL.vertex2f((Float(axis.end.x) - x) * scale, (Float(axis.end.y) - y) * scale)
+            }
+        }
+        // A dark edge preserves contrast over both cortex and soft tissue.
+        // The markers also show an axis that projects to a single point.
+        for edge in [true, false] {
+            if edge { ROIGL.color4f(0, 0, 0, 0.8) } else { ROIGL.color4f(1, 1, 1, 0.95) }
+            ROIGL.lineWidth((edge ? 2.6 : 1.2) * backing)
+            ROIGL.begin(ROIGL.lines)
+            vertices()
+            ROIGL.end()
+            ROIGL.pointSize((edge ? 5.5 : 3.5) * backing)
+            ROIGL.begin(ROIGL.points)
+            vertices()
             ROIGL.end()
         }
     }

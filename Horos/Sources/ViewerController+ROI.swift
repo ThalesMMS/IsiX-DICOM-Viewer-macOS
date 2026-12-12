@@ -769,7 +769,7 @@ public extension ViewerController {
             .tPlain: "Brush", .tRepulsor: "Repulsor", .tROISelector: "ROISelector", .tAxis: "Axis",
             .tDynAngle: "DynamicAngle", .tTAGT: "PerpendicularLines",
         ]
-        return names[i].flatMap { NSImage(named: $0) }
+        return i == .tStructureBrush ? ViewerStructureCommand.brushIcon : names[i].flatMap { NSImage(named: $0) }
     }
 
     /// Shows the ROI manager window, or opens one.

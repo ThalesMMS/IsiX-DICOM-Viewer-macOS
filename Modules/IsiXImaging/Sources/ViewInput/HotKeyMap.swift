@@ -92,11 +92,11 @@ extension ViewerKeyCommand {
         static let resliceAxialAction: Int32 = 53
         static let resliceSagittalAction: Int32 = 55
         /// The tools a 2D view's hot keys choose: the window level to the plain
-        /// brush, the repulsor, the selector and the orthogonal MPR's cross.
-        static let toolActions: Set<Int32> = Set(13...28).union([33, 34, orthoMPRCrossAction])
+        /// brush, bone removal, the repulsor, the selector and the orthogonal MPR's cross.
+        static let toolActions: Set<Int32> = Set(13...29).union([33, 34, orthoMPRCrossAction])
 
         /// The command of a hot key action; nil for an action a 2D view does
-        /// not run (the bone removal, the 3D rotation, camera and scissors).
+        /// not run (the 3D rotation, camera and scissors).
         public init?(action: Int32) {
             switch action {
             case Self.defaultWindowLevelAction: self = .defaultWindowLevel

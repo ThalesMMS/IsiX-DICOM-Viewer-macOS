@@ -51,8 +51,8 @@ else:
         declared.append((value, m.group(1)))
         value += 1
 
-if len(declared) != 30:
-    failures.append('expected 30 tool modes in DCMView.h, parsed %d' % len(declared))
+if len(declared) != 31:
+    failures.append('expected 31 tool modes in DCMView.h, parsed %d' % len(declared))
 
 # ------------------------------------------------------------- the table
 
@@ -114,6 +114,11 @@ for row in table:
 acting = sorted(row['name'] for row in table if row['acts'])
 if acting != ['tROISelector', 'tRepulsor']:
     failures.append('the tools that act on ROIs without drawing changed: %s' % acting)
+
+prompts = [(row['value'], row['name']) for row in table
+           if row['role'] == 'segmentation' and not row['selects']]
+if prompts != [(30, 'tStructureBrush')]:
+    failures.append('the automatic brush must not select or edit existing ROIs')
 
 # ------------------------------------------------- what the shipped code does
 

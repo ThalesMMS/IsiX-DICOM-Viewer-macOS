@@ -40,6 +40,7 @@
 import AppKit
 import IsiXVolumeRendering
 import IsiXPreferences
+import IsiXSegmentation
 
 // The clicks and drags of VRView: the press of each tool (measurements, the
 // scissors, window and level, the camera's turns, pans and zooms, the 3D
@@ -566,13 +567,13 @@ extension VRView {
 
                 // Dilatation
                 let roiObjects = roiList.compactMap { $0["roi"] }
-                viewer?.applyMorphology(roiObjects, action: "dilate", radius: 10, sendNotification: false)
-                viewer?.applyMorphology(roiObjects, action: "erode", radius: 6, sendNotification: false)
+                viewer?.applyMorphology(roiObjects, action: "dilate", radius: CTBoneRemoval.dilation, sendNotification: false)
+                viewer?.applyMorphology(roiObjects, action: "erode", radius: CTBoneRemoval.erosion, sendNotification: false)
 
                 let addition = false
 
                 // Bone Removal
-                let nsnewValue = NSNumber(value: Float(-1000))
+                let nsnewValue = NSNumber(value: CTBoneRemoval.air)
                 let nsminValue = NSNumber(value: -Float.greatestFiniteMagnitude)
                 let nsmaxValue = NSNumber(value: Float.greatestFiniteMagnitude)
                 let nsoutside = NSNumber(value: false)

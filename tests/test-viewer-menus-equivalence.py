@@ -1227,7 +1227,8 @@ static void Contextual(void) {
     Record(@"== ROI menus");
     ROI *line = MakeROI(@"line", tMesure, 2, NO), *point = MakeROI(@"point", t2DPoint, 1, NO), *oval = MakeROI(@"oval", tOval, 4, NO),
         *locked = MakeROI(@"locked", tMesure, 2, YES), *shortLine = MakeROI(@"shortLine", tMesure, 1, NO);
-    for (ROI *roi in @[line, point, oval, locked, shortLine]) {
+    ROI *rectangle = MakeROI(@"rectangle", tROI, 4, NO), *manualBrush = MakeROI(@"manualBrush", tPlain, 0, NO);
+    for (ROI *roi in @[line, point, oval, rectangle, manualBrush, locked, shortLine]) {
         Record([NSString stringWithFormat: @"menu of %@", Name(roi)]);
         Dump([v contextualMenuForROI: roi], @"  ");
     }
@@ -1431,6 +1432,12 @@ def untie(lines):
 # study commands object of the main menu, which this harness does not have.
 # tests/test-roi-length-ratio.py runs the command itself.
 RATIO_TITLE = 'Ratio of Two Lengths'
+TRACE_ITEM = '''
+// Only the tool picker needs to check whether automatic segmentation is available.
+@MainActor enum ViewerStructureCommand {
+    static func canUseBrush(in viewer: ViewerController) -> Bool { false }
+}
+'''
 RATIO_ITEM = '''
 @MainActor enum ViewerLengthRatio {
     static func menuItem() -> NSMenuItem {
@@ -1676,7 +1683,7 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-menus-') as tmp:
         # The shared database a file is a row of, once the menu asks RemoteDicomDatabase for it.
         remote = read(args.current, 'Horos/Sources/RemoteDicomDatabase.swift').decode('utf-8')
         row = re.search(r'\n    static func database\(of object: NSManagedObject\?\).*?\n    }\n', remote, re.S)
-        (swift / 'Helpers.swift').write_text('import AppKit\n' + sender + RATIO_ITEM
+        (swift / 'Helpers.swift').write_text('import AppKit\n' + sender + RATIO_ITEM + TRACE_ITEM
                                              + ('\nextension RemoteDicomDatabase {' + row.group(0) + '}\n' if row else ''))
         sources.append(str(swift / 'Helpers.swift'))
         window_level = read(args.current, WINDOW_LEVEL)

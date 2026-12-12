@@ -188,6 +188,7 @@ public extension ViewerController {
 
         viewer.horos_activatedFusion?.state = m == 0 ? .off : .on
         viewer.horos_sliderFusion?.isEnabled = m != 0
+        ViewerBoneRemoval.updateButton(in: viewer)
 
         viewer.horos_reapplyWindow()
 

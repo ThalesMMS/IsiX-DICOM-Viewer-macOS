@@ -115,6 +115,9 @@ enum ViewerVolumeData {
     static func volumeChanged(_ note: Notification?, viewer: ViewerController) {
         let changed = note?.object as AnyObject?
         guard changed === viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex)) else { return }
+        if note?.userInfo?[VRController.horosReadFromFilesKey] != nil {
+            ViewerUndoQueue.discardPixels(in: viewer)
+        }
 
         var wl: Float = 0, ww: Float = 0
         viewer.horos_imageView?.getWLWW(&wl, &ww)

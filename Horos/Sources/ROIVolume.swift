@@ -144,6 +144,19 @@ final class ROIVolume: NSObject {
         }
 
         if let first = roiList.firstObject as? ROI {
+            // Keep the identity of a uniformly coloured brush stack when
+            // several structures are displayed together for the first time.
+            if first.type == .tPlain, roiList.count > 1, let tint = first.nsColor,
+               roiList.allSatisfy({ ($0 as? ROI)?.nsColor == tint && ($0 as? ROI)?.type == .tPlain }) {
+                redValue = Float(tint.redComponent)
+                greenValue = Float(tint.greenComponent)
+                blueValue = Float(tint.blueComponent)
+                colorValue = currentColour()
+                propertiesValue["color"] = colorValue
+                propertiesValue["red"] = redValue
+                propertiesValue["green"] = greenValue
+                propertiesValue["blue"] = blueValue
+            }
             nameValue = (first.name ?? "") as NSString
             propertiesValue.setValue(nameValue, forKey: "name")
             propertiesValue.setValue(NSNumber(value: volumeValue), forKey: "volume")

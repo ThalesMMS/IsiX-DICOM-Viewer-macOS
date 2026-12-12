@@ -129,6 +129,40 @@ import Testing
         #expect(Identifier.identifier(archived: tied.link) == id && ROIRatioLink(archived: tied.link) == .measure(id.uuidString))
     }
 
+    @Test func automaticBrushLink() throws {
+        var link = ROIStructureLink()
+        #expect(!link.showsAxes)
+        let group = link.group(named: "A")
+        #expect(group != link.group(named: "B"))
+        #expect(group != ROIStructureLink().group(named: "A"))
+        #expect(ROIStructureLink.read(link.archived(identifier: nil))?.structure == link)
+        link.showsAxes = true
+        #expect(link.group(named: "A") == group)
+        let identifier = UUID()
+        let saved = roundTrip(link: link.archived(identifier: identifier))
+        #expect(saved.inStep)
+        let restored = try #require(ROIStructureLink.read(saved.link))
+        #expect(restored.structure == link)
+        #expect(restored.identifier == identifier)
+        #expect(ROIRatioLink(archived: saved.link) == .none)
+        let text = try #require(saved.link)
+        #expect(ROIStructureLink.read(text + "invalid") == nil)
+        #expect(ROIStructureLink.read(ROIPersistentIdentifier.archived(link: .none, identifier: identifier)) == nil)
+    }
+
+    @Test func onlyOriginalAutomaticMaskStyleIsMigrated() throws {
+        func link(_ name: String, _ opacity: Float = 0.48) -> ROIStructureLink? {
+            ROIStructureLink.legacy(name: name, opacity: opacity, format: "Structure %ld", anatomy: ["Spleen"])
+        }
+        let first = try #require(link("Structure 1 · Spleen"))
+        #expect(!first.showsAxes)
+        #expect(first == link("Structure 1 · Spleen"))
+        #expect(first.id != link("Structure 2 · Spleen")?.id)
+        #expect(link("Structure 1 · Spleen", 0.5) == nil)
+        #expect(link("Structure 1 · Manual") == nil)
+        #expect(link("Mask 1 · Spleen") == nil)
+    }
+
     // MARK: The ROIs of a viewer by identifier
 
     @Test func aROIKeepsTheIdentifierItHoldsOrTakesANewOne() {

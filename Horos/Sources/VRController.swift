@@ -40,6 +40,7 @@
 
 import Cocoa
 import IsiXPreferences
+import IsiXSegmentation
 
 /// Window Controller for VR and MIP: the volume rendering window, its
 /// toolbar, its panels (shading, 16-bit CLUT editor, 3D presets) and the 3D
@@ -344,8 +345,8 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
         free(testPtr)
 
         // The bone removal starts from its own value and interval in every new window.
-        preferences.set(Float(1125), for: VolumeRenderingPreferences.vrGrowingRegionValue)
-        preferences.set(Float(1750), for: VolumeRenderingPreferences.vrGrowingRegionInterval)
+        preferences.set(CTBoneRemoval.center, for: VolumeRenderingPreferences.vrGrowingRegionValue)
+        preferences.set(CTBoneRemoval.interval, for: VolumeRenderingPreferences.vrGrowingRegionInterval)
 
         var sliceThickness = abs(firstObject.sliceInterval)
         if sliceThickness == 0 {

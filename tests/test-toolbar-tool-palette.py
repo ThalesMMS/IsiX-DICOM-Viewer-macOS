@@ -178,6 +178,36 @@ NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object
 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
 check(ToolPaletteCell.drawsFramedSegments, "back to the frames")
 
+// The planar volume tool is inserted before the ROI cell, even when the
+// toolbar is rebuilt. Read the actual icon and check the drawn segment.
+let bone = NSImage(contentsOfFile: CommandLine.arguments[1])!
+let roiCell = tools.cells.last!
+tools.selectCell(withTag: roiCell.tag)
+for _ in 0..<2 {
+    ToolPaletteCell.insertBeforeROI(in: tools, tag: 21, image: bone, title: "Remove Bone", help: "Remove Bone")
+    ToolbarPolicy.prepare(toolsItem)
+}
+check(tools.numberOfColumns == 4 && tools.cells.last === roiCell && tools.selectedCell() === roiCell,
+      "adding the bone tool preserves the selected ROI and the last column")
+let inserted = tools.cell(atRow: 0, column: 2)!
+check(inserted.tag == 21 && inserted is ToolPaletteCell && inserted.image?.isTemplate == true,
+      "the bone tool has template artwork in its own segment")
+check(tools.bounds.width == 122 && tools.toolTip(for: inserted) == "Remove Bone",
+      "the palette grows one step and the tool has its own help")
+tools.selectCell(withTag: 21)
+for name in [NSAppearance.Name.aqua, .darkAqua] {
+    tools.appearance = NSAppearance(named: name)!
+    tools.appearance!.performAsCurrentDrawingAppearance {
+        let rep = render()
+        let frame = tools.cellFrame(atRow: 0, column: 2)
+        let background = pixel(rep, frame.minX + 3, 3)
+        let ink = (5...27).flatMap { y in (5...26).map { x in
+            distance(pixel(rep, frame.minX + CGFloat(x), CGFloat(y)), background)
+        } }.filter { $0 > 0.35 }
+        check(ink.count > 12, "the bone icon is visible on the selected background in \(name.rawValue)")
+    }
+}
+
 print("PASS: tool palettes drawn as segments, or as AppKit's circle when chosen")
 }
 '''
@@ -191,6 +221,6 @@ with tempfile.TemporaryDirectory(prefix='horos-tool-palette-') as folder:
         '-framework', 'AppKit',
         '-o', str(folder / 'test'),
     ], check=True)
-    subprocess.run([str(folder / 'test')], check=True)
+    subprocess.run([str(folder / 'test'), str(root / 'Horos/Resources/Icons/bonesRemoval.pdf')], check=True)
 
 print('PASS: Mouse button function palettes draw as framed segments')

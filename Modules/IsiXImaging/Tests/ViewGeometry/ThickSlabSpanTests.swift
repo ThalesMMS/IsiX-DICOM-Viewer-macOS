@@ -13,6 +13,21 @@ import Testing
 @testable import IsiXImaging
 
 @Suite struct ThickSlabSpanTests {
+    @Test func pickProjectedVoxel() {
+        let values: [Float] = [10, 820, 130, 820, 50]
+        func pick(_ mode: Int, towardsStart: Bool = false) -> Int? {
+            let span = ThickSlabSpan(images: 5, at: 2, of: 5, towardsStart: towardsStart)
+            return ThickSlabReduction.sourceVoxel(in: span.ordered, mode: mode) { values[$0] }?.slice
+        }
+        #expect(pick(ThickSlabReduction.maximum) == 1)
+        #expect(pick(ThickSlabReduction.maximum, towardsStart: true) == 3)
+        #expect(pick(ThickSlabReduction.minimum, towardsStart: true) == 0)
+        #expect(pick(ThickSlabReduction.mean) == nil)
+        #expect(pick(4) == nil)
+        #expect(ThickSlabReduction.sourceVoxel(in: [2], mode: 0) { values[$0] }?.slice == 2)
+        #expect(ThickSlabReduction.sourceVoxel(in: [1, 2], mode: 2) { $0 == 1 ? 420 : nil } == nil)
+    }
+
     private func span(_ images: Int, at current: Int, of count: Int, towardsStart: Bool = false) -> ClosedRange<Int> {
         ThickSlabSpan(images: images, at: current, of: count, towardsStart: towardsStart).indices
     }

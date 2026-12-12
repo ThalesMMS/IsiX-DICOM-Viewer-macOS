@@ -48,6 +48,20 @@ public enum ThickSlabReduction {
     /// The modes of a slab, as DCMPix numbers them.
     public static let mean = 1, maximum = 2, minimum = 3
 
+    /// A click on a projected pixel belongs to the plane that supplied its
+    /// value. Equal extrema keep the first plane in the display direction.
+    /// A mean or a composite has no single source voxel.
+    public static func sourceVoxel(in ordered: [Int], mode: Int, sample: (Int) -> Float?) -> (slice: Int, value: Float)? {
+        guard ordered.count == 1 || mode == maximum || mode == minimum,
+              let first = ordered.first, let initial = sample(first), initial.isFinite else { return nil }
+        var result = (slice: first, value: initial)
+        for index in ordered.dropFirst() {
+            guard let value = sample(index), value.isFinite else { return nil }
+            if mode == maximum ? value > result.value : value < result.value { result = (index, value) }
+        }
+        return result
+    }
+
     /// Folds `slices`, in order, into `result` (which holds the first image of
     /// the slab, `count` floats): added for the mean, kept the larger for the maximum,
     /// the smaller otherwise. The pixels are shared out among `workers`, each

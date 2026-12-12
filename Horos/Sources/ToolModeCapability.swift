@@ -43,6 +43,10 @@ public final class ToolModeCapability: NSObject {
         case otherViewer
         /// Changes how the image is shown, not what is on it.
         case presentation
+        /// Edits values in the displayed volume, independently of ROIs.
+        case volumeEdit
+        /// A temporary gesture used to choose an anatomy in a series.
+        case segmentation
     }
 
     public struct Mode: Sendable {
@@ -97,8 +101,8 @@ public final class ToolModeCapability: NSObject {
              reason: "draws a point ROI"),
         Mode(value: 20, name: "tPlain", role: .drawsROIs,
              reason: "paints a brush ROI"),
-        Mode(value: 21, name: "tBonesRemoval", role: .otherViewer,
-             reason: "removes bone in the 3D renderers"),
+        Mode(value: 21, name: "tBonesRemoval", role: .volumeEdit,
+             reason: "removes a connected dense region from a CT volume"),
         Mode(value: 22, name: "tWLBlended", role: .presentation,
              reason: "window level on the blended layer"),
         Mode(value: 23, name: "tRepulsor", role: .actsOnROIs,
@@ -115,6 +119,8 @@ public final class ToolModeCapability: NSObject {
              reason: "the curved path tool of the CPR window; CPRMPRDCMView handles it, this view never sees it"),
         Mode(value: 29, name: "tTAGT", role: .drawsROIs,
              reason: "draws a TAGT ROI"),
+        Mode(value: 30, name: "tStructureBrush", role: .segmentation,
+             reason: "marks an interior region for automatic segmentation without editing or selecting existing ROIs"),
     ]
 
     public static func mode(_ toolMode: Int) -> Mode? {

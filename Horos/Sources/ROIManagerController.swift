@@ -39,19 +39,11 @@
 
 import AppKit
 import IsiXPreferences
+import IsiXROI
 
 /// The checks of each ROI: shown, locked, selectable.
 private enum ROIManagerCheck: String {
     case visible, locked, selectable
-}
-
-/// The values a background volume needs of one slice of a group.
-private struct ROIManagerVolumeSlice: Sendable {
-    let area: Double
-    let origin: (Double, Double, Double)
-    let normal: (Double, Double, Double)
-    let count: Int
-    let spacing: Double
 }
 
 /// Window Controller for ROI management
@@ -118,8 +110,9 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     private weak var revealROI: ROI?
     /// cm² of each ROI, until it changes.
     private let areas = NSMapTable<ROI, NSNumber>.weakToStrongObjects()
-    /// cm³ of each group, by name, for the current list; NaN while computed.
-    private var volumes: [String: Double] = [:]
+    /// Volume and dimensions always refer to the same snapshot of a group.
+    private var measurements: [String: ROIGroupMeasurements] = [:]
+    private var measurementTask: Task<Void, Never>?
     private var volumeGeneration = 0
 
     /// The texts of the nib come from the catalog in a language that has no
@@ -188,8 +181,8 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         // not be made as wide as the list and its inspector, and a saved frame came back cut to 800.
         window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         if window.frame.width < 640 || window.frame.height < 320 {
-            // Wide enough for every column of the list beside the inspector: 703 points and 251.
-            window.setContentSize(NSSize(width: 960, height: 460))
+            // Leave room for the three diameters beside the volume and the inspector.
+            window.setContentSize(NSSize(width: 1136, height: 460))
         }
         buildContent(in: window)
     }
@@ -258,6 +251,14 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         _ = column("slice", NSLocalizedString("Slice", comment: "ROI Manager column"), 70)
         _ = column("count", "#", 40)
         _ = column("measure", NSLocalizedString("Measure", comment: "ROI Manager column: area of a ROI, volume of a group"), 110)
+        let diameters = column("diameters", NSLocalizedString("3D diameters (mm)", comment: "ROI Manager column"), 174)
+        diameters.headerToolTip = NSLocalizedString("Longest 3D distance × maximum width perpendicular to it × thickness perpendicular to both.", comment: "ROI Manager diameters")
+        diameters.headerCell.alignment = .center
+        diameters.minWidth = 154
+        if let cell = diameters.dataCell as? NSTextFieldCell {
+            cell.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+            cell.alignment = .center
+        }
         for (check, title) in [(ROIManagerCheck.visible, NSLocalizedString("Visible", comment: "")),
                                (.locked, NSLocalizedString("Locked", comment: "")),
                                (.selectable, NSLocalizedString("Selectable", comment: ""))] {
@@ -461,6 +462,9 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     private func rebuild() {
         guard let outline, viewer != nil, !closing else { return }
         coalescer.rebuilt()
+        measurementTask?.cancel()
+        volumeGeneration += 1
+        measurements.removeAll(keepingCapacity: true)
         let selected = Set(selectedROIs().map(ObjectIdentifier.init))
         let current = Int(viewer?.imageView()?.curImage ?? 0)
         items = ROIManagerModel.items(slices: slices(), currentSlice: current, scope: scope, filter: filter,
@@ -472,6 +476,10 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         }
         var rows = IndexSet()
         for row in 0..<outline.numberOfRows {
+            if let group = outline.item(atRow: row) as? ROIManagerGroup, !outline.isItemExpanded(group),
+               group.rows.allSatisfy({ selected.contains(ObjectIdentifier($0.roi)) }) {
+                rows.insert(row)
+            }
             if let item = outline.item(atRow: row) as? ROIManagerRow, let roi = item.roi as? ROI,
                selected.contains(ObjectIdentifier(roi)) || roi === revealROI {
                 rows.insert(row)
@@ -490,62 +498,43 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         syncingSelection = false
         let all = ROIManagerModel.rows(of: items)
         let groups = items.filter { $0 is ROIManagerGroup }.count
-        summaryLabel.stringValue = String(format: NSLocalizedString("%ld ROIs, %ld groups", comment: "ROI Manager footer"), all.count, groups)
+        summaryLabel.stringValue = String(format: NSLocalizedString("ROIs (%ld) · Groups (%ld)", comment: "ROI Manager footer"), all.count, groups)
         updateInspector()
         computeVolumes()
     }
 
-    /// The volume of each group, from the areas on its slices, off the main thread.
+    /// Snapshot the current list before measuring it off the main thread.
     private func computeVolumes() {
-        volumeGeneration += 1
         let generation = volumeGeneration
-        guard let pixList = viewer?.pixList() else { return }
-        func geometry(_ slice: Int) -> ((Double, Double, Double), (Double, Double, Double), Double)? {
-            guard slice < pixList.count, let pix = pixList.object(at: slice) as? DCMPix else { return nil }
-            var o = [Double](repeating: 0, count: 9)
-            pix.orientationDouble(&o)
-            return ((pix.originX, pix.originY, pix.originZ), (o[6], o[7], o[8]), pix.spacingBetweenSlices)
-        }
-        var jobs: [String: [ROIManagerVolumeSlice]] = [:]
+        guard let images = viewer?.pixList() as? [DCMPix] else { return }
+        var jobs: [String: [ROIGroupSlice]] = [:]
         for case let group as ROIManagerGroup in items where group.sliceCount >= 2 {
-            var bySlice: [Int: (Double, Int)] = [:]
+            var bySlice: [Int: [ROI]] = [:]
             for row in group.rows {
                 guard let roi = row.roi as? ROI, roi.isValidForVolume() else { continue }
-                let area = self.area(of: roi)
-                bySlice[row.slice] = ((bySlice[row.slice]?.0 ?? 0) + area, (bySlice[row.slice]?.1 ?? 0) + 1)
+                bySlice[row.slice, default: []].append(roi)
             }
-            jobs[group.name] = bySlice.sorted { $0.key < $1.key }.compactMap { slice, value in
-                guard let g = geometry(slice) else { return nil }
-                return ROIManagerVolumeSlice(area: value.0, origin: g.0, normal: g.1, count: value.1, spacing: g.2)
-            }
-            if volumes[group.name] == nil { volumes[group.name] = .nan }
+            jobs[group.name] = ROIGroupSlice.snapshot(bySlice, images: images, areaOf: area(of:))
         }
-        var origins: [(Double, Double, Double)] = []
-        for slice in 0..<pixList.count { if let g = geometry(slice) { origins.append(g.0) } }
-        let seriesOrigins = origins
+        guard !jobs.isEmpty else { return }
+        let origins = ROIGroupSlice.origins(images)
         let volumeJobs = jobs
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var results: [String: Double] = [:]
+        measurementTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var results: [String: ROIGroupMeasurements] = [:]
             for (name, slices) in volumeJobs {
-                let volumeSlices = slices.map {
-                    ROIVolumeSlice(areaCm2: $0.area, originX: $0.origin.0, originY: $0.origin.1, originZ: $0.origin.2,
-                                   normalX: $0.normal.0, normalY: $0.normal.1, normalZ: $0.normal.2,
-                                   componentCount: $0.count, maskPixelCount: 0, pixelAreaMm2: 0, spacingBetweenSlicesMm: $0.spacing)
-                }
-                let points = seriesOrigins.map { ROIPatientPoint(x: $0.0, y: $0.1, z: $0.2) }
-                let result = ROIVolumeGeometry.volume(from: volumeSlices, seriesOrigins: points, interpolateMissing: false, meshPointCount: 0)
-                results[name] = result.map { $0.occupiedPlaneCount >= 2 ? $0.volumeCm3 : 0 } ?? 0
+                guard !Task.isCancelled else { return }
+                results[name] = ROIGroupMeasurements.measure(slices, origins: origins)
             }
-            let done = results
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self, generation == self.volumeGeneration, let outline = self.outline else { return }
-                    self.volumes.merge(done) { _, new in new }
-                    let column = outline.column(withIdentifier: NSUserInterfaceItemIdentifier("measure"))
-                    if column >= 0 { outline.reloadData(forRowIndexes: IndexSet(0..<outline.numberOfRows), columnIndexes: IndexSet(integer: column)) }
-                }
-            }
+            guard !Task.isCancelled else { return }
+            await self?.showMeasurements(results, generation: generation)
         }
+    }
+
+    private func showMeasurements(_ results: [String: ROIGroupMeasurements], generation: Int) {
+        guard !closing, generation == volumeGeneration, let outline else { return }
+        measurements = results
+        let columns = ["measure", "diameters"].map { outline.column(withIdentifier: NSUserInterfaceItemIdentifier($0)) }
+        outline.reloadData(forRowIndexes: IndexSet(0..<outline.numberOfRows), columnIndexes: IndexSet(columns.filter { $0 >= 0 }))
     }
 
     private func area(of roi: ROI) -> Double {
@@ -722,12 +711,6 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         return cm2 < 1 ? String(format: "%.1f mm²", cm2 * 100) : String(format: "%.2f cm²", cm2)
     }
 
-    private static func volumeText(_ cm3: Double) -> String {
-        if cm3.isNaN { return "…" }
-        if cm3 <= 0 { return "—" }
-        return cm3 < 10 ? String(format: "%.3f cm³", cm3) : String(format: "%.1f cm³", cm3)
-    }
-
     private func checkValue(_ check: ROIManagerCheck, _ roi: ROI) -> Bool {
         switch check {
         case .visible: return !roi.hidden
@@ -759,8 +742,15 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
                 return ends[0] == ends[1] ? "\(ends[0])" : "\(ends[0])–\(ends[1])"
             case "count": return "\(group.rows.count)"
             case "measure":
-                if group.sliceCount >= 2 { return Self.volumeText(volumes[group.name] ?? .nan) }
+                if group.sliceCount >= 2 {
+                    guard let result = measurements[group.name] else { return "…" }
+                    return result.volumeText ?? "—"
+                }
                 return Self.areaText(group.rows.compactMap { $0.roi as? ROI }.reduce(0) { $0 + area(of: $1) })
+            case "diameters":
+                guard group.sliceCount >= 2 else { return nil }
+                guard let result = measurements[group.name] else { return "…" }
+                return result.dimensionsText ?? "—"
             default: return nil
             }
         }
@@ -1065,6 +1055,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     @objc(windowWillClose:)
     public func windowWillClose(_ notification: NSNotification!) {
         closing = true
+        measurementTask?.cancel()
         window?.acceptsMouseMovedEvents = false
 
         NotificationCenter.default.removeObserver(self)

@@ -39,6 +39,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / 'tests'))
+import isix_modules  # noqa: E402
 revision = sys.argv[1] if len(sys.argv) > 1 else None
 resources = 'Horos/Resources'
 NIB_LANGUAGES = ['en', 'ar', 'de', 'fr', 'hi', 'ko', 'pt-BR', 'ru', 'zh-Hans']
@@ -114,11 +116,15 @@ for path in ('Horos/Sources/ROI+Drawing.swift', 'Horos/Sources/ROI+Label.swift')
 window_source = read('Horos/Sources/ROIWindow.swift')
 label_source = read('Horos/Sources/ROI+Label.swift')
 set_label = member(window_source, '    @IBAction @objc(setLabelShown:)')
+set_axes = member(window_source, '    @objc private func setAxesShown(')
+structure = member(window_source, '    private func updateStructure(')
 set_roi = member(window_source, '    @objc(setROI::)')
 incomplete = member(label_source, '    var isAngleIncomplete: Bool {')
 displayed = member(label_source, '    @objc public var isTextualDataDisplayed: Bool {')
 if set_label is None:
     failures.append('ROIWindow.swift has no -setLabelShown:')
+if not set_axes or not structure or 'updateAxesButton()' not in (set_roi or ''):
+    failures.append('ROIWindow.swift does not offer the diameter toggle for automatic brushes')
 if set_roi is None or not re.search(r'showLabelButton\?\.state = \(roi\?\.displayTextualData \?\? true\) \? \.on : \.off', set_roi):
     failures.append('-setROI:: does not show the ROI\'s displayTextualData in the check box')
 if '@IBOutlet var showLabelButton: NSButton!' not in window_source:
@@ -136,6 +142,7 @@ if shutil.which('xcrun') is None:
     sys.exit(2)
 
 swift = r'''import AppKit
+import IsiXROI
 
 extension NSNotification.Name {
     static let OsirixROIChange = NSNotification.Name("OsirixROIChangeNotification")
@@ -160,6 +167,7 @@ final class ROI: NSObject {
     static var settings = Settings()
 
     @objc var name: String?
+    var structureLink: ROIStructureLink?
     var _displayTextualData = true
     var _hidden = false
     var _displayCalciumScoring = false
@@ -184,6 +192,8 @@ final class ROI: NSObject {
 }
 
 final class ViewerController: NSObject {
+    let horos_curMovieIndex = 0
+    func needsDisplayUpdate() {}
     let rois = NSMutableArray(array: [
         NSMutableArray(array: [ROI("A"), ROI("B"), ROI("A", .tAngle, points: 3)]),
         NSMutableArray(array: [ROI("A")]),
@@ -191,6 +201,11 @@ final class ViewerController: NSObject {
     ])
     func roiList() -> NSMutableArray? { rois }
     var all: [ROI] { (rois as! [NSMutableArray]).flatMap { $0 as! [ROI] } }
+}
+
+struct ViewerROISlices {
+    let all: [[ROI]]
+    init?(_ viewer: ViewerController, movie: Int) { all = viewer.rois as! [[ROI]] }
 }
 
 final class ROIWindow: NSObject {
@@ -205,6 +220,10 @@ final class ROIWindow: NSObject {
 
     func allWithSameName() -> Bool { same }
 
+    func showAxes(_ box: NSButton) { setAxesShown(box) }
+
+%s
+%s
 %s
 }
 
@@ -267,14 +286,33 @@ check(!all[2].isTextualDataDisplayed, "the angle of that name still shows its la
 box.state = .on
 window.setLabelShown(box)
 check(all.allSatisfy { $0.displayTextualData } && all[2].isTextualDataDisplayed, "the labels of the name did not come back")
+
+// A renamed plane is a different group. The two automatic volumes and
+// a manual namesake keep independent choices.
+opened.structureLink = ROIStructureLink()
+all[3].structureLink = opened.structureLink
+all[4].structureLink = opened.structureLink
+all[5].structureLink = ROIStructureLink()
+changed = []
+window.same = false
+window.showAxes(box)
+check(changed == [opened, all[3]], "wrong planes updated by axes control")
+check(all.filter { $0.structureLink?.showsAxes == true } == [opened, all[3]], "unexpected axes")
+box.state = .off
+window.setLabelShown(box)
+check(all.filter { !$0.displayTextualData } == [opened, all[3]], "wrong automatic label group")
+check(opened.structureLink?.showsAxes == true, "hiding the label hid the axes")
+window.showAxes(box)
+check(!opened.displayTextualData && all[3].structureLink?.showsAxes == false, "axes toggle changed the label")
 NotificationCenter.default.removeObserver(observer)
 print("the angle keeps its choice; the check box hides and shows the label of the ROI, and of the ROIs of its name")
-''' % (incomplete, displayed, set_label)
+''' % (incomplete, displayed, structure, set_axes, set_label)
 
 with tempfile.TemporaryDirectory(prefix='horos-roi-label-') as tmp:
     p = Path(tmp)
     (p / 'main.swift').write_text(swift)
-    compiled = subprocess.run(['xcrun', 'swiftc', str(p / 'main.swift'), '-o', str(p / 'probe')], capture_output=True, text=True)
+    compiled = subprocess.run(['xcrun', 'swiftc', *isix_modules.module_flags('IsiXROI', p / 'modules'),
+                               str(p / 'main.swift'), '-o', str(p / 'probe')], capture_output=True, text=True)
     if compiled.returncode:
         print(compiled.stderr.strip()[-3000:])
         print('FAIL: the label members did not compile in the stand-ins')
