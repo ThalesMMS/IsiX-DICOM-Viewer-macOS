@@ -244,6 +244,9 @@ public enum NetworkPreferences {
     public static let sendTransferSyntax = PreferenceKey<Int>("syntaxListOffis")
     public static let lastSendServer = PreferenceKey<Int>("lastSendServer")
     public static let lastSendWhat = PreferenceKey<Int>("lastSendWhat")
+    /// What a send from the Send sheet does with the files that did not arrive: the tag of the sheet's
+    /// «If sending fails» menu, a DICOMSendRetry. Five tries more by default.
+    public static let sendRetryOnFailure = PreferenceKey<Int>("SendRetryOnFailure", registered: "1")
 
     // XML-RPC.
     /// RIS orders take the PACS On-Demand path when it is on too.
@@ -309,7 +312,7 @@ public enum NetworkPreferences {
         autoQuerySources, queryLastDateFilter, queryPatientModeIndex, autoQueryPatientModeIndex, queryRefreshSetting,
         autoQueryRefreshSetting, keepsQueryWindowOnTop, betweenDatesMode, customIntervalWithHoursAndMinutes,
         searchesComparativeStudiesOnDICOMNodes, pacsOnDemandNodes, searchesSmartAlbumStudiesOnDICOMNodes, sendsROIs,
-        sendTransferSyntax, lastSendServer, lastSendWhat, xmlrpcWithPACSOnDemand, xmlrpcServerShowsFailureAlerts, xmlrpcServerWaitForStudy,
+        sendTransferSyntax, lastSendServer, lastSendWhat, sendRetryOnFailure, xmlrpcWithPACSOnDemand, xmlrpcServerShowsFailureAlerts, xmlrpcServerWaitForStudy,
         xmlrpcRetrieveOpenWaitSeconds, linkSchemeSupport, linkSchemeStartupPolicy, linkSchemePreviousHandlers,
         linkDownloadTrustedHosts,
     ]

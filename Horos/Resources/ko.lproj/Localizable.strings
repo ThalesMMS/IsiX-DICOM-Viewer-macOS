@@ -59,11 +59,19 @@
 "%@ Storage Error" = "%@저장 오류";
 "%@ answered a QIDO query." = "%@이(가) QIDO 쿼리에 응답했습니다.";
 "%@ database at %@" = "%2$@의 %1$@ 데이터베이스";
+"%@ is a link that was not imported; only the link was removed, and what it points at was left as it is" = "%@은(는) 가져오지 않은 링크입니다. 링크만 삭제했으며 링크가 가리키는 항목은 그대로 두었습니다";
 "%@ is not a DICOM file this database can index" = "%@은(는) 이 데이터베이스가 인덱싱할 수 있는 DICOM 파일이 아닙니다";
 "%@ is not an email address." = "%@은(는) 이메일 주소가 아닙니다.";
 "%@ the following plugins : %@ ?" = "%1$@ 다음 플러그인: %2$@ ?";
 "%@ the plugin named : %@ ?" = "%1$@ 플러그인: %2$@ ?";
 "%@ was imported, but some ROIs were skipped.\n\n%@" = "%@을(를) 가져왔지만 일부 ROI는 건너뛰었습니다.\n\n%@";
+"The ROIs of %@ were imported, but they were saved on an image with another pixel spacing.\n\n%@" = "%1$@의 ROI를 가져왔지만, 다른 픽셀 간격의 영상에서 저장된 것입니다.\n\n%2$@";
+"%@: %@ mm in the file, %@ mm in the open image. The ROIs stay on the same pixels, as the image has no position in the patient." = "%1$@: 파일에서 %2$@ mm, 열린 영상에서 %3$@ mm. 영상에 환자 내 위치가 없으므로 ROI는 같은 픽셀에 남습니다.";
+"%@: %@ mm in the file, %@ mm in the open image. The ROIs keep their size and position in millimetres." = "%1$@: 파일에서 %2$@ mm, 열린 영상에서 %3$@ mm. ROI는 밀리미터 단위의 크기와 위치를 유지합니다.";
+"The ROIs were pasted, but they were copied from an image with another pixel spacing.\n\n%@" = "ROI를 붙여넣었지만, 다른 픽셀 간격의 영상에서 복사된 것입니다.\n\n%@";
+"Copied at %@ mm, pasted on an image of %@ mm. The ROIs stay on the same pixels, as the image has no position in the patient." = "%1$@ mm 영상에서 복사하여 %2$@ mm 영상에 붙여넣었습니다. 영상에 환자 내 위치가 없으므로 ROI는 같은 픽셀에 남습니다.";
+"Copied at %@ mm, pasted on an image of %@ mm. The ROIs keep their size and position in millimetres." = "%1$@ mm 영상에서 복사하여 %2$@ mm 영상에 붙여넣었습니다. ROI는 밀리미터 단위의 크기와 위치를 유지합니다.";
+"%@ was exported, but some ROIs were left out.\n\n%@" = "%@을(를) 내보냈지만 일부 ROI는 제외되었습니다.\n\n%@";
 "%@ was not imported.\n\n%@" = "%@을(를) 가져오지 못했습니다.\n\n%@";
 "%@%@" = "%1$@%2$@";
 "%@, %@" = "%1$@, %2$@";
@@ -611,6 +619,7 @@
 "All series" = "모든 시리즈";
 "All users" = "모든 사용자";
 "All with same name" = "같은 이름 모두";
+"Show label" = "레이블 표시";
 "All your plugins are now up to date. Restart IsiX DICOM Viewer to use the new or updated plugins." = "이제 모든 플러그인이 최신 상태입니다. 새로운 플러그인이나 업데이트된 플러그인을 사용하려면 IsiX DICOM Viewer를 다시 시작하세요.";
 "Allow DICOM Editing. See Meta-Data Window." = "DICOM 편집을 허용하십시오. 메타데이터 창을 참조하십시오.";
 "Allow IsiX DICOM Viewer to control Microsoft Word in System Settings > Privacy & Security > Automation, then retry. No report document was opened or changed." = "시스템 설정 > 개인정보 보호 및 보안 > 자동화에서 IsiX DICOM Viewer가 Microsoft Word를 제어하도록 허용한 뒤 다시 시도하십시오. 보고서 문서는 열거나 변경하지 않았습니다.";
@@ -2950,6 +2959,8 @@
 "ROIs Images" = "ROI 영상";
 "ROIs Import Error" = "ROI 가져오기 오류";
 "ROIs Import Warning" = "ROI 가져오기 경고";
+"ROIs Paste Warning" = "ROI 붙여넣기 경고";
+"ROIs Export Warning" = "ROI 내보내기 경고";
 "ROIs Propagate Error" = "ROI 전파 오류";
 "ROIs Save Error" = "ROI 저장 오류";
 "ROIs Volume Error" = "ROI 볼륨 오류";
@@ -4768,7 +4779,8 @@
 /* Viewer interaction preferences and series identification. */
 "First click on an inactive viewer only activates it" = "비활성 뷰어의 첫 클릭은 뷰어만 활성화";
 "Remember MPR plane angles" = "MPR 평면 각도 기억";
-"Precise mouse for measuring and zoom" = "측정 및 확대/축소 시 정밀 마우스 사용";
+"Reduce sensitivity for:" = "감도를 낮출 동작:";
+"Measuring" = "측정";
 "Mouse movement:" = "마우스 이동량:";
 "Identify series in the list by:" = "목록에서 시리즈 식별 방법:";
 "Colors" = "색상";
@@ -5449,3 +5461,37 @@
 /* Tooltip sentences of a DIMSE node row in Settings > Locations whose AE title another activated node also has, or that is the AE title of this computer's DICOM listener (NodeAETitleClash). No format arguments. */
 "Another activated node has the same AE title. When a C-MOVE asks this computer to send to it, only one of them receives: the one at the address of the computer that asked, or else the first in the list." = "활성화된 다른 노드가 같은 AE Title을 가지고 있습니다. C-MOVE가 이 컴퓨터에 이 타이틀로 보내도록 요청하면 그중 하나만 받습니다. 요청한 컴퓨터의 주소에 있는 노드, 없으면 목록의 첫 번째 노드입니다.";
 "This node has the AE title of this computer's listener. Other computers cannot tell the two apart, and images sent to this title may reach the wrong one." = "이 노드는 이 컴퓨터 수신기의 AE Title을 가지고 있습니다. 다른 컴퓨터는 둘을 구별할 수 없으며, 이 타이틀로 보낸 이미지가 잘못된 쪽에 도착할 수 있습니다.";
+"Sending failed: trying again in %1$d s with %2$@ (try %3$d of %4$d)." = "전송 실패: %1$d초 후 %2$@ 다시 시도 (%4$d번 중 %3$d번째).";
+"Sending failed: trying again in %1$d s with %2$@ (try %3$d)." = "전송 실패: %1$d초 후 %2$@ 다시 시도 (%3$d번째).";
+"If sending fails:" = "전송에 실패하면:";
+"Do not try again" = "다시 시도하지 않음";
+"Try again 5 times" = "5번 다시 시도";
+"Try again for 1 hour" = "1시간 동안 다시 시도";
+"Try again for 12 hours" = "12시간 동안 다시 시도";
+"explicit big endian" = "명시적 Big Endian";
+"deflated explicit little endian" = "명시적 Little Endian (Deflate 압축)";
+"JPEG-LS lossless" = "JPEG-LS 무손실";
+"JPEG-LS high quality" = "JPEG-LS 고품질";
+"JPEG-LS medium quality" = "JPEG-LS 중간 품질";
+"JPEG-LS low quality" = "JPEG-LS 저품질";
+"RLE Lossless" = "RLE 무손실";
+"JPEG XL Lossless" = "JPEG XL 무손실";
+"JPEG XL lossless" = "JPEG XL 무손실";
+
+"Cinematic" = "시네마틱";
+
+"Available Plugins" = "사용 가능한 플러그인";
+
+"Check for installed plugin updates" = "설치된 플러그인 업데이트 확인";
+
+"No plugins available" = "사용 가능한 플러그인 없음";
+
+"Plugin catalog unavailable" = "플러그인 카탈로그를 사용할 수 없음";
+
+"Downloaded file does not match the catalog." = "다운로드한 파일이 카탈로그와 일치하지 않습니다.";
+
+"Unavailable" = "사용 불가";
+
+"Install" = "설치";
+
+"Loading…" = "로드 중…";

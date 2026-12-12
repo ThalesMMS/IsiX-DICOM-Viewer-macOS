@@ -108,7 +108,8 @@ NSString *PluginManagerCAPIDownloadName(id plugin)
     return HorosPluginDownloadName(plugin);
 }
 
-BOOL PluginManagerCAPIVersionIsValid(id version)
+// Keep the version validator exported for legacy plugins in Release builds.
+__attribute__((used)) BOOL PluginManagerCAPIVersionIsValid(id version)
 {
     return HorosPluginVersionIsValid(version);
 }

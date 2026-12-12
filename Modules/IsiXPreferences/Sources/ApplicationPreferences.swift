@@ -54,7 +54,7 @@ public enum ApplicationPreferences {
     public static let burnHtml = PreferenceKey<Bool>("BurnHtml", registered: "1")
     public static let burnSupplementaryFolder = PreferenceKey<Bool>("BurnSupplementaryFolder", registered: "0")
     public static let burnWeasis = PreferenceKey<Bool>("BurnWeasis")
-    public static let checkForUpdatesPlugins = PreferenceKey<Bool>("checkForUpdatesPlugins", registered: "0")
+    public static let checkForUpdatesPlugins = PreferenceKey<Bool>("checkForUpdatesPlugins", registered: "1")
     public static let checkHorosUpdates = PreferenceKey<Bool>("CheckHorosUpdates", registered: "1")
     /// The tag of the burn window's compression choice when it last closed: none, compress, decompress.
     public static let burnCompressionMode = PreferenceKey<Int>("Compression Mode for Burning")

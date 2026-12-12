@@ -300,17 +300,30 @@ final class ViewerMaskLayers: NSObject {
             ? MaskImagePlace(slice: shown.index, sliceCount: shown.count, columns: image.pwidth, rows: image.pheight,
                              origin: origin(of: image), orientation: orientation(of: image))
             : nil
-        let plane = source.cornerPlaced
-            ? MaskSamplingPlane(corner: origin(of: image), orientation: orientation(of: image), columnSpacing: image.pixelSpacingX,
-                                rowSpacing: image.pixelSpacingY, width: image.pwidth, height: image.pheight, extent: source.extent)
-            : MaskSamplingPlane(origin: origin(of: image), orientation: orientation(of: image), columnSpacing: image.pixelSpacingX,
-                                rowSpacing: image.pixelSpacingY, width: image.pwidth, height: image.pheight, extent: source.extent)
+        let plane = samplingPlane(image, cornerPlaced: source.cornerPlaced, extent: source.extent)
         let planes = layers.store.planes(on: series.at(phase: source.phase), at: place, sampling: plane, sampled: &layers.sampled)
         guard !planes.isEmpty else { return nil }
         return PlanarMaskPlanes(planes.map {
             PlanarMaskPlane(labels: $0.labels, bytesPerLabel: $0.bytesPerLabel, width: $0.columns, height: $0.rows,
                             palette: $0.palette.bytes, paletteRows: $0.palette.rows, planeKey: $0.planeKey, paletteKey: $0.paletteKey)
         })
+    }
+
+    /// The plugin and the labels use the same pixel centres, including the
+    /// middle image of an orthogonal slab, even if no mask is loaded.
+    static func reconstructionPlane(for view: DCMView) -> (image: DCMPix, plane: MaskSamplingPlane)? {
+        guard let source = source(of: view), !source.ownImages, let pix = view.curDCM,
+              let image = middleImage(of: view, showing: pix)?.pix,
+              let plane = samplingPlane(image, cornerPlaced: source.cornerPlaced, extent: source.extent) else { return nil }
+        return (image, plane)
+    }
+
+    private static func samplingPlane(_ image: DCMPix, cornerPlaced: Bool, extent: MaskVolumeExtent) -> MaskSamplingPlane? {
+        cornerPlaced
+            ? MaskSamplingPlane(corner: origin(of: image), orientation: orientation(of: image), columnSpacing: image.pixelSpacingX,
+                                rowSpacing: image.pixelSpacingY, width: image.pwidth, height: image.pheight, extent: extent)
+            : MaskSamplingPlane(origin: origin(of: image), orientation: orientation(of: image), columnSpacing: image.pixelSpacingX,
+                                rowSpacing: image.pixelSpacingY, width: image.pwidth, height: image.pheight, extent: extent)
     }
 
     /// Where the layers `view` draws are kept: the 2D viewer, the phase they

@@ -665,6 +665,7 @@ final class AlbumCountsAccess: Sendable {
 
         // ALBUMS
         var smartAlbumName: String?
+        var smartAlbumFilter: NSPredicate?
         var albumContent: [Any]?
         var listAlbum = AlbumLayoutKey.database
         let selectedAlbumRow = albumTable?.selectedRow ?? 0
@@ -673,7 +674,8 @@ final class AlbumCountsAccess: Sendable {
                 listAlbum = layoutKey(of: album)
                 if album.smartAlbum?.boolValue ?? false {
                     smartAlbumName = album.name
-                    let content = database?.objects(forEntity: database?.studyEntity(), predicate: CoreDataAlbumStore.filterPredicate(of: album))
+                    smartAlbumFilter = CoreDataAlbumStore.filterPredicate(of: album)
+                    let content = database?.objects(forEntity: database?.studyEntity(), predicate: smartAlbumFilter)
                     if content == nil, database != nil { failure = "the fetch of the smart album's studies" }
                     albumContent = content ?? []
                     description += String(format: NSLocalizedString("Smart Album selected: %@", comment: ""), smartAlbumName ?? "(null)")
@@ -733,7 +735,7 @@ final class AlbumCountsAccess: Sendable {
             // that is empty, and an album that retrieves would retrieve them all.
             if failure == nil,
                let merged = self.mergingDistantStudies(into: list ?? [], predicate: predicate, smartAlbum: smartAlbumName,
-                                                       filtered: filtered, hasFilter: filterPredicate != nil) {
+                                                       albumFilter: smartAlbumFilter, filtered: filtered, hasFilter: filterPredicate != nil) {
                 list = merged
             }
 
@@ -989,8 +991,11 @@ final class AlbumCountsAccess: Sendable {
     /// The list with the studies the PACS On-Demand nodes found for the
     /// smart album or the search shown merged in, the retrieves the merge
     /// chose started; nil when the distant studies are not for this list.
+    /// The nodes are asked only for a date and a modality: what they found
+    /// for a smart album also passes the album's filter, as its local
+    /// studies did.
     private func mergingDistantStudies(into local: [Any], predicate: NSPredicate, smartAlbum smartAlbumName: String?,
-                                       filtered: Bool, hasFilter: Bool) -> [Any]? {
+                                       albumFilter: NSPredicate?, filtered: Bool, hasFilter: Bool) -> [Any]? {
         let distantSummaries = processGraph.pacsOnDemand.listStudies.studies
         let useDistantArray = DistantStudiesInList.apply(
             hasDistantStudies: distantSummaries != nil, smartAlbum: smartAlbumName, distantAlbum: browser.smartAlbumDistantName,
@@ -1000,7 +1005,8 @@ final class AlbumCountsAccess: Sendable {
             searchString: browser.horos_searchString, distantSearchString: browser.distantSearchString)
         guard useDistantArray, let distantSummaries else { return nil }
 
-        let distant = QueryControllerDistantStudies.nodes(of: distantSummaries).filter { predicate.evaluate(with: $0) }
+        let listed = QueryControllerDistantStudies.nodes(of: distantSummaries).filter { predicate.evaluate(with: $0) }
+        let distant = QueryControllerDistantStudies.nodes(listed, keptByAlbumFilter: smartAlbumName == nil ? nil : albumFilter)
         let summaries = QueryControllerDistantStudies.summaries(of: distant)
 
         // Merge local and distant studies; autoretrieve?

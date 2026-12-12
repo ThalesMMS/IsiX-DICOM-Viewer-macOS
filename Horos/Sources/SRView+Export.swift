@@ -221,7 +221,12 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
                 exportDCM.setPixelData(data, samplesPerPixel: Int32(spp), bitsPerSample: Int32(bpp), width: width, height: height)
                 var o = [Float](repeating: 0, count: 9)
                 getOrientation(&o)
+                // The exporter is kept: an orientation is not left from an
+                // earlier export once the preference is off. The picture of
+                // the surfaces is not the slice whose file it is written over.
+                exportDCM.clearGeometry()
                 if processGraph.preferences[VolumeRenderingPreferences.exportOrientationIn3DExport] { exportDCM.setOrientation(&o) }
+                exportDCM.writeNextAsPlaneOfItsOwn()
                 if let file = exportDCM.writeDCMFile(nil) {
                     produced.append(file)
                 } else {
@@ -258,6 +263,7 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
                         getOrientation(&o)
                         if processGraph.preferences[VolumeRenderingPreferences.exportOrientationIn3DExport] { sequence.setOrientation(&o) }
                         sequence.setPixelData(data, samplesPerPixel: Int32(spp), bitsPerSample: Int32(bpp), width: width, height: height)
+                        sequence.writeNextAsPlaneOfItsOwn()
                         if let file = sequence.writeDCMFile(nil) { produced.append(file) }
                         free(data)
                     }

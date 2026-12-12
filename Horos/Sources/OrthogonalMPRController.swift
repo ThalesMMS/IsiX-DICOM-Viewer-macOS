@@ -353,7 +353,7 @@ public class OrthogonalMPRController: NSObject {
         let originalView = _originalView
         let xReslicedView = _xReslicedView
         let yReslicedView = _yReslicedView
-
+        defer { IsiXPluginHost.shared.mpr.changed(_viewer as? NSWindowController) }
         // A scale and an origin are only read back where a view with pixels set
         // them; the former locals started without a value.
         var originalScaleValue: Float = 0, xScaleValue: Float = 0, yScaleValue: Float = 0

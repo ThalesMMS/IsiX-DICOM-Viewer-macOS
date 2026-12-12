@@ -276,7 +276,8 @@ public struct ViewCaptureRequest: Sendable, Equatable {
     public static func thumbnailGeometry(width: Int, height: Int, size: Int32) -> (origin: NSPoint, rescale: Float) {
         let square = CaptureRaster.centredSquare(width: width, height: height)
         let rescale = Float(size) / Float(width > height ? height : width)
-        return (NSPoint(x: Double(width - square.side) / 2.0, y: Double(height - square.side) / 2.0), rescale)
+        // An odd margin leaves the extra pixel on the right or bottom.
+        return (NSPoint(x: square.x, y: square.y), rescale)
     }
 
     // MARK: - Several viewers

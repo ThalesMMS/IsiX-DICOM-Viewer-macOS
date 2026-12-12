@@ -1468,7 +1468,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
                 exportDCM?.setSlope(slope)
             }
             exportDCM?.setDefaultWWWL(cLong(Double(cww)), cLong(Double(cwl)))
-
+            exportDCM?.clearGeometry() // the exporter is kept: the views side by side carry nothing of an earlier view
             exportDCM?.setPixelSpacing(imSpacing[0], imSpacing[1])
 
             if self.preferenceStore[ReconstructionPreferences.exportIncludesAllViews] == false {
@@ -1491,7 +1491,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
             exportDCM?.setSigned(isSigned.boolValue)
             exportDCM?.setOffset(offset)
             exportDCM?.setModalityAsSource(true)
-
+            exportDCM?.writeNextAsPlaneOfItsOwn() // a reslice of the volume, or the views side by side
             f = exportDCM?.writeDCMFile(nil)
             if f == nil {
                 HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""), message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)

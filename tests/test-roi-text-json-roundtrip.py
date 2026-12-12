@@ -144,6 +144,13 @@ public class HorosVolumeLengthROI: ROI {
     public var volumeLength: [String: Any]?
     public var volumeIdentifier: String? { volumeLength?["id"] as? String }
     public class func validPayload(_ payload: [String: Any]) -> Bool { true }
+    /// Where a point in the patient projects on the image, as on the axial doubles below.
+    public class func projectPoint(_ point: [Any]!, pix: DCMPix!, depth: UnsafeMutablePointer<Double>!) -> NSPoint {
+        let p = (point ?? []).compactMap { ($0 as? NSNumber)?.doubleValue }
+        guard p.count == 3, let pix else { return .zero }
+        depth?.pointee = p[2] - pix.originZ
+        return NSMakePoint((p[0] - pix.originX) / pix.pixelSpacingX, (p[1] - pix.originY) / pix.pixelSpacingY)
+    }
 }
 
 public final class VolumePathROI: HorosVolumeLengthROI {}
@@ -230,7 +237,8 @@ public class ImageViewDouble: NSObject {
     public func roiSelectDeselectAll(_ sender: Any?) {}
     @objc(roiSaveSeries:) public func roiSaveSeries(_ sender: Any?) {}
     public func imageView() -> ImageViewDouble { view }
-    public func add(_ roi: HorosVolumeLengthROI, movieIndex: Int) {}
+    public var addedVolumeROIs: [(roi: HorosVolumeLengthROI, movieIndex: Int)] = []
+    public func add(_ roi: HorosVolumeLengthROI, movieIndex: Int) { addedVolumeROIs.append((roi, movieIndex)) }
 }
 
 /// The target of ROI > Export ROIs as CSV…, after which the JSON item goes.
@@ -256,6 +264,9 @@ func finish() -> Never {
 let work = URL(fileURLWithPath: CommandLine.arguments[1])
 let viewer = ViewerController()
 let pixes = [DCMPix(sop: "1.2.3.4.1", number: 1, z: 0), DCMPix(sop: "1.2.3.4.2", number: 2, z: 5)]
+// The second image is shifted in its plane, so that where a vertex projects
+// tells which image it was projected on.
+pixes[1].originX = -20; pixes[1].originY = -18
 viewer.pixes = [NSMutableArray(array: pixes)]
 
 func make(_ type: ToolMode, _ name: String, on pix: DCMPix) -> ROI {
@@ -274,7 +285,35 @@ func fill() {
     text.comments = "anchored"
     let length = make(.tMesure, "Length", on: pixes[1])
     length.points = NSMutableArray(array: [MyPoint(NSMakePoint(5, 5)), MyPoint(NSMakePoint(20, 5))])
-    viewer.rois = [NSMutableArray(array: [NSMutableArray(array: [line, point, text]), NSMutableArray(array: [length])])]
+    // An open polygon placed on both images: the path through the volume,
+    // anchored on image 2 as it is listed on every image.
+    let path = VolumePathROI(type: .tOPolygon, 0.5, 0.5, NSMakePoint(-16, -16))!
+    path.name = "Path"
+    path.volumeLength = ["version": NSNumber(value: 1), "id": "path-1", "series": "1.2.3.4.series", "frameOfReference": "1.2.3.4.for",
+                         "temporalIndex": NSNumber(value: 0), "smoothed": NSNumber(value: true),
+                         "points": [[NSNumber(value: -11), NSNumber(value: -11), NSNumber(value: 0)],
+                                    [NSNumber(value: -6), NSNumber(value: -6), NSNumber(value: 5)],
+                                    [NSNumber(value: -1), NSNumber(value: -9), NSNumber(value: 5)]]]
+    path.originalIndexForAlias = 1
+    // Its smoothing is in its payload; a spline flag must not go with it.
+    path.isSpline = true
+    // A layer is an image: the format has no record for it.
+    let layer = make(.tLayerROI, "Overlay", on: pixes[0])
+    // A path with one vertex is no path: there is nothing to write.
+    let broken = VolumePathROI(type: .tOPolygon, 0.5, 0.5, NSMakePoint(-16, -16))!
+    broken.name = "Broken path"
+    broken.volumeLength = ["version": NSNumber(value: 1), "id": "path-2", "series": "1.2.3.4.series", "frameOfReference": "1.2.3.4.for",
+                           "temporalIndex": NSNumber(value: 0), "smoothed": NSNumber(value: false),
+                           "points": [[NSNumber(value: -11), NSNumber(value: -11), NSNumber(value: 0)]]]
+    // A path measured on another series of a 4D viewer: the file holds one
+    // series, and its reader would refuse the whole file for it.
+    let elsewhere = VolumePathROI(type: .tOPolygon, 0.5, 0.5, NSMakePoint(-16, -16))!
+    elsewhere.name = "Other path"
+    elsewhere.volumeLength = ["version": NSNumber(value: 1), "id": "path-3", "series": "1.2.3.4.other", "frameOfReference": "1.2.3.4.for",
+                              "temporalIndex": NSNumber(value: 0), "smoothed": NSNumber(value: false),
+                              "points": [[NSNumber(value: -11), NSNumber(value: -11), NSNumber(value: 0)], [NSNumber(value: -6), NSNumber(value: -6), NSNumber(value: 5)]]]
+    viewer.rois = [NSMutableArray(array: [NSMutableArray(array: [line, point, text, path, layer, broken, elsewhere]),
+                                          NSMutableArray(array: [length, path, broken, elsewhere])])]
 }
 func clear() { viewer.rois = [NSMutableArray(array: [NSMutableArray(), NSMutableArray()])] }
 func slice(_ i: Int) -> [ROI] { (viewer.roiList(0).object(at: i) as! NSArray).map { $0 as! ROI } }
@@ -284,12 +323,32 @@ func points(_ roi: ROI?) -> [NSPoint] { (roi?.points ?? NSMutableArray()).map { 
 fill()
 let exported = work.appendingPathComponent("rois780.json")
 do { try viewer.exportROIInterchange(to: exported) } catch { failures.append("export refused the series: \(error)"); finish() }
+let leftOut = viewer.interchangeSeries(includingROIs: true).skippedROIs
+check(leftOut.count == 3, "the export left out \(leftOut.count) ROIs, not the layer, the broken path and the other series' path: \(leftOut)")
+check(leftOut.contains { $0.contains("\"Overlay\" on image 1") && $0.contains("layer") }, "the export does not say it left the layer out: \(leftOut)")
+check(leftOut.contains { $0.contains("\"Broken path\" on image 1") && $0.contains("incomplete geometry") },
+      "the export does not say it left out the path without its vertices: \(leftOut)")
+check(leftOut.contains { $0.contains("\"Other path\" on image 1") && $0.contains("another series") },
+      "the export does not say it left out the path of another series: \(leftOut)")
 let json = try! JSONSerialization.jsonObject(with: Data(contentsOf: exported)) as! [String: Any]
 let records = (json["images"] as! [[String: Any]]).flatMap { $0["rois"] as! [[String: Any]] }
 let textRecord = records.first { $0["type"] as? String == "text" }
 let textPoints = textRecord?["points"] as? [[Double]] ?? []
 check(textPoints == [[40.5, 22.25]], "the text ROI is exported with points \(textPoints), not its anchor [[40.5, 22.25]]")
 check((textRecord?["pointsPatient"] as? [[Double]])?.first == [4.25, -4.875, 0], "the text ROI's patient point is not its anchor in millimetres")
+check(json["version"] as? Int == 3, "a document with a path is version \(String(describing: json["version"])), not 3")
+let pathRecords = records.filter { $0["volumePath"] != nil }
+check(pathRecords.count == 1, "the path is exported \(pathRecords.count) times, not once")
+let pathRecord = pathRecords.first ?? [:]
+let pathPayload = pathRecord["volumePath"] as? [String: Any] ?? [:]
+check(pathPayload["points"] as? [[Double]] == [[-11, -11, 0], [-6, -6, 5], [-1, -9, 5]], "the path's vertices are \(String(describing: pathPayload["points"]))")
+check(pathPayload["smoothed"] as? Bool == true && pathPayload["id"] as? String == "path-1", "the path lost its smoothing or identity")
+check(pathRecord["typeCode"] as? Int == 10 && pathRecord["isSpline"] == nil, "the path is not an open polygon without a spline flag")
+check(pathRecord["points"] as? [[Double]] == [[18, 14], [28, 24], [38, 18]], "the path's preview is \(String(describing: pathRecord["points"])), not its vertices projected on image 2")
+check(pathRecord["pointsPatient"] as? [[Double]] == [[-11, -11, 0], [-6, -6, 5], [-1, -9, 5]], "the path's patient points are not its vertices")
+let pathImage = (json["images"] as! [[String: Any]]).first { ($0["rois"] as! [[String: Any]]).contains { $0["volumePath"] != nil } }
+check(pathImage?["index"] as? Int == 1, "the path is listed under image \(String(describing: pathImage?["index"])), not its anchor, image 2")
+check(!records.contains { ["Overlay", "Broken path", "Other path"].contains($0["name"] as? String ?? "") }, "a ROI left out was written")
 
 // Import into the cleared series.
 clear()
@@ -309,6 +368,50 @@ check(text?.name == "GSPS label" && text?.comments == "anchored", "the text ROI 
 check(first.first { $0.type == .t2DPoint }?.rect.origin == NSMakePoint(12, 14), "the 2D point moved")
 check(points(first.first { $0.type == .tOPolygon }) == [NSMakePoint(10, 10), NSMakePoint(30, 20), NSMakePoint(40, 12)], "the polyline changed")
 check(points(second.first) == [NSMakePoint(5, 5), NSMakePoint(20, 5)], "the Length changed")
+let importedPaths = viewer.addedVolumeROIs.filter { $0.roi is VolumePathROI }
+check(importedPaths.count == 1 && importedPaths.first?.movieIndex == 0, "the import made \(importedPaths.count) paths, not one of time point 1")
+let importedPath = importedPaths.first?.roi
+let importedVertices = (importedPath?.volumeLength?["points"] as? [[Double]]) ?? []
+check(importedVertices == [[-11, -11, 0], [-6, -6, 5], [-1, -9, 5]], "the imported path has vertices \(importedVertices)")
+check(importedPath?.volumeLength?["smoothed"] as? Bool == true && importedPath?.isSpline == false && importedPath?.name == "Path",
+      "the imported path lost its smoothing or name, or took a spline flag")
+
+// A path record that says it is a spline: its smoothing is in its payload.
+var splined = json
+splined["images"] = (json["images"] as! [[String: Any]]).map { image -> [String: Any] in
+    var image = image
+    image["rois"] = (image["rois"] as! [[String: Any]]).map { roi -> [String: Any] in
+        var roi = roi
+        if roi["volumePath"] != nil { roi["isSpline"] = true }
+        return roi
+    }
+    return image
+}
+let splinedURL = work.appendingPathComponent("rois-spline.json")
+try! JSONSerialization.data(withJSONObject: splined).write(to: splinedURL)
+clear(); viewer.addedVolumeROIs = []
+do {
+    try viewer.importROIInterchange(fromPath: splinedURL.path)
+    let splinedPath = viewer.addedVolumeROIs.first { $0.roi is VolumePathROI }?.roi
+    check(splinedPath != nil && splinedPath?.isSpline == false, "a path record with a spline flag imported a path that took it")
+} catch {
+    failures.append("a path record with a spline flag is refused: \((error as NSError).localizedDescription)")
+}
+
+// A series with nothing the format holds: the error says why, the first
+// reasons listed and the rest counted, so that the alert fits the screen.
+let only = ViewerController()
+only.pixes = [NSMutableArray(array: pixes)]
+only.rois = [NSMutableArray(array: [NSMutableArray(array: (1...6).map { make(.tLayerROI, "Layer \($0)", on: pixes[0]) }), NSMutableArray()])]
+do {
+    try only.exportROIInterchange(to: work.appendingPathComponent("layers.json"))
+    failures.append("a series of layers only was exported")
+} catch {
+    let lines = (error as NSError).localizedDescription.components(separatedBy: "\n")
+    check(lines.first == "None of the ROIs of this series can be exported." && lines.count == 6
+          && lines[1].contains("\"Layer 1\"") && lines.last == "… and 2 more.",
+          "the refusal of a series of layers reads \(lines)")
+}
 
 // A file written before the fix: the text ROI has no position left.
 var legacy = json
@@ -336,7 +439,7 @@ do {
 }
 
 if failures.isEmpty {
-    print("PASS: polyline, 2D point, text label and Length survive export and import; a positionless text label from an old file is skipped and reported")
+    print("PASS: polyline, 2D point, text label, Length and a path through the volume survive export and import; a layer, a path without vertices and a path of another series are left out and said, capped when many; a path takes no spline flag either way; a positionless text label from an old file is skipped and reported")
 }
 finish()
 '''

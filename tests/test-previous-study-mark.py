@@ -21,11 +21,13 @@ study is in (0, registered), or the newest one open in a viewer (1). The
 database is asked where the viewers are marked, never where a view draws, and
 what it answered is kept until a database changes; a study a search brought
 from another local database is looked up in its own database. A second check,
-PreviousExamColoursLoneWindow (off as registered), gives a window alone on
-screen the colours of a previous exam; without it that window has the label
-only. A change of either marks the viewers again and draws them again. Both
-controls are in the pane's nib, once in each copy, under the check of the
-label, with their texts in every catalog.
+PreviousExamColoursLoneWindow (on as registered), gives a window alone on
+screen the colours of a previous exam, so that its label and its colours say
+the same; turned off, that window has the label only. A user who turned it
+off has false stored, which is read before the registered value. A change of
+either marks the viewers again and draws them again. Both controls are in the
+pane's nib, once in each copy, under the check of the label, with their texts
+in every catalog.
 
 The mark and the colours are the windows', not the series list's: a build of
 a list that is hidden makes no cell and marks the windows all the same
@@ -67,6 +69,7 @@ root = Path(__file__).resolve().parents[1]
 driver = r'''
 import AppKit
 import IsiXImaging
+import IsiXPreferences
 
 func check(_ condition: Bool, _ message: String) {
     if !condition { FileHandle.standardError.write(("FAIL: " + message + "\n").data(using: .utf8)!); exit(1) }
@@ -134,9 +137,14 @@ MainActor.assumeIsolated {
     let label = PreviousStudyMark.label
     check(label.frameSize.width > 60 && label.frameSize.height >= 18, "label size \(label.frameSize)")
     check(PreviousStudyMark.label === label, "the label is made once")
-    // Nothing written: the database is the reference, and a window alone on screen keeps the current study's colours.
+    // Nothing written, the factory settings registered as the application registers them: the database is the
+    // reference, and a window alone on screen that shows a previous exam has its colours. Registered only, in
+    // memory: nothing is stored in the preferences of this probe.
+    check(!PreviousStudyMark.coloursLoneWindow, "nothing registered yet")
+    let environment = PreferenceEnvironment(viewer: true, appStore: false, hostName: nil, graphicsMemory: 1 << 30)
+    UserDefaults.standard.register(defaults: DefaultPreferences.defaults(in: environment, store: MemoryPreferences()) as? [String: Any] ?? [:])
     check(PreviousStudyMark.reference == .database, "the reference of a previous exam is the database until chosen otherwise")
-    check(!PreviousStudyMark.coloursLoneWindow, "a window alone on screen has the colours of a previous exam only when asked")
+    check(PreviousStudyMark.coloursLoneWindow, "a window alone on screen has the colours of a previous exam until turned off")
 }
 print("ok")
 '''
@@ -366,8 +374,8 @@ if default_preferences.registered().get('ShowPreviousExamLabel') is not True:
 reference = default_preferences.registered().get('PreviousExamReference')
 if type(reference) is not int or reference != 0:
     fail('the database is not the registered reference of a previous exam')
-if default_preferences.registered().get('PreviousExamColoursLoneWindow') is not False:
-    fail('a window alone on screen has the colours of a previous exam as registered')
+if default_preferences.registered().get('PreviousExamColoursLoneWindow') is not True:
+    fail('a window alone on screen does not have the colours of a previous exam as registered')
 mark = (root / 'Horos/Sources/PreviousStudyMark.swift').read_text()
 if 'defaultsKey = ViewerPreferences.showPreviousExamLabel.name' not in mark \
         or 'PreferencesSource.process.preferences[ViewerPreferences.showPreviousExamLabel]' not in mark:

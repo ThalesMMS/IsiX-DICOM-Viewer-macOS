@@ -168,44 +168,50 @@ extension ROI {
             if !change { return }
 
             let ratioX = _pixelSpacingX / Double(ipixelSpacingx), ratioY = _pixelSpacingY / Double(ipixelSpacingy)
-            var offset = NSPoint.zero
+            let offset = ROIPlanarGeometry.translation(
+                from: _imageOrigin, spacing: CGSize(width: _pixelSpacingX, height: _pixelSpacingY),
+                to: iimageOrigin, newSpacing: CGSize(width: Double(ipixelSpacingx), height: Double(ipixelSpacingy)),
+                centres: _pix?.originIsFirstPixelCentre ?? viewImage?.originIsFirstPixelCentre ?? true)
             // Following the image is not an edit: the move is made as if the ROI
             // were selected and free, whatever its mode and its lock.
             let modeSaved = mode, lockSaved = _locked
             mode = ROI_selected
             _locked = false
 
-            if _type == .tPlain {
-                // The height scales by the horizontal ratio, as it always did.
+            if _type == .tPlain, mask.width > 0, mask.height > 0, mask.buffer != nil {
                 let oldWidth = mask.width, oldHeight = mask.height
-                mask.width = ROIBrushMask.int32(Double(mask.width) * ratioX)
-                mask.height = ROIBrushMask.int32(Double(mask.height) * ratioX)
-                let newBuffer = ROIBrushMask.rescaled(mask.buffer, width: oldWidth, height: oldHeight, to: mask.width, mask.height)
-                mask.upLeftX = ROIBrushMask.int32(Double(mask.upLeftX) * ratioX)
-                mask.upLeftY = ROIBrushMask.int32(Double(mask.upLeftY) * ratioY)
+                let width = Swift.max(1, ROIBrushMask.int32((Double(oldWidth) * ratioX).rounded()))
+                let height = Swift.max(1, ROIBrushMask.int32((Double(oldHeight) * ratioY).rounded()))
+                guard let newBuffer = ROIBrushMask.rescaled(mask.buffer, width: oldWidth, height: oldHeight, to: width, height) else {
+                    mode = modeSaved
+                    _locked = lockSaved
+                    return
+                }
+                mask.width = width
+                mask.height = height
+                // A mask can only move by whole pixels. Round once, after
+                // translating and scaling its upper left corner together.
+                mask.upLeftX = ROIBrushMask.int32(((Double(mask.upLeftX) + offset.x) * ratioX).rounded(.toNearestOrEven))
+                mask.upLeftY = ROIBrushMask.int32(((Double(mask.upLeftY) + offset.y) * ratioY).rounded(.toNearestOrEven))
                 mask.downRightX = mask.upLeftX &+ mask.width
                 mask.downRightY = mask.upLeftY &+ mask.height
-
-                offset.x = (_imageOrigin.x - iimageOrigin.x) / CGFloat(_pixelSpacingX)
-                offset.y = (_imageOrigin.y - iimageOrigin.y) / CGFloat(_pixelSpacingY)
-                offset.x *= CGFloat(ratioX)
-                offset.y *= CGFloat(ratioY)
-                roiMove(offset, sendNotification)
 
                 if let old = mask.buffer { free(old) }
                 mask.buffer = newBuffer
                 textureBufferHasChanged()
-            } else {
-                offset.x = (_imageOrigin.x - iimageOrigin.x) / CGFloat(_pixelSpacingX)
-                offset.y = (_imageOrigin.y - iimageOrigin.y) / CGFloat(_pixelSpacingY)
+                // Keep the move notification as well as the spacing change.
+                if sendNotification {
+                    forgetStatistics()
+                    postChange()
+                }
+            } else if _type != .tPlain {
                 roiMove(offset, sendNotification)
 
                 if let pix = _pix, inImageCheck {
                     let imRect = NSRect(x: 0, y: 0, width: CGFloat(pix.pwidth), height: CGFloat(pix.pheight))
                     var inImage = false
-                    // The vertical position scales by the horizontal ratio here too.
                     for case let pt as MyPoint in self.points
-                        where ROI.pointInRect(NSPoint(x: Double(pt.x) * ratioX, y: Double(pt.y) * ratioX), imRect) {
+                        where ROI.pointInRect(NSPoint(x: Double(pt.x) * ratioX, y: Double(pt.y) * ratioY), imRect) {
                         inImage = true
                         break
                     }

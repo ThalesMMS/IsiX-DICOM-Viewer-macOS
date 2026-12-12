@@ -409,11 +409,15 @@ PROBE = r'''
 - (id) imageObj { return @{@"sopInstanceUID": @"sop", @"frameID": @0}; }
 @end
 
-// An image of the series: 0.5 by 2 mm pixels, 1 mm thick, at `z`.
+// An image of the series: 0.5 by 2 mm pixels, 1 mm thick, at `z`. Its
+// position is the centre of its first pixel, as an image read from a file has
+// it, and the corner of that pixel, from which the points of an image are
+// counted, is at (0, 0, z).
 static ProbePix *pix( NSArray *o, double z)
 {
     ProbePix *p = [ProbePix pixWithSpacing: 0.5 originZ: z];
     double origin[ 3] = { 0, 0, z};
+    for( int i = 0; i < 3; i++) origin[ i] += 0.25 * [o[ i] doubleValue] + 1 * [o[ 3 + i] doubleValue];
     [p setOriginDouble: origin];
     [p lengthOrientation: o];
     p.pixelSpacingY = 2; p.pixelRatio = 4; p.sliceThickness = 1;
@@ -445,6 +449,9 @@ int main( int argc, const char **argv) { @autoreleasepool {
     check( [HorosVolumeLengthROI validGeometry: p]);
     NSArray *a = [HorosVolumeLengthROI patientPoint: NSMakePoint( 2, 3) pix: p];
     check( [a[ 0] doubleValue] == 1 && [a[ 1] doubleValue] == 6);
+    // The centre of the first pixel, half a pixel in, is the image's position.
+    a = [HorosVolumeLengthROI patientPoint: NSMakePoint( 0.5, 0.5) pix: p];
+    check( [a[ 0] doubleValue] == p.originX && [a[ 1] doubleValue] == p.originY && p.originX == 0.25 && p.originY == 1);
     double depth; NSPoint pt = [HorosVolumeLengthROI projectPoint: @[@1,@6,@7] pix: p depth: &depth];
     check( pt.x == 2 && pt.y == 3 && depth == 7);
     ProbeView *v = view;

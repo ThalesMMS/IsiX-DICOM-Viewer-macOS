@@ -182,4 +182,42 @@ struct QueryControllerDistantStudies: DistantStudyQuerying {
     static func nodes(of summaries: [DistantStudySummary]) -> [DCMTKStudyQueryNode] {
         summaries.compactMap { ($0.node as? DistantQueryNode)?.node }
     }
+
+    // MARK: The filter of a smart album
+
+    /// The nodes the filter of a smart album keeps, as a study of a node
+    /// meets it (DistantStudyAlbumFilter); all of them without a filter. A
+    /// filter that raises leaves out the studies it raised on, and one that
+    /// cannot be rewritten all of them: what an album retrieves by itself
+    /// must have passed its filter.
+    static func nodes(_ nodes: [DCMTKStudyQueryNode], keptByAlbumFilter albumFilter: NSPredicate?) -> [DCMTKStudyQueryNode] {
+        guard let albumFilter else { return nodes }
+        var filter: NSPredicate?
+        // What the rewrite raised is not logged: its reason quotes the album's
+        // predicate, whose values can be a patient's name or ID.
+        if HorosObjCException.caught({ filter = DistantStudyAlbumFilter.predicate(forAlbumFilter: albumFilter) }) != nil {
+            NSLog("The filter of a smart album could not be applied to the studies of the DICOM nodes; none is listed")
+            return []
+        }
+        guard let filter else { return [] }
+        var raisedOn = 0
+        let kept = nodes.filter { node in
+            var keeps = false
+            if HorosObjCException.caught({ keeps = filter.evaluate(with: node) }) != nil { raisedOn += 1 }
+            return keeps
+        }
+        if raisedOn > 0 {
+            NSLog("The filter of a smart album raised on %d studies of the DICOM nodes, which it leaves out", raisedOn)
+        }
+        return kept
+    }
+
+    /// The summaries whose studies the filter of a smart album keeps.
+    static func summaries(_ summaries: [DistantStudySummary], keptByAlbumFilter albumFilter: NSPredicate?) -> [DistantStudySummary] {
+        guard albumFilter != nil else { return summaries }
+        let kept = Set(nodes(nodes(of: summaries), keptByAlbumFilter: albumFilter).map(ObjectIdentifier.init))
+        return summaries.filter { summary in
+            (summary.node as? DistantQueryNode).map { kept.contains(ObjectIdentifier($0.node)) } ?? false
+        }
+    }
 }

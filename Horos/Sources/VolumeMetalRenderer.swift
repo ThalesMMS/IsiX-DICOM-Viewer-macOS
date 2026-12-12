@@ -491,6 +491,49 @@ public final class VolumeMetalRenderer {
         uint3 grid = (uint3(dims) + 7) / 8;
         if (lane == 0) ranges[(brick.z * grid.y + brick.y) * grid.x + brick.x] = partial[0];
     }
+    #if VOLUME_CINEMATIC
+    // One independent stream for each pixel and sample. Keep the upper
+    // bits, so the threshold is always strictly below one.
+    static float uniformSample(thread uint &state) {
+        state = state * 747796405u + 2891336453u;
+        uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+        return float(((word >> 22u) ^ word) >> 8u) * (1.0 / 16777216.0);
+    }
+
+    // One scattering event, lit by the environment and an extended source
+    // above and to the left of the camera. Integrate transmittance towards
+    // the sampled point on the light, in millimetres as on the primary ray.
+    static float illumination(texture3d<float, access::sample> volume, constant Params &p,
+                              device const float *opacity, float3 v, float3 dims, thread uint &state) {
+        float angle = 6.2831853 * uniformSample(state);
+        float radius = 0.32 * sqrt(uniformSample(state));
+        float3 light = normalize(-p.forward.xyz + (-0.65 + radius * cos(angle)) * p.right.xyz
+                                 + (0.85 + radius * sin(angle)) * p.up.xyz);
+        float3 delta = (p.worldToVoxel * float4(light, 0.0)).xyz;
+        float3 gradient = (float4(scalarGradient(volume, v, dims), 0.0) * p.worldToVoxel).xyz;
+        float diffuse = length(gradient) > 1e-5 ? max(0.0, dot(-normalize(gradient), light)) : 0.0;
+        float visibility = 1.0, step = p.clip.w;
+        float3 lo = p.cropMin.w != 0.0 ? p.cropMin.xyz : float3(-0.5);
+        float3 hi = p.cropMin.w != 0.0 ? p.cropMax.xyz : dims - 0.5;
+        for (uint i = 1; i <= p.size.z; ++i) {
+            float3 q = v + delta * (float(i) * step);
+            if (any(q < lo) || any(q > hi)) break;
+            bool clipped = false;
+            for (uint j = 0; j < p.clipping.x; ++j)
+                if (dot(p.planes[j], float4(q, 1.0)) < 0.0) { clipped = true; break; }
+            if (clipped) break;
+            bool inside;
+            float value = sampleVolume(volume, q, inside, true);
+            if (!inside) break;
+            float w = clamp((value - p.window.x) / p.window.y + 0.5, 0.0, 1.0);
+            float a = opacity[uint(w * float(p.clipping.z) + 0.5)];
+            if (a > 0.0) visibility *= pow(1.0 - a, step);
+            if (visibility < 0.005) break;
+        }
+        // Isotropic scattering with a diffuse component at boundaries.
+        return 0.18 + visibility * (0.25 + 0.85 * diffuse);
+    }
+    #endif
     kernel void volumeRender(texture3d<float, access::sample> volume [[texture(0)]],
                              texture2d<float, access::read> clut [[texture(1)]],
                              texture2d<float, access::write> picture [[texture(2)]],
@@ -589,6 +632,13 @@ public final class VolumeMetalRenderer {
             // ten-thousandth of a step, so float rounding of the exit distance
             // does not drop a boundary sample the oracle keeps.
             float step = p.clip.w;
+            #if VOLUME_CINEMATIC
+            bool cinematic = p.windowCenter.w > 0.0;
+            uint state = gid.y * p.size.x + gid.x + uint(p.windowCenter.w) * 0x9e3779b9u;
+            float threshold = uniformSample(state);
+            float transmittance = 1.0;
+            if (cinematic) tStart = min(tEnd, tStart + step * uniformSample(state));
+            #endif
             float slack = step * 1.0e-4;
             uint steps = min(uint((tEnd - tStart + slack) / step) + 1u, p.size.z);
             for (uint s = 0; s < steps; ++s) {
@@ -724,6 +774,16 @@ public final class VolumeMetalRenderer {
                     if (alpha <= 0.0) continue;
                     alpha = 1.0 - pow(1.0 - alpha, step);
                     float3 colour = clut.read(uint2(index, 0)).rgb;
+                    #if VOLUME_CINEMATIC
+                    if (cinematic) {
+                        // Sample the first event from the accumulated opacity.
+                        // A ray with no event keeps the background.
+                        transmittance *= 1.0 - alpha;
+                        if (1.0 - transmittance <= threshold) continue;
+                        acc = float4(colour * illumination(volume, p, opacity, v, dims, state), 1.0);
+                        break;
+                    }
+                    #endif
                     if (p.window.w != 0.0) {
                         // Gradient in world space: covector transformed by the inverse transpose.
                         float3 gradient = (float4(scalarGradient(volume, v, dims), 0.0) * p.worldToVoxel).xyz;
@@ -795,6 +855,22 @@ public final class VolumeMetalRenderer {
     /// layers runs the kernel that knows none, and binds nothing for them.
     private var maskPipelines: (render: MTLComputePipelineState, bricks: MTLComputePipelineState)?
     private let macros: [String: Bool]
+    /// The regular pipeline stays independent of the stochastic shader.
+    var cinematicSample: UInt32 = 0
+    private var cinematicPipeline: MTLComputePipelineState?
+
+    private func scatteringKernel() throws -> MTLComputePipelineState {
+        if let cinematicPipeline { return cinematicPipeline }
+        var options = macros
+        options["VOLUME_CINEMATIC"] = true
+        let (pipelines, _) = try MetalComputePipelineCache.pipelines(
+            device: device, configuration: MetalComputePipelineCache.Configuration(
+                source: Self.shader, macros: options, functions: ["volumeRender"]))
+        let made = pipelines["volumeRender"]!
+        cinematicPipeline = made
+        return made
+    }
+
     /// How uploads and renders reach the GPU; the kernels and their results are the same on either.
     public let backend: MetalComputeBackend
     /// The Metal 4 submitter, held as an object because its class exists only from macOS 26; nil on Metal 3.
@@ -859,8 +935,9 @@ public final class VolumeMetalRenderer {
         submitterObject = backend == .metal4 ? try MetalComputeBackend.submitter(for: device) : nil
         // Compiled once per device and option combination, shared with every other VR engine. Hardware
         // filtering enters the key as the device resolves it.
-        macros = ["VOLUME_HARDWARE_FILTERING": hardwareFiltering && device.supports32BitFloatFiltering,
-                  "VOLUME_EMPTY_SPACE_SKIP": emptySpaceSkipping]
+        let options = ["VOLUME_HARDWARE_FILTERING": hardwareFiltering && device.supports32BitFloatFiltering,
+                       "VOLUME_EMPTY_SPACE_SKIP": emptySpaceSkipping]
+        macros = options
         let (pipelines, compiled) = try MetalComputePipelineCache.pipelines(
             device: device,
             configuration: MetalComputePipelineCache.Configuration(
@@ -1244,6 +1321,9 @@ public final class VolumeMetalRenderer {
             planes: (Self.noPlanes, Self.noPlanes, Self.noPlanes, Self.noPlanes),
             clipping: SIMD4(UInt32(request.clippingPlanes.count), request.geometryDepth == nil ? 0 : 1,
                             UInt32(request.transfer.opacity.count - 1), colourVolume ? 1 : 0))
+        let scattering = cinematicSample > 0 && request.mode == .composite && !colourVolume && masks.count == 0
+        let pipeline = scattering ? try scatteringKernel() : self.pipeline
+        if scattering { params.windowCenter.w = Float(cinematicSample) }
         withUnsafeMutableBytes(of: &params.planes) { raw in
             for (index, plane) in request.clippingPlanes.enumerated() { raw.storeBytes(of: plane, toByteOffset: index * 16, as: SIMD4<Float>.self) }
         }
@@ -1318,6 +1398,10 @@ public final class VolumeMetalRenderer {
 @objc(HorosVolumeRenderer)
 public final class VolumeRendererBridge: NSObject {
     private let engine: VolumeMetalRenderer
+    var cinematicSample: UInt32 {
+        get { engine.cinematicSample }
+        set { engine.cinematicSample = newValue }
+    }
     @objc public private(set) var lastMilliseconds: Double = 0
     // The host sends its opacity curve with every frame; the table is recomputed only when the points change,
     // and the kept table lets the engine recognise its opacities without comparing them.

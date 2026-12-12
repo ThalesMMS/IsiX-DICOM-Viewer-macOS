@@ -103,7 +103,8 @@ check('orthogonal: a single press starts unmarked',
 check('orthogonal: a move of a marked press does nothing',
       bool(o_dragged) and o_dragged[0] == 'if pressChangedLayout { return }')
 check('orthogonal: the release unmarks the press and ends as any other',
-      o_up[:2] == ['pressChangedLayout = false', 'super.mouseUp(with: event)'])
+      o_up[:3] == ['pressChangedLayout = false', 'if IsiXPluginHost.shared.mpr.take(event, in: self) { return }',
+                   'super.mouseUp(with: event)'])
 
 if failures:
     print('FAIL: ' + '; '.join(failures))

@@ -50,12 +50,16 @@ import process_graph_stand_in  # the Metal sources read their development switch
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--case', choices=('all', 'scalar-copy'), default='all')
+parser.add_argument('--case', choices=('all', 'scalar-copy', 'cinematic'), default='all')
+parser.add_argument('--ct', type=Path, help='Optional 512³ Float32 HU volume for the cinematic case, x fastest')
+parser.add_argument('--spacing', type=float, nargs=3, metavar=('X', 'Y', 'Z'), help='CT voxel size in mm')
 parser.add_argument('--revision')
 parser.add_argument('--benchmark', action='store_true')
 parser.add_argument('--optimization', choices=('debug','release'), default='release')
 parser.add_argument('--keep', type=Path)
 args = parser.parse_args()
+if args.ct and (args.case != 'cinematic' or not args.spacing):
+    parser.error('--ct requires --case cinematic and --spacing X Y Z')
 
 W, H, D = 8, 8, 6
 
@@ -319,8 +323,94 @@ struct Case: Encodable {
 }
 
 @main struct Check {
+    #if VOLUME_TEST_SCENE
+    static func cinematic(_ device: MTLDevice) throws {
+        let args = CommandLine.arguments
+        let ct = args.count > 1
+        let n = ct ? 512 : 64
+        let pitch = ct ? SIMD3<Float>(Float(args[2])!, Float(args[3])!, Float(args[4])!) : SIMD3(repeating: 1)
+        let transform = simd_float4x4(diagonal: SIMD4(pitch, 1))
+        let data = ct ? try Data(contentsOf: URL(fileURLWithPath: args[1]), options: .mappedIfSafe)
+                      : voxels(n, n, n) { x, y, z in
+                          let dx = x - 32, dy = y - 32, dz = z - 32
+                          return dx*dx + dy*dy + dz*dz < 24*24 ? 550 : -1000
+                      }
+        let before = device.currentAllocatedSize
+        let engine = try VolumeMetalRenderer(device: device)
+        try engine.upload(ResliceVolume(width: n, height: n, depth: n, voxels: data, voxelToWorld: transform))
+        let centre = Float(n - 1) * pitch / 2
+        let camera = try VolumeCamera(position: centre - SIMD3(0, Float(n) * pitch.y * 2, 0),
+                                      focalPoint: centre, viewUp: SIMD3(0, 0, 1), parallel: true,
+                                      parallelScale: Float(n) * pitch.x / 2, viewAngle: 30, clippingRange: nil)
+        let opacity: [Float] = (0..<256).map { i in min(0.6, max(0, Float(i - 95) / 180)) }
+        let transfer = try VolumeTransferFunction(level: 400, width: 1600, colour: clutData(grey), opacity: opacity)
+        func frame(_ sample: Int, cropped: Bool = false) throws -> VolumeRenderResult {
+            #if !DVR_BASELINE
+            engine.cinematicSample = UInt32(sample)
+            #endif
+            let crop: (SIMD3<Float>, SIMD3<Float>)? = cropped ?
+                (.zero, SIMD3(Float(n / 2 - 1), Float(n - 1), Float(n - 1))) : nil
+            let request = try VolumeRenderRequest(camera: camera, transfer: transfer, mode: .composite,
+                                                  shading: VolumeShading(enabled: true), crop: crop,
+                                                  width: n, height: n, sampleStep: pitch.y * 0.75)
+            return try engine.render(request)
+        }
+        let regular = try frame(0).bgra
+        let times = try (0..<31).map { _ in try frame(0).milliseconds }.sorted()
+        print("DVR median ms", times[15], "p95", times[29])
+        #if DVR_BASELINE
+        return
+        #endif
+        let first = try frame(1).bgra
+        let clipped = try frame(1, cropped: true).bgra
+        let repeatFirst = try frame(1).bgra
+        let second = try frame(2).bgra
+        let repeatRegular = try frame(0).bgra
+        precondition(first == repeatFirst && first != second && regular == repeatRegular)
+        precondition(first != clipped && first != regular)
+        var kept = 0
+        for i in 0..<(n*n) {
+            if i % n >= n/2 { precondition(clipped[4*i] == 0) }
+            else if clipped[4*i] > 0 { kept += 1 }
+        }
+        precondition(kept > 0)
+        print("PASS: reproducible sample, new seed, crop and return to DVR", device.name)
+        print("Metal bytes above baseline", device.currentAllocatedSize - before, "volume", engine.volumeBytes)
+        // Compare independent means for the same fixed scene. The RMS of
+        // their difference divided by sqrt(2) estimates single-image noise.
+        var sum = [Float](repeating: 0, count: n*n), other = sum
+        var renderMS = [Double](), elapsedMS = 0.0
+        for sample in 1...64 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let a = try frame(sample)
+            let b = try frame(sample + 64)
+            a.bgra.withUnsafeBytes { (x: UnsafeRawBufferPointer) in
+                b.bgra.withUnsafeBytes { (y: UnsafeRawBufferPointer) in
+                    for i in sum.indices {
+                        sum[i] += Float(x[i*4])
+                        other[i] += Float(y[i*4])
+                    }
+                }
+            }
+            elapsedMS += Double(DispatchTime.now().uptimeNanoseconds - start) / 2e6
+            renderMS += [a.milliseconds, b.milliseconds]
+            if [1, 16, 64].contains(sample) {
+                var squared = 0.0
+                for i in sum.indices {
+                    let delta = Double(sum[i] - other[i]) / Double(sample)
+                    squared += delta * delta
+                }
+                print("samples", sample, "estimated noise /255", sqrt(squared / Double(2*n*n)),
+                      "wall ms per sequence", elapsedMS, "median render ms", renderMS.sorted()[sample])
+            }
+        }
+    }
+    #endif
     static func main() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { exit(2) }
+        #if VOLUME_TEST_SCENE
+        return try cinematic(device)
+        #endif
         let backend: MetalComputeBackend = CommandLine.arguments.last == "metal4" ? .metal4 : .metal3
         if backend == .metal4 && !Metal4ComputeSubmitter.isSupported(device) { exit(3) }
         let engine = try VolumeMetalRenderer(device: device, hardwareFiltering: CommandLine.arguments.last != "manual", emptySpaceSkipping: CommandLine.arguments.last != "unskipped", backend: backend)
@@ -755,7 +845,14 @@ def main():
             (work/name).write_bytes(subprocess.check_output(['git','-C',str(root),'show',f'{args.revision}:{path}']) if args.revision else (root/path).read_bytes())
         command = ['xcrun', 'swiftc', '-O' if args.optimization == 'release' else '-Onone', '-D', 'METAL_SUBMISSION_TESTING', '-parse-as-library', '-suppress-warnings',
                    *[str(work / name) for name in sources], *process_graph_stand_in.swift_flags(work / 'isix'), str(work / 'Check.swift'), '-o', str(work / 'check')]
+        if args.case == 'cinematic':
+            command += ['-D', 'VOLUME_TEST_SCENE']
+            if args.revision and args.benchmark:
+                command += ['-D', 'DVR_BASELINE']
         subprocess.run(command, check=True)
+        if args.case == 'cinematic':
+            inputs = [str(args.ct), *map(str, args.spacing)] if args.ct else []
+            return subprocess.run([str(work/'check'), *inputs], timeout=240).returncode
         if args.case == 'scalar-copy':
             for _ in range(2 if args.benchmark else 1):
                 subprocess.run([str(work/'check')], check=True)

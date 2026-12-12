@@ -145,6 +145,22 @@ public struct ImageAttributeReader {
 
         try readSUVParameters(from: dataset)
         try readDetectorGeometry(from: dataset)
+        if attributes.geometry.estimatedRadiographicMagnificationFactor != 0,
+           !attributes.geometry.isOriginDefined,
+           RadiographSpacing.applies(to: dataset.attributeValue(withName: "Modality") as? String),
+           let spacing = dataset.attributeArray(withName: "PixelSpacing"), !spacing.isEmpty {
+            let imager = dataset.attributeArray(withName: "ImagerPixelSpacing") ?? []
+            let detector = imager.count < 2 ? nil : SIMD2(
+                AttributeValueCoercion.number(in: imager, at: 1, name: "ImagerPixelSpacing", file: file),
+                AttributeValueCoercion.number(in: imager, at: 0, name: "ImagerPixelSpacing", file: file))
+            let pixel = SIMD2(attributes.geometry.pixelSpacingX, attributes.geometry.pixelSpacingY)
+            let calibration = dataset.attributeValue(forKey: "0028,0A02") as? String
+                ?? dataset.attributeValue(withName: "PixelSpacingCalibrationType") as? String
+            if !RadiographSpacing.isDetectorSpacing(pixel: pixel, detector: detector, calibration: calibration) {
+                // Only a pending correction is passed to settlePixelSpacing.
+                attributes.geometry.estimatedRadiographicMagnificationFactor = 0
+            }
+        }
         readPhilipsFactor(from: dataset)
         settleRescaleType(of: dataset)
 

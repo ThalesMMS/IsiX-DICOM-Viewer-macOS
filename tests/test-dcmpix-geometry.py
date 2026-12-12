@@ -19,6 +19,10 @@ did it in Objective-C, running the same probe against both:
   crop, -renderNSImageInRectSize:..., -mergeWithDCMPix:offset: and
   -drawImage:inImage:offset:background:transparency:.
 
+Two things are not the Objective-C's and are checked on their own instead: the
+origin of a rendering, by where it puts the rendering's centre, and the pixels
+of a whole number of quarter turns, which are the source's values moved.
+
 Every value is recorded as hexadecimal floating point and every buffer by a hash
 of its bytes. ArbitraryRotate, which the orientation correction rotates with, is
 DCMView's in the application; the probe gives both revisions the same one, the
@@ -253,9 +257,35 @@ static void coordinates( NSArray *list)
 static const float kRotations[] = { 0, 90, 45, -30, 180, 270, 12.5};
 static const float kScales[] = { 1, 0.75, 1.6};
 
+// How far the centre of a rendering lies from the centre of its source, in pixels of the source.
+static NSNumber *centreShift( DCMPix *source, DCMPix *render)
+{
+    if( render == nil) return @(1e9);
+    double a[ 3], b[ 3];
+    [source convertPixDoubleX: ([source pwidth] - 1) / 2. pixY: ([source pheight] - 1) / 2. toDICOMCoords: a pixelCenter: NO];
+    [render convertPixDoubleX: ([render pwidth] - 1) / 2. pixY: ([render pheight] - 1) / 2. toDICOMCoords: b pixelCenter: NO];
+    return @(sqrt( (a[ 0] - b[ 0]) * (a[ 0] - b[ 0]) + (a[ 1] - b[ 1]) * (a[ 1] - b[ 1]) + (a[ 2] - b[ 2]) * (a[ 2] - b[ 2])) / [source pixelSpacingX]);
+}
+
+// Whether a rendering holds the values of its source and no other: moved, not interpolated.
+static NSNumber *sameValues( DCMPix *source, DCMPix *render)
+{
+    long n = [source pwidth] * [source pheight];
+    if( render == nil || [render pwidth] * [render pheight] != n) return @NO;
+    float *a = malloc( n * sizeof( float)), *b = malloc( n * sizeof( float));
+    memcpy( a, [source fImage], n * sizeof( float));
+    memcpy( b, [render fImage], n * sizeof( float));
+    vDSP_vsort( a, n, 1);
+    vDSP_vsort( b, n, 1);
+    BOOL same = memcmp( a, b, n * sizeof( float)) == 0;
+    free( a);
+    free( b);
+    return @(same);
+}
+
 static void rendering( NSArray *list)
 {
-    DCMPix *oblique = list[ 3], *axial = list[ 0];
+    DCMPix *oblique = list[ 3], *axial = list[ 0], *square = list[ 1];
     for( DCMPix *p in @[axial, oblique])
     {
         NSMutableArray *corrected = [NSMutableArray array], *useful = [NSMutableArray array];
@@ -275,6 +305,16 @@ static void rendering( NSArray *list)
     for( int r = 0; r < 7; r++) for( int s = 0; s < 3; s++) for( int f = 0; f < 4; f++)
         [renders addObject: pixState( [oblique renderWithRotation: kRotations[ r] scale: kScales[ s] xFlipped: f & 1 yFlipped: f & 2])];
     record( @"render", renders);
+    NSMutableArray *squareCentres = [NSMutableArray array], *tallCentres = [NSMutableArray array], *moved = [NSMutableArray array];
+    for( int r = 0; r < 7; r++) for( int f = 0; f < 4; f++)
+    {
+        DCMPix *turned = [square renderWithRotation: kRotations[ r] scale: 1 xFlipped: f & 1 yFlipped: f & 2];
+        [squareCentres addObject: centreShift( square, turned)];
+        [tallCentres addObject: centreShift( axial, [axial renderWithRotation: kRotations[ r] scale: 1 xFlipped: f & 1 yFlipped: f & 2])];
+        if( fmodf( kRotations[ r], 90) == 0) [moved addObject: sameValues( square, turned)];
+    }
+    record( @"render-centres", @[squareCentres, tallCentres]);
+    record( @"render-quarter-values", moved);
     record( @"render-background", @[pixState( [oblique renderWithRotation: 30 scale: 1.2 xFlipped: NO yFlipped: YES backgroundOffset: 0]),
                                     pixState( [oblique renderWithRotation: 90 scale: 1 xFlipped: YES yFlipped: NO backgroundOffset: 55.5])]);
 
@@ -390,6 +430,74 @@ def build(revision, folder):
     return roi_harness.build(revision, folder, PROBE, config=configuration, extra_swift=(str(rotation),), dcmpix_swift=keep)
 
 
+# Two things a rendering gives are not the Objective-C's, are left out of the
+# comparison with its records and are checked on their own.
+#
+# Its origin. The Objective-C turned the corner of the turned image around half
+# the image's size and read the result as a pixel index, which counts centres:
+# a quarter turn gave the position of a pixel one pixel outside the image, and
+# the rows of an image whose pixels are not square were not brought back to its
+# own. The origin is now the position of the centre of the rendering's first
+# pixel, checked by where it puts the centre of the rendering.
+#
+# The pixels of a whole number of quarter turns. The Objective-C resampled them
+# as it does any turn; they are now the source's values, moved.
+RENDERS = ('render', 'render-background', 'render-shutter', 'render-in-rect')
+CENTRES, MOVED = 'render-centres', 'render-quarter-values'
+ROTATIONS = (0, 90, 45, -30, 180, 270, 12.5)
+
+
+def quarter_turns(name, count):
+    """The renderings of `name` the probe made with a whole number of quarter turns, by index."""
+    if name == 'render':             # rotation, scale, flips
+        return {i for i in range(count) if ROTATIONS[i // 12] % 90 == 0}
+    if name == 'render-background':  # 30 and 90 degrees
+        return {1}
+    if name == 'render-in-rect':     # size, position, rotation (0 or 30), flip, crop; then one of 15 degrees
+        return {i for i in range(min(count, 32)) if (i // 4) % 2 == 0}
+    return set()
+
+
+def without(value, key):
+    if isinstance(value, dict):
+        return {name: without(item, key) for name, item in value.items() if name != key}
+    if isinstance(value, list):
+        return [without(item, key) for item in value]
+    return value
+
+
+def comparable(records):
+    out = {}
+    for name, value in records.items():
+        if name in (CENTRES, MOVED):
+            continue
+        if name in RENDERS and isinstance(value, list):
+            value = without(value, 'origin')
+            exact = quarter_turns(name, len(value))
+            value = [without(item, 'pixels') if i in exact else item for i, item in enumerate(value)]
+        out[name] = value
+    return out
+
+
+def check_renderings(records, failures):
+    """The centre of a rendering at its own scale is the centre of its source; a quarter turn moves the values."""
+    square, tall = records.get(CENTRES) or ([], [])
+    if len(square) != 28 or len(tall) != 28:
+        failures.append('the centres of the renderings were not recorded')
+        return
+    # Square pixels: exactly, but for single precision. Pixels that are not
+    # square are drawn into a whole number of rows, which the size of a pixel
+    # the rendering states does not follow: less than half a pixel.
+    for name, shifts, limit in (('square', square, 0.01), ('not square', tall, 0.5)):
+        worst = max(shifts)
+        if worst >= limit:
+            failures.append(f'a rendering of an image with {name} pixels has its centre {worst:.3f} pixels from its source\'s '
+                            f'(rendering {shifts.index(worst)}): its origin is not its first pixel\'s')
+    moved = records.get(MOVED) or []
+    if len(moved) != 16 or not all(moved):
+        failures.append(f'a mirror or a quarter turn at its own scale did not keep the values of its source: {moved}')
+
+
 def check_expectations(records, failures):
     """What the records must show whatever the revision: each part did its work."""
     renders = records.get('render', [])
@@ -451,7 +559,8 @@ def main():
         print(f'FAIL: {error}')
         sys.exit(1)
     check_expectations(current, failures)
-    for problem in roi_harness.diff(previous, current):
+    check_renderings(current, failures)
+    for problem in roi_harness.diff(comparable(previous), comparable(current)):
         failures.append('differs from the reference: ' + problem)
     for failure in failures:
         print('FAIL:', failure)

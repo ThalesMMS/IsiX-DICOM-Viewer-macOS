@@ -47,6 +47,8 @@
 #include <dcmtk/dcmjpls/djencode.h>
 #include "HorosJPEG2000Codec.hpp"
 #include "HorosJPEGColourModel.h"
+#include "IsiXJPEGXLCodec.hpp"
+#include <type_traits>
 // Colour support for DicomImage, which the JPEG-LS encoder reads the pixels
 // through (always for near-lossless, and for lossless as it prefers). Without
 // it every RGB image fails "unsupported value for 'PhotometricInterpretation'"
@@ -57,6 +59,15 @@
 // structured report code (dsrimgvl.cc includes the same header), but only as
 // long as that code stays linked.
 #include <dcmtk/dcmimage/diregist.h>
+
+// The codec's own copy of the function table, which the C++ files read
+// without this header, has the same three signatures.
+static_assert(std::is_same<decltype(IsiXJPEGXLFunctions::decode), decltype(IsiXJPEGXLCodecFunctions::decode)>::value,
+              "the JPEG XL decode function of the header and of the codec differ");
+static_assert(std::is_same<decltype(IsiXJPEGXLFunctions::encode), decltype(IsiXJPEGXLCodecFunctions::encode)>::value,
+              "the JPEG XL encode function of the header and of the codec differ");
+static_assert(std::is_same<decltype(IsiXJPEGXLFunctions::release), decltype(IsiXJPEGXLCodecFunctions::release)>::value,
+              "the JPEG XL release function of the header and of the codec differ");
 
 @implementation IsiXDCMTKCodecs
 
@@ -105,14 +116,28 @@
     });
 }
 
++ (BOOL)registerJPEGXLFunctions:(IsiXJPEGXLFunctions)functions error:(NSError **)error
+{
+    return IsiXDCMTKGuard(error, "JPEG XL codec registration", [&]() -> NSError * {
+        const IsiXJPEGXLCodecFunctions codec = {functions.decode, functions.encode, functions.release};
+        const OFCondition result = IsiXJPEGXLRegistration::registerCodecs(codec);
+        if (result == EC_IllegalParameter)
+            return IsiXDCMTKErrorFromCondition(result, @"The JPEG XL codec needs its decode, encode and release functions.");
+        return IsiXDCMTKErrorFromCondition(result);
+    });
+}
+
 + (BOOL)cleanupCodecs:(NSError **)error
 {
     return IsiXDCMTKGuard(error, "codec cleanup", []() -> NSError * {
         DJDecoderRegistration::cleanup();
         DJEncoderRegistration::cleanup();
+        DJLSDecoderRegistration::cleanup();
+        DJLSEncoderRegistration::cleanup();
         DcmRLEDecoderRegistration::cleanup();
         DcmRLEEncoderRegistration::cleanup();
         HorosJPEG2000Registration::cleanup();
+        IsiXJPEGXLRegistration::cleanup();
         return nil;
     });
 }

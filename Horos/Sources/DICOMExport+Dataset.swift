@@ -169,12 +169,14 @@ enum SecondaryCaptureDataset {
     // MARK: - The image
 
     /// The image written over the file's dataset: the source's pixel module
-    /// and multiframe groups gone, and its overlay planes when the image has
-    /// another matrix, then the series, the image's attributes, its pixels
-    /// and a new identity.
+    /// and multiframe groups gone, and its overlay planes when the image's
+    /// pixels are not in the source's place, then the series, the image's
+    /// attributes, its pixels and a new identity. `overDICOMSource`: the
+    /// dataset is a source file's, read whole, rather than a header the
+    /// export wrote.
     static func writeImage(into file: IsiXDCMTKFile, image: SecondaryCaptureExport.Image,
                            pixels: UnsafeMutablePointer<UInt8>, seriesUID: String?, seriesDescription: String?,
-                           seriesNumber: Int32, instanceNumber: Int32, modalityAsSource: Bool) {
+                           seriesNumber: Int32, instanceNumber: Int32, modalityAsSource: Bool, overDICOMSource: Bool) {
         file.loadAllDataIntoMemory()
         let dataset = file.dataset, meta = file.metaInfo
         // What the rules ask of the source, read before its groups go.
@@ -184,6 +186,24 @@ enum SecondaryCaptureDataset {
         var rows: UInt16 = 0, columns: UInt16 = 0
         if dataset.getUInt16(&rows, forTag: 0x0028_0010, index: 0) { source.rows = Int(rows) }
         if dataset.getUInt16(&columns, forTag: 0x0028_0011, index: 0) { source.columns = Int(columns) }
+        if let orientation = dataset.string(forTag: 0x0020_0020) { source.patientOrientation = String(cString: orientation) }
+        if let type = dataset.string(forTag: 0x0010_2210) { source.anatomicalOrientationType = String(cString: type) }
+        if let bytes = dataset.stringArray(forTag: 0x0008_0008) { source.imageType = String(data: bytes, encoding: .isoLatin1) }
+        if overDICOMSource {
+            let placement = SecondaryCaptureExport.placement { dataset.hasElement(forTag: $0, length: nil) }
+            source.hasImagePosition = placement.position
+            source.hasImageOrientation = placement.orientation
+            var cosines = [Double](repeating: 0, count: 6)
+            if dataset.getFloat64Values(&cosines, count: 6, forTag: 0x0020_0037) == 6 {
+                source.imageOrientation = cosines.map { Float($0) }
+            }
+        }
+        for tag in SecondaryCaptureExport.keptAttributes + SecondaryCaptureExport.radiographAttributes {
+            // Every value as text, the signed short of the relationship's sign included.
+            if let bytes = dataset.stringArray(forTag: tag), let value = String(data: bytes, encoding: .isoLatin1) {
+                source.keptValues[tag] = value
+            }
+        }
         for group in SecondaryCaptureExport.groupsRemoved(image, source: source) {
             dataset.removeAllElements(ofGroup: group)
         }
@@ -205,6 +225,9 @@ enum SecondaryCaptureDataset {
         for edit in SecondaryCaptureExport.imageEdits(image, instanceNumber: instanceNumber,
                                                       modalityAsSource: modalityAsSource, source: source) {
             switch edit {
+            case .put(0x0028_0A04, let value):
+                // Calibration descriptions were read as bytes in the source character set.
+                putText((value as NSString).cString(using: String.Encoding.isoLatin1.rawValue), dataset, 0x0028_0A04)
             case .put(let tag, let value): _ = try? dataset.putString(value, forTag: tag)
             case .putMeta(let tag, let value): _ = try? meta.putString(value, forTag: tag)
             case .remove(let tag): dataset.removeElement(forTag: tag)

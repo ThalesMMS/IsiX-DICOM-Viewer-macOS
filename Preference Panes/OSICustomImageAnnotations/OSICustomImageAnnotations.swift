@@ -243,7 +243,11 @@ public final class OSICustomImageAnnotations: NSPreferencePane {
         }
 
         if layoutControllerValue == nil {
+            // The nib binds an object controller to layoutController.selectedAnnotation: unannounced, the new
+            // controller is one the binding never observed, and letting go of it raises.
+            willChangeValue(forKey: "layoutController")
             layoutControllerValue = CIALayoutController(window: window)
+            didChangeValue(forKey: "layoutController")
             sameAsDefaultButton?.isHidden = true
             resetDefaultButton?.isHidden = false
         }

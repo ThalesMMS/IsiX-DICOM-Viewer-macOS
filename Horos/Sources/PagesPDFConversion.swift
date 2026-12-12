@@ -38,15 +38,11 @@ public final class PagesPDFConversion: NSObject {
     public static func isUsablePDF(at path: String) -> Bool {
         guard FileManager.default.fileExists(atPath: path),
               let handle = FileHandle(forReadingAtPath: path) else { return false }
-        defer {
-            if #available(macOS 10.15, *) {
-                try? handle.close()
-            } else {
-                handle.closeFile()
-            }
-        }
-        let header = handle.readData(ofLength: 5)
-        guard header.count == 5, String(data: header, encoding: .ascii) == "%PDF-" else {
+        defer { try? handle.close() }
+        // A read that fails throws, and the file is not usable; readData(ofLength:)
+        // raised an exception Swift cannot catch.
+        guard let header = try? handle.read(upToCount: 5), header.count == 5,
+              String(data: header, encoding: .ascii) == "%PDF-" else {
             return false
         }
         let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? 0

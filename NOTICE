@@ -75,7 +75,7 @@ Other libraries actually linked or embedded
 | OpenJPEG | BSD-2-Clause | Binaries/Splash/ThirdParty/Native/OpenJPEG/LICENSE; pin in Horos/Scripts/external-sources.json |
 | OpenSSL 3.5.9 | Apache-2.0 | Bundled Splash/OpenSSL-LICENSE.txt; original release archive pin in Horos/Scripts/external-sources.json |
 | CharLS (in DCMTK) | BSD-3-Clause | Binaries/Splash/ThirdParty/Native/DCMTK/dcmjpls/docs/License.txt |
-| DICOM-Swift 4.0.0 (DicomWebClient / DicomWebOIDC / DicomData), Copyright 2025 Thales Matheus Mendonça Santos | Apache-2.0; MIT/BSD dictionary materials | Unmodified public package https://github.com/ThalesMMS/DICOM-Swift at 1fc34e5a20ad9bc09cdbe2a4e6ba5da09b95567b. Bundled Splash/DICOM-Swift-LICENSE.txt and Splash/ThirdParty/DICOMSwift contain the public provenance and pertinent pydicom/DCMTK/GDCM dictionary notices. Codec, UI, ZIP and server products are not linked by this dependency |
+| DICOM-Swift 4.2.0 (DicomWebClient / DicomWebOIDC / DicomSEG / DicomJPEGXLCodec), Copyright 2025 Thales Matheus Mendonça Santos | Apache-2.0; MIT/BSD dictionary materials; BSD-3-Clause (libjxl, with its PATENTS text), MIT (Brotli, JXLSwift) for the JPEG XL core | Unmodified public package https://github.com/ThalesMMS/DICOM-Swift at e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e. Bundled Splash/DICOM-Swift-LICENSE.txt and Splash/ThirdParty/DICOMSwift contain the public provenance, the pertinent pydicom/DCMTK/GDCM dictionary notices and the libjxl, Brotli and JXLSwift notices of the vendored DicomJPEGXL core that DicomJPEGXLCodec compiles. The other codec, UI, ZIP and server products are not linked by this dependency |
 | SwiftNIO 2.105.0 and SwiftNIO Transport Services 1.28.0 (NIOCore / NIOHTTP1 / NIOTransportServices), Copyright The SwiftNIO Project; swift-collections 1.3.0 (DequeModule) and swift-atomics 1.3.1, Copyright Apple Inc. and the Swift project authors | Apache-2.0; Runtime Library Exception for swift-collections and swift-atomics | Unmodified public packages https://github.com/apple/swift-nio, https://github.com/apple/swift-nio-transport-services, https://github.com/apple/swift-collections and https://github.com/apple/swift-atomics at the revisions of Package.resolved, linked statically for the web portal and XML-RPC servers. Bundled Splash/ThirdParty/SwiftNIO holds their licenses and the SwiftNIO NOTICE |
 
 Do not treat the tree as uniformly LGPL. Keep the terms and notices for each
@@ -83,13 +83,17 @@ component listed above. Their license texts are available at the component
 paths above.
 Internal audit reports are not distribution files.
 
-Public DICOMweb package selection
---------------------------------
+Public DICOM-Swift package selection
+------------------------------------
 
-Horos selects DicomWebClient, DicomWebOIDC and their DicomData dependency from
-the exact public 3.0.0 package. The generated dictionary data preserves pertinent pydicom,
-DCMTK, GDCM and dicom3tools notices. These notices do not imply that the package's
-optional C++ codec runtimes, UI, server or ZIP products are linked by Horos.
+Horos selects DicomWebClient, DicomWebOIDC and DicomSEG, with their DicomData,
+DicomCodecs and DicomObjects dependencies, from the exact public 4.2.0 package;
+the app and its Decompress service also select DicomJPEGXLCodec, which compiles
+the vendored DicomJPEGXL core. The generated dictionary data preserves pertinent
+pydicom, DCMTK, GDCM and dicom3tools notices, and the JPEG XL core preserves the
+libjxl (with its PATENTS text), Brotli and JXLSwift notices. These notices do not
+imply that the package's other codec runtimes, UI, server or ZIP products are
+linked by Horos.
 
 The bundled original ThirdPartyNotices.txt and DistributionProvenance.json
 describe the public package as a whole. They remain unmodified, including

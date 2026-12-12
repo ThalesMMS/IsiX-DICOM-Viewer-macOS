@@ -205,7 +205,7 @@ extension DCMView {
         case .measure:
             let firstEndpoint = self.horos_lengthFirstEndpoint
             let payload: [AnyHashable: Any] = [
-                "version": NSNumber(value: 1), "id": NSUUID().uuidString,
+                "version": NSNumber(value: 1), "id": NSUUID().uuidString, ROIPatientPositionRevision.key: NSNumber(value: ROIPatientPositionRevision.current),
                 "a": firstEndpoint?.object(forKey: "point") as Any, "b": endpoint["point"] as Any,
                 "referenceA": firstEndpoint?.object(forKey: "reference") as Any, "referenceB": endpoint["reference"] as Any,
                 "series": endpoint["series"] as Any, "frameOfReference": endpoint["frameOfReference"] as Any,

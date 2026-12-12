@@ -59,11 +59,19 @@
 "%@ Storage Error" = "%@-Speicherfehler";
 "%@ answered a QIDO query." = "%@ hat eine QIDO-Abfrage beantwortet.";
 "%@ database at %@" = "%1$@-Datenbank unter %2$@";
+"%@ is a link that was not imported; only the link was removed, and what it points at was left as it is" = "%@ ist ein Link, der nicht importiert wurde; nur der Link wurde entfernt, und sein Ziel blieb unverändert";
 "%@ is not a DICOM file this database can index" = "%@ ist keine DICOM-Datei, die diese Datenbank indizieren kann";
 "%@ is not an email address." = "%@ ist keine E-Mail-Adresse.";
 "%@ the following plugins : %@ ?" = "%1$@ die folgenden Plugins: %2$@?";
 "%@ the plugin named : %@ ?" = "%1$@ das Plugin mit dem Namen: %2$@?";
 "%@ was imported, but some ROIs were skipped.\n\n%@" = "%@ wurde importiert, aber einige ROIs wurden übersprungen.\n\n%@";
+"The ROIs of %@ were imported, but they were saved on an image with another pixel spacing.\n\n%@" = "Die ROIs aus %1$@ wurden importiert, waren aber auf einem Bild mit einem anderen Pixelabstand gespeichert.\n\n%2$@";
+"%@: %@ mm in the file, %@ mm in the open image. The ROIs stay on the same pixels, as the image has no position in the patient." = "%1$@: %2$@ mm in der Datei, %3$@ mm im geöffneten Bild. Die ROIs bleiben auf denselben Pixeln, da das Bild keine Position im Patienten hat.";
+"%@: %@ mm in the file, %@ mm in the open image. The ROIs keep their size and position in millimetres." = "%1$@: %2$@ mm in der Datei, %3$@ mm im geöffneten Bild. Die ROIs behalten ihre Größe und Position in Millimetern.";
+"The ROIs were pasted, but they were copied from an image with another pixel spacing.\n\n%@" = "Die ROIs wurden eingesetzt, stammen aber aus einem Bild mit einem anderen Pixelabstand.\n\n%@";
+"Copied at %@ mm, pasted on an image of %@ mm. The ROIs stay on the same pixels, as the image has no position in the patient." = "Kopiert aus einem Bild mit %1$@ mm, eingesetzt in ein Bild mit %2$@ mm. Die ROIs bleiben auf denselben Pixeln, da das Bild keine Position im Patienten hat.";
+"Copied at %@ mm, pasted on an image of %@ mm. The ROIs keep their size and position in millimetres." = "Kopiert aus einem Bild mit %1$@ mm, eingesetzt in ein Bild mit %2$@ mm. Die ROIs behalten ihre Größe und Position in Millimetern.";
+"%@ was exported, but some ROIs were left out.\n\n%@" = "%@ wurde exportiert, aber einige ROIs wurden ausgelassen.\n\n%@";
 "%@ was not imported.\n\n%@" = "%@ wurde nicht importiert.\n\n%@";
 "%@%@" = "%1$@%2$@";
 "%@, %@" = "%1$@, %2$@";
@@ -611,6 +619,7 @@
 "All series" = "Alle Serien";
 "All users" = "Alle Benutzer";
 "All with same name" = "Alle mit demselben Namen";
+"Show label" = "Beschriftung anzeigen";
 "All your plugins are now up to date. Restart IsiX DICOM Viewer to use the new or updated plugins." = "Alle Plugins sind jetzt aktuell. Starten Sie IsiX DICOM Viewer neu, um die neuen oder aktualisierten Plugins zu verwenden.";
 "Allow DICOM Editing. See Meta-Data Window." = "DICOM-Bearbeitung erlauben. Siehe Metadatenfenster.";
 "Allow IsiX DICOM Viewer to control Microsoft Word in System Settings > Privacy & Security > Automation, then retry. No report document was opened or changed." = "Erlauben Sie IsiX DICOM Viewer unter Systemeinstellungen > Datenschutz & Sicherheit > Automation die Steuerung von Microsoft Word und versuchen Sie es erneut. Kein Befunddokument wurde geöffnet oder geändert.";
@@ -2957,6 +2966,8 @@
 "ROIs Images" = "ROI-Bilder";
 "ROIs Import Error" = "ROI-Importfehler";
 "ROIs Import Warning" = "ROI-Importwarnung";
+"ROIs Paste Warning" = "Warnung beim Einsetzen von ROIs";
+"ROIs Export Warning" = "ROI-Exportwarnung";
 "ROIs Propagate Error" = "Fehler beim Übertragen von ROIs";
 "ROIs Save Error" = "Fehler beim Speichern von ROIs";
 "ROIs Volume Error" = "ROI-Volumenfehler";
@@ -4773,7 +4784,8 @@
 /* Viewer interaction preferences and series identification. */
 "First click on an inactive viewer only activates it" = "Der erste Klick auf einen inaktiven Viewer aktiviert ihn nur";
 "Remember MPR plane angles" = "MPR-Ebenenwinkel merken";
-"Precise mouse for measuring and zoom" = "Präzise Maus für Messungen und Zoom";
+"Reduce sensitivity for:" = "Empfindlichkeit verringern für:";
+"Measuring" = "Messen";
 "Mouse movement:" = "Mausbewegung:";
 "Identify series in the list by:" = "Serien in der Liste kennzeichnen durch:";
 "Colors" = "Farben";
@@ -5451,3 +5463,37 @@
 /* Tooltip sentences of a DIMSE node row in Settings > Locations whose AE title another activated node also has, or that is the AE title of this computer's DICOM listener (NodeAETitleClash). No format arguments. */
 "Another activated node has the same AE title. When a C-MOVE asks this computer to send to it, only one of them receives: the one at the address of the computer that asked, or else the first in the list." = "Ein anderer aktivierter Knoten hat denselben AE-Titel. Wenn ein C-MOVE diesen Computer bittet, an diesen Titel zu senden, empfängt nur einer von beiden: der unter der Adresse des anfragenden Computers, sonst der erste in der Liste.";
 "This node has the AE title of this computer's listener. Other computers cannot tell the two apart, and images sent to this title may reach the wrong one." = "Dieser Knoten hat den AE-Titel des DICOM-Empfangs dieses Computers. Andere Computer können die beiden nicht unterscheiden, und an diesen Titel gesendete Bilder können beim falschen ankommen.";
+"Sending failed: trying again in %1$d s with %2$@ (try %3$d of %4$d)." = "Senden fehlgeschlagen: neuer Versuch in %1$d s mit %2$@ (Versuch %3$d von %4$d).";
+"Sending failed: trying again in %1$d s with %2$@ (try %3$d)." = "Senden fehlgeschlagen: neuer Versuch in %1$d s mit %2$@ (Versuch %3$d).";
+"If sending fails:" = "Wenn das Senden fehlschlägt:";
+"Do not try again" = "Nicht erneut versuchen";
+"Try again 5 times" = "5-mal erneut versuchen";
+"Try again for 1 hour" = "1 Stunde lang erneut versuchen";
+"Try again for 12 hours" = "12 Stunden lang erneut versuchen";
+"explicit big endian" = "explizit Big Endian";
+"deflated explicit little endian" = "explizit Little Endian, Deflate-komprimiert";
+"JPEG-LS lossless" = "JPEG-LS verlustfrei";
+"JPEG-LS high quality" = "JPEG-LS hohe Qualität";
+"JPEG-LS medium quality" = "JPEG-LS mittlere Qualität";
+"JPEG-LS low quality" = "JPEG-LS niedrige Qualität";
+"RLE Lossless" = "RLE verlustfrei";
+"JPEG XL Lossless" = "JPEG XL verlustfrei";
+"JPEG XL lossless" = "JPEG XL verlustfrei";
+
+"Cinematic" = "Filmisch";
+
+"Available Plugins" = "Verfügbare Plugins";
+
+"Check for installed plugin updates" = "Nach Updates für installierte Plugins suchen";
+
+"No plugins available" = "Keine Plugins verfügbar";
+
+"Plugin catalog unavailable" = "Plugin-Katalog nicht verfügbar";
+
+"Downloaded file does not match the catalog." = "Die heruntergeladene Datei entspricht nicht dem Katalog.";
+
+"Unavailable" = "Nicht verfügbar";
+
+"Install" = "Installieren";
+
+"Loading…" = "Laden…";

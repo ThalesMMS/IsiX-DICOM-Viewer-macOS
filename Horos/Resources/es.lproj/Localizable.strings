@@ -80,6 +80,7 @@
 "%@ (to be deleted)" = "%@ (a eliminar)";
 "%@ - %@ - %@" = "%1$@ - %2$@ - %3$@";
 "%@ database at %@" = "%1$@ base de datos en %2$@";
+"%@ is a link that was not imported; only the link was removed, and what it points at was left as it is" = "%@ es un enlace que no se importó; solo se eliminó el enlace, y lo que señala quedó como estaba";
 "%@ is not a DICOM file this database can index" = "%@ no es un archivo DICOM que esta base de datos pueda indexar";
 "%@ is not an email address." = "%@ no es una dirección de correo.";
 "%@ Obtain a plugin compatible with this Mac and IsiX DICOM Viewer from its author." = "%@ Obtén de su autor un plugin compatible con este Mac y IsiX DICOM Viewer.";
@@ -88,6 +89,13 @@
 "%@ the plugin named : %@ ?" = "%1$@ el plugin llamado : %2$@ ?";
 "%@ was not imported.\n\n%@" = "%@ no se importó.\n\n%@";
 "%@ was imported, but some ROIs were skipped.\n\n%@" = "%@ se importó, pero se omitieron algunas ROI.\n\n%@";
+"The ROIs of %@ were imported, but they were saved on an image with another pixel spacing.\n\n%@" = "Las ROI de %1$@ se importaron, pero se guardaron en una imagen con otro espaciado de píxel.\n\n%2$@";
+"%@: %@ mm in the file, %@ mm in the open image. The ROIs stay on the same pixels, as the image has no position in the patient." = "%1$@: %2$@ mm en el archivo, %3$@ mm en la imagen abierta. Las ROI se quedan en los mismos píxeles, porque la imagen no tiene posición en el paciente.";
+"%@: %@ mm in the file, %@ mm in the open image. The ROIs keep their size and position in millimetres." = "%1$@: %2$@ mm en el archivo, %3$@ mm en la imagen abierta. Las ROI conservan su tamaño y su posición en milímetros.";
+"The ROIs were pasted, but they were copied from an image with another pixel spacing.\n\n%@" = "Las ROI se pegaron, pero se copiaron de una imagen con otro espaciado de píxel.\n\n%@";
+"Copied at %@ mm, pasted on an image of %@ mm. The ROIs stay on the same pixels, as the image has no position in the patient." = "Copiadas de una imagen de %1$@ mm, pegadas en una de %2$@ mm. Las ROI se quedan en los mismos píxeles, porque la imagen no tiene posición en el paciente.";
+"Copied at %@ mm, pasted on an image of %@ mm. The ROIs keep their size and position in millimetres." = "Copiadas de una imagen de %1$@ mm, pegadas en una de %2$@ mm. Las ROI conservan su tamaño y su posición en milímetros.";
+"%@ was exported, but some ROIs were left out.\n\n%@" = "%@ se exportó, pero se dejaron fuera algunas ROI.\n\n%@";
 "%@%@" = "%1$@%2$@";
 "%@, %@" = "%1$@, %2$@";
 "%@-Report.pdf" = "%@-Report.pdf";
@@ -2065,6 +2073,8 @@
 "ROIs Images" = "Imágenes con ROI";
 "ROIs Import Error" = "Error al importar las ROI";
 "ROIs Import Warning" = "Aviso al importar las ROI";
+"ROIs Paste Warning" = "Aviso al pegar las ROI";
+"ROIs Export Warning" = "Aviso al exportar las ROI";
 "ROIs Propagate Error" = "Error al propagar las ROI";
 "ROIs Save Error" = "Error al guardar las ROI";
 "ROIs Volume Error" = "Error de volumen de ROI";
@@ -3442,7 +3452,8 @@
 /* Viewer interaction preferences and series identification. */
 "First click on an inactive viewer only activates it" = "El primer clic en un visor inactivo solo lo activa";
 "Remember MPR plane angles" = "Recordar los ángulos de los planos MPR";
-"Precise mouse for measuring and zoom" = "Ratón preciso para medir y ampliar";
+"Reduce sensitivity for:" = "Reducir la sensibilidad para:";
+"Measuring" = "Medición";
 "Mouse movement:" = "Movimiento del ratón:";
 "Identify series in the list by:" = "Identificar series en la lista por:";
 "Colors" = "Colores";
@@ -4574,6 +4585,7 @@
 "40 pages" = "40 páginas";
 "Algorithm:" = "Algoritmo:";
 "All with same name" = "Todas con igual nombre";
+"Show label" = "Mostrar etiqueta";
 "Area (cm2)" = "Área (cm2)";
 "Automatically adjusted" = "Ajuste automático";
 "Bin width:" = "Ancho de bin:";
@@ -5310,3 +5322,37 @@
 /* Tooltip sentences of a DIMSE node row in Settings > Locations whose AE title another activated node also has, or that is the AE title of this computer's DICOM listener (NodeAETitleClash). No format arguments. */
 "Another activated node has the same AE title. When a C-MOVE asks this computer to send to it, only one of them receives: the one at the address of the computer that asked, or else the first in the list." = "Otro nodo activado tiene el mismo AE Title. Cuando un C-MOVE pide a este ordenador que envíe a ese título, solo uno de los dos recibe: el que está en la dirección del ordenador que lo pidió o, si no, el primero de la lista.";
 "This node has the AE title of this computer's listener. Other computers cannot tell the two apart, and images sent to this title may reach the wrong one." = "Este nodo tiene el AE Title del receptor de este ordenador. Los demás ordenadores no pueden distinguirlos, y las imágenes enviadas a este título pueden llegar al equivocado.";
+"If sending fails:" = "Si el envío falla:";
+"Do not try again" = "No volver a intentarlo";
+"Try again 5 times" = "Reintentar 5 veces";
+"Try again for 1 hour" = "Reintentar durante 1 hora";
+"Try again for 12 hours" = "Reintentar durante 12 horas";
+"Sending failed: trying again in %1$d s with %2$@ (try %3$d of %4$d)." = "El envío falló: nuevo intento en %1$d s con %2$@ (intento %3$d de %4$d).";
+"Sending failed: trying again in %1$d s with %2$@ (try %3$d)." = "El envío falló: nuevo intento en %1$d s con %2$@ (intento %3$d).";
+"explicit big endian" = "Big Endian explícito";
+"deflated explicit little endian" = "Little Endian explícito comprimido (deflate)";
+"JPEG-LS lossless" = "JPEG-LS sin pérdida";
+"JPEG-LS high quality" = "JPEG-LS calidad alta";
+"JPEG-LS medium quality" = "JPEG-LS calidad media";
+"JPEG-LS low quality" = "JPEG-LS calidad baja";
+"RLE Lossless" = "RLE sin pérdida";
+"JPEG XL Lossless" = "JPEG XL sin pérdida";
+"JPEG XL lossless" = "JPEG XL sin pérdida";
+
+"Cinematic" = "Cinemático";
+
+"Available Plugins" = "Plugins disponibles";
+
+"Check for installed plugin updates" = "Buscar actualizaciones de los plugins instalados";
+
+"No plugins available" = "No hay plugins disponibles";
+
+"Plugin catalog unavailable" = "Catálogo de plugins no disponible";
+
+"Downloaded file does not match the catalog." = "El archivo descargado no coincide con el catálogo.";
+
+"Unavailable" = "No disponible";
+
+"Install" = "Instalar";
+
+"Loading…" = "Cargando…";

@@ -122,13 +122,35 @@ public class HorosVolumeLengthROI: ROI {
                 "pixelSpacing": [NSNumber(value: pix?.pixelSpacingX ?? 0), NSNumber(value: pix?.pixelSpacingY ?? 0)]]
     }
 
-    /// The plane of an image in patient space; nil without an image.
+    /// The plane of an image in patient space, from where the points of the
+    /// image are counted: the corner of its first pixel, half a pixel before
+    /// the position the image has, which is that pixel's centre. nil without
+    /// an image.
     static func plane(of pix: DCMPix?) -> ROIImagePlane? {
         guard let pix else { return nil }
         var o = [Double](repeating: 0, count: 9)
         pix.orientationDouble(&o)
-        return ROIImagePlane(originX: pix.originX, y: pix.originY, z: pix.originZ, orientation: o, spacingX: pix.pixelSpacingX,
+        var origin = (x: pix.originX, y: pix.originY, z: pix.originZ)
+        if let plane = ROIPatientPositionRevision.Plane(orientation: o, spacingX: pix.pixelSpacingX, spacingY: pix.pixelSpacingY) {
+            origin = ROIPatientPositionRevision.corner(ofFirstPixelCentre: origin, plane: plane)
+        }
+        return ROIImagePlane(originX: origin.x, y: origin.y, z: origin.z, orientation: o, spacingX: pix.pixelSpacingX,
                              spacingY: pix.pixelSpacingY, hasFrameOfReference: (pix.frameofReferenceUID?.count ?? 0) > 0)
+    }
+
+    /// Takes the positions of a measure made before they were the points
+    /// clicked back to those points, once (ROIPatientPositionRevision).
+    /// `image` is one of the series the measure enters: it stands for the
+    /// images a path was drawn on when the path is of that series.
+    func bringPositionsUpToDate(with image: DCMPix?) {
+        guard let payload = volumeLength, !ROIPatientPositionRevision.isCurrent(payload) else { return }
+        var seriesPlane: ROIPatientPositionRevision.Plane?
+        if let image, let series = image.imageObj()?.series?.seriesDICOMUID, series == payload["series"] as? String {
+            var o = [Double](repeating: 0, count: 9)
+            image.orientationDouble(&o)
+            seriesPlane = ROIPatientPositionRevision.Plane(orientation: o, spacingX: image.pixelSpacingX, spacingY: image.pixelSpacingY)
+        }
+        if let updated = ROIPatientPositionRevision.upToDate(payload, seriesPlane: seriesPlane) { volumeLength = updated }
     }
 
     @objc(validGeometry:)

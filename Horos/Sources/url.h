@@ -73,16 +73,5 @@
 #define BUNDLE_IDENTIFIER           "thalesmms.isis.workstation"
 
 ////////////////////////////////////////////////////////////////////////////////
-// The addresses of the two lists of plugin updates, each with the one tried
-// when the first does not answer. The plugin manager reads them when it looks
-// for updates of the installed plugins (-checkForHorosPluginsUpdates: and
-// -checkForOsiriXPluginsUpdates:). The lists are not this project's: it only
-// reads them.
-
-#define OSIRIX_PLUGIN_LIST_URL              @"https://www.horosproject.org/horos-content/plugins/osirixplugins.plist"
-#define OSIRIX_PLUGIN_LIST_ALT_URL          @"https://www.horosproject.org/horos-content/plugins/osirixplugins.plist"
-
-#define HOROS_PLUGIN_LIST_URL               @"https://www.horosproject.org/horos-content/plugins/horosplugins.plist"
-#define HOROS_PLUGIN_LIST_ALT_URL           @"https://www.horosproject.org/horos-content/plugins/horosplugins.plist"
 
 #endif

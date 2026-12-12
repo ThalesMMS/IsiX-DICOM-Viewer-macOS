@@ -108,7 +108,7 @@ extension VRController {
 
     func horosVolumeMetalRender(_ snapshot: NSDictionary, fused: Bool, width: Int, height: Int, imageRegion: [NSNumber],
                                 geometryDepth: Data?, scalarOut: NSMutableData?, forVTK: Bool,
-                                picture: MTLTexture? = nil, masks: [VolumeMaskLayer]? = nil) throws -> NSData {
+                                picture: MTLTexture? = nil, masks: [VolumeMaskLayer]? = nil, sample: UInt32 = 0) throws -> NSData {
         let rendererSlot = fused ? VolumeMetalSlots.key(&VolumeMetalSlots.fusedRenderer) : VolumeMetalSlots.key(&VolumeMetalSlots.renderer)
         let uploadedSlot = fused ? VolumeMetalSlots.key(&VolumeMetalSlots.fusedUploaded) : VolumeMetalSlots.key(&VolumeMetalSlots.uploaded)
         var reason = snapshot["error"] as? String
@@ -151,9 +151,10 @@ extension VRController {
         if reason == nil, let renderer {
             func number(_ key: String) -> Double { (snapshot[key] as? NSNumber)?.doubleValue ?? 0 }
             var failure: Error?
+            renderer.cinematicSample = sample
             renderer.pictureTarget = picture
             renderer.maskLayers = masks
-            defer { renderer.pictureTarget = nil; renderer.maskLayers = nil }
+            defer { renderer.cinematicSample = 0; renderer.pictureTarget = nil; renderer.maskLayers = nil }
             do {
                 bytes = try renderer.render(camera: snapshot["camera"] as? [NSNumber] ?? [], near: number("near"), far: number("far"),
                                             level: number("level"), width: number("width"), clut: snapshot["clut"] as? NSData ?? NSData(),
@@ -243,6 +244,7 @@ extension VRController {
 
     /// Drops the GPU volumes; the next render re-uploads.
     @objc func horosVolumeMetalRelease() {
+        vrView?.cinematic?.invalidate()
         (VolumeMetalSlots.get(self, VolumeMetalSlots.key(&VolumeMetalSlots.renderer)) as? VolumeRendererBridge)?.releaseVolume()
         VolumeMetalSlots.set(self, VolumeMetalSlots.key(&VolumeMetalSlots.uploaded), nil)
         VolumeMetalSlots.set(self, VolumeMetalSlots.key(&VolumeMetalSlots.milliseconds), nil)

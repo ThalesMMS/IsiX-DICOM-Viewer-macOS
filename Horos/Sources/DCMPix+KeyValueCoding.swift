@@ -148,7 +148,7 @@ extension DCMPix {
         "viewPosition": object({ $0.horos_viewPosition }, { $0.horos_viewPosition = $1 }),
         "patientPosition": object({ $0.horos_patientPosition }, { $0.horos_patientPosition = $1 }),
         "checking": object({ $0.horos_checking }, { $0.horos_checking = $1 }),
-        "waveform": object({ $0.horos_waveform }, { $0.horos_waveform = $1 as? DCMWaveform }),
+        "waveform": object({ $0.horos_waveform }, { $0.horos_waveform = $1 }),
         "usRegions": object({ $0.horos_usRegions }, { $0.horos_usRegions = $1 }),
         "pixArray": object({ $0.horos_pixArray }, { $0.horos_pixArray = $1 }),
         // As an object, not as its class: the probes link this class without the controller.

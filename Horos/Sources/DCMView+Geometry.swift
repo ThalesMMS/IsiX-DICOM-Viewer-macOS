@@ -514,8 +514,12 @@ extension DCMView {
         let shown = self.curDCM
         PlaneGeometry.sliceIntersection(width: Float(oPix?.pwidth ?? 0), height: Float(oPix?.pheight ?? 0),
                                         normal: vectorB + 6, point: originB,
-                                        toDICOM: { x, y, d in oPix?.convertX(x, pixY: y, toDICOMCoords: d, pixelCenter: true) },
-                                        toSlice: { d, s in shown?.convertDICOMCoords(d, toSliceCoords: s, pixelCenter: true) },
+                                        toDICOM: { x, y, d in
+                                            if let oPix { oPix.convertX(x, pixY: y, toDICOMCoords: d, pixelCenter: oPix.originIsFirstPixelCentre) }
+                                        },
+                                        toSlice: { d, s in
+                                            if let shown { shown.convertDICOMCoords(d, toSliceCoords: s, pixelCenter: shown.originIsFirstPixelCentre) }
+                                        },
                                         into: sft)
     }
 

@@ -53,6 +53,11 @@ public final class VTKRetinaGeometry: NSObject {
         scaledThreshold(pointThreshold, scale: scale)
     }
 
+    /// The VR view does not use it: its crop box (HorosBoxWidget, in the VTK
+    /// adapter) takes its handles' smallest size from the render window's DPI,
+    /// which the view keeps at 72 times its backing scale. It stays, with the
+    /// crop helpers below, because plugins built against an earlier SDK of
+    /// this application can call it by selector.
     @objc(cropHandleDisplayToleranceForPointTolerance:scale:)
     public static func cropHandleDisplayTolerance(pointTolerance: CGFloat, scale: CGFloat) -> CGFloat {
         scaledThreshold(pointTolerance, scale: scale)
@@ -85,6 +90,13 @@ public final class VTKRetinaGeometry: NSObject {
         let north = y >= height / 2
         return (north ? 2 : 0) + (east ? 1 : 0)
     }
+
+    // projectedCropHandles, cropHandleIndex, movedVolumeBounds and placedBox
+    // model a crop box on a sheared stand-in projection. The VR view does not
+    // use them: its box (HorosBoxWidget, in the VTK adapter) projects, picks and
+    // moves its handles through the renderer's camera. They stay because
+    // plugins built against an earlier SDK of this application can call them
+    // by selector.
 
     @objc(projectedCropHandlesMinX:minY:minZ:maxX:maxY:maxZ:displayWidth:displayHeight:)
     public static func projectedCropHandles(minX: Double, minY: Double, minZ: Double,

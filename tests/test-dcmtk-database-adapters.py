@@ -7,7 +7,8 @@ ViewerController became Swift extensions; what they asked DCMTK is in five
 Objective-C++ files of Horos/Sources/Adapters/DCMTK, whose headers carry no
 C++ type:
 
-- IsiXDCMTKCodecs: the codec registration, and the JPEG marker policy;
+- IsiXDCMTKCodecs: the codec registration, JPEG XL's with its functions, and
+  the JPEG marker policy;
 - IsiXDCMTKTranscoding: the name of a UID, what decides whether a file is
   worth compressing, and a copy of a file in another transfer syntax;
 - IsiXDCMTKDicomDir: the records of a DICOMDIR that name a file, with the
@@ -37,7 +38,8 @@ ADAPTERS = ROOT / 'Horos/Sources/Adapters/DCMTK'
 SOURCES = [ADAPTERS / name for name in ('IsiXDCMTKError.mm', 'IsiXDCMTKCodecs.mm', 'IsiXDCMTKTranscoding.mm',
                                         'IsiXDCMTKDicomDir.mm', 'IsiXDCMTKStructuredReportReader.mm',
                                         'IsiXDCMTKTagEditor.mm')]
-CPP = [ROOT / 'Horos/Sources/Adapters/DCMTK/HorosJPEG2000Codec.cpp', ROOT / 'Horos/Sources/Adapters/DCMTK/HorosStructuredReportBridge.cpp']
+CPP = [ROOT / 'Horos/Sources/Adapters/DCMTK/HorosJPEG2000Codec.cpp', ROOT / 'Horos/Sources/Adapters/DCMTK/IsiXJPEGXLCodec.cpp',
+       ROOT / 'Horos/Sources/Adapters/DCMTK/HorosStructuredReportBridge.cpp']
 CATEGORY = 'Horos/Sources/DicomImageDCMTKCategory.mm'
 
 flags = dcmtk_flags('dcmnet', 'dcmsr', 'dcmjpls', 'dcmtkcharls', 'dcmjpeg', 'ijg8', 'ijg12', 'ijg16', 'dcmimage', 'dcmimgle')
@@ -101,6 +103,7 @@ DRIVER = r'''
 #include "HorosDCMTKCompatibility.h"
 #include <dcmtk/config/osconfig.h>
 #include <dcmtk/dcmdata/dctk.h>
+#include <dcmtk/dcmdata/dccodec.h>
 #include <dcmtk/dcmdata/dcdicdir.h>
 #include <dcmtk/dcmsr/dsrdoc.h>
 #include "HorosStructuredReportBridge.hpp"
@@ -138,6 +141,25 @@ static void check(bool condition, const char *what)
 static bool thrown(NSError *error)
 {
     return [error.domain isEqualToString:IsiXDCMTKErrorDomain] && error.code == IsiXDCMTKErrorCodeException;
+}
+
+// A JPEG XL library that refuses every frame: the registration is what is checked here.
+static int jxlDecode(const unsigned char *, size_t, int, int, int, int, int, int, int, unsigned char *, size_t,
+                     unsigned char **, size_t *, char *message, size_t length)
+{
+    snprintf(message, length, "stub");
+    return -1;
+}
+static int jxlEncode(const unsigned char *, size_t, int, int, int, int, int, int, unsigned char **, size_t *,
+                     char *message, size_t length)
+{
+    snprintf(message, length, "stub");
+    return -1;
+}
+static void jxlRelease(void *buffer) { free(buffer); }
+static bool jxlRegistered()
+{
+    return DcmCodecList::canChangeCoding(EXS_JPEGXLLossless, EXS_LittleEndianExplicit);
 }
 
 // The former DicomImage (DicomImageDCMTKCategory) reading, cut out of the category.
@@ -267,6 +289,26 @@ int main(int argc, char **argv)
         IsiXDCMTKCodecs.markersDecideColour = NO;
         check(!IsiXDCMTKCodecs.markersDecideColour, "codecs: the marker policy follows the preference");
         IsiXDCMTKCodecs.markersDecideColour = YES;
+        IsiXJPEGXLFunctions incomplete = {jxlDecode, NULL, jxlRelease};
+        check(![IsiXDCMTKCodecs registerJPEGXLFunctions:incomplete error:&error] && error && !thrown(error) &&
+              !jxlRegistered(), "codecs: a JPEG XL table without its encoder is refused");
+        error = nil;
+        IsiXJPEGXLFunctions table = {jxlDecode, jxlEncode, jxlRelease};
+        failNew = true;
+        registered = [IsiXDCMTKCodecs registerJPEGXLFunctions:table error:&error];
+        failNew = false;
+        check(!registered && thrown(error) && !jxlRegistered(),
+              "codecs: std::bad_alloc while registering JPEG XL is an NSError and registers nothing");
+        error = nil;
+        check([IsiXDCMTKCodecs registerJPEGXLFunctions:table error:&error] && error == nil && jxlRegistered(),
+              "codecs: JPEG XL registers with its functions");
+        check([IsiXDCMTKCodecs registerJPEGXLFunctions:table error:&error], "codecs: registering JPEG XL again is a no-op");
+        check(DcmCodecList::canChangeCoding(EXS_JPEGXLJPEGRecompression, EXS_LittleEndianExplicit) &&
+              DcmCodecList::canChangeCoding(EXS_JPEGXL, EXS_LittleEndianExplicit) &&
+              DcmCodecList::canChangeCoding(EXS_LittleEndianExplicit, EXS_JPEGXLLossless) &&
+              !DcmCodecList::canChangeCoding(EXS_LittleEndianExplicit, EXS_JPEGXL) &&
+              !DcmCodecList::canChangeCoding(EXS_LittleEndianExplicit, EXS_JPEGXLJPEGRecompression),
+              "codecs: JPEG XL decodes .110, .111 and .112 and encodes .110 only");
 
         // ---- IsiXDCMTKTranscoding
         writeImage(at(@"native.dcm"), "CT");
@@ -430,6 +472,7 @@ int main(int argc, char **argv)
               "tags: std::bad_alloc while replacing is an NSError");
 
         check([IsiXDCMTKCodecs cleanupCodecs:&error], "codecs: they are removed");
+        check(!jxlRegistered(), "codecs: JPEG XL is removed with them");
     }
     return failures ? 1 : 0;
 }

@@ -67,7 +67,7 @@ public struct WindowStudies: Sendable, Equatable {
 /// With several windows on screen the frame tells the active one. With one
 /// window there is nothing to tell apart, and the frame says something else:
 /// that the window shows a study other than the one it was opened with, or,
-/// when the user asks for it, that it shows a previous exam.
+/// unless the user turned it off, that it shows a previous exam.
 public enum WindowFrameRule {
 
     // MARK: - Widths
@@ -144,8 +144,8 @@ public enum WindowFrameRule {
     /// - `study`: whether the study the window shows is a previous exam, as
     ///   its "Previous" mark has it.
     /// - `studies`: the study the window was opened with and the one it shows.
-    /// - `coloursLoneWindow`: the user wants a window alone on screen that
-    ///   shows a previous exam to have its colours.
+    /// - `coloursLoneWindow`: a window alone on screen that shows a previous
+    ///   exam has its colours; true unless the user turned it off.
     ///
     /// The frame of the active view has the colour of the study the window
     /// stands for (`study(severalOnScreen:marked:studies:coloursLoneWindow:)`).
@@ -186,9 +186,10 @@ public enum WindowFrameRule {
     /// With several windows on screen the mark is the answer. A window alone
     /// on screen has the colours of a previous exam when the study it shows
     /// is older than the one it was opened with; when its mark alone says
-    /// previous, only if the user wants them there (`coloursLoneWindow`):
-    /// otherwise "Previous" on the image says it, and the colours stay those
-    /// of the current study.
+    /// previous, as long as `coloursLoneWindow` is true, as it is unless the
+    /// user turned it off, so that "Previous" on the image and the colours
+    /// say the same. Turned off, "Previous" on the image alone says it, and
+    /// the colours stay those of the current study.
     public static func study(severalOnScreen: Bool, marked: SeriesIdentity.Study, studies: WindowStudies,
                              coloursLoneWindow: Bool) -> SeriesIdentity.Study {
         if severalOnScreen { return marked }

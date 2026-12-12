@@ -84,6 +84,48 @@ if 'displayedIndex: displayed' not in apply or 'imageView().curImage' not in app
 if 'HorosROILabelPresentation' in apply or 'ROILabelPresentation' in apply or 'stringTex' in apply or 'textString' in apply:
     fail('association import must not touch the ROI label matrix')
 
+# An archive saved on an image of another pixel spacing is placed, not refused:
+# in millimetres on an image placed in the patient, on its pixels on a
+# projection, and a warning names the file and both spacings after the import.
+if 'place(roi, on: pix)' not in apply or 'setOriginAndSpacing(' in apply:
+    fail('the archive import does not place its ROIs through place(_:on:)')
+if 'binding.spacingChanged' not in apply or 'ROISpacingChange(' not in apply:
+    fail('the archive import does not collect the ROIs placed on another pixel spacing')
+if apply.rfind('presentSpacingWarning(spacingChanges, in: viewer.window)') < apply.rfind('needsDisplay = true'):
+    fail('the spacing warning is not shown after the ROIs are in place')
+# Which branch place(_:on:) takes, and what apply() and place(_:on:from:noting:)
+# note of it, is run in test-roi-association-placement.py; here only that the
+# image is asked, and that DCMPix answers in the app.
+place = work[work.index('    static func place(_ roi: ROI, on pix: DCMPix) -> Bool {'):
+             work.index('    static func place(_ roi: ROI, on pix: DCMPix?, from fileName: String,')]
+if 'hasPatientPosition(pix)' not in place:
+    fail('place(_:on:) does not ask the image whether it has a position in the patient')
+position = work[work.index('static func hasPatientPosition('):work.index('    static func place(')]
+if 'isOriginDefined' not in position or 'ROIPlacementImage' not in position:
+    fail('hasPatientPosition does not ask the image whether it has a position in the patient')
+if not re.search(r'^extension DCMPix: ROIPlacementImage \{\}', dcm, re.M):
+    fail('DCMPix does not conform to ROIPlacementImage: every image would be taken as placed in the patient')
+warning = work[work.index('    static func presentSpacingWarning('):work.index('    static func apply(')]
+needed = ['ROIAssociation.spacingNotes(', 'NSLocalizedString("ROIs Import Warning"', 'NSLocalizedString("ROIs Paste Warning"',
+          '.alertStyle = .warning', 'beginSheetModal(for: window', 'listed(lines)']
+missing = [item for item in needed if item not in warning]
+if missing or 'runModal' in warning:
+    fail('the spacing warning is not a non-blocking sheet: ' + ', '.join(missing or ['runModal']))
+
+# Pasting and the current-slice loader place ROIs by the same rule, and warn
+# the same way once the ROIs are in place.
+paste = dcm[dcm.index('@objc(paste:)'):dcm.index('@objc(copy:)')]
+loader = dcm[dcm.index('@objc(roiLoadFromFilesArray:)'):dcm.index('@objc(roiSaveSelected:)')]
+calls = (('paste', paste, 'ViewerROIInterchange.place(r, on: self.curDCM, from: "", noting: &spacingChanges)'),
+         ('roiLoadFromFilesArray:', loader,
+          'ViewerROIInterchange.place(item, on: self.curDCM, from: (path as NSString).lastPathComponent, noting: &spacingChanges)'))
+for name, body, call in calls:
+    if call not in body or 'setOriginAndSpacing(' in body:
+        fail(f'{name} does not place ROIs through ViewerROIInterchange.place(_:on:from:noting:), with its file or as pasted')
+    warn = body.rfind('ViewerROIInterchange.presentSpacingWarning(spacingChanges, in: self.window)')
+    if warn < 0 or warn < body.rfind('self.needsDisplay = true') or warn < body.rfind(call):
+        fail(f'{name} does not warn of another pixel spacing once its ROIs are in place')
+
 append = work[work.index('static func append('):
               work.index('static func target(')]
 if 'placement = .seriesSlot' not in append or 'archiveSliceCount = slices.count' not in append:
@@ -111,4 +153,5 @@ if 'roiLoadFromFilesArray:' not in dcm:
 if 'ROIAssociation' in xib or 'importROIArchiveFromPath' in xib:
     fail('Viewer.xib must stay untouched')
 
-print('PASS: viewer imports ROI archives through the Swift association planner, with their layout and the displayed image')
+print('PASS: viewer imports ROI archives through the Swift association planner, with their layout and the displayed image;'
+      ' another pixel spacing is placed by one rule and warned of')

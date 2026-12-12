@@ -64,6 +64,8 @@ private func logROIEditingException(_ exception: NSException, _ function: Static
 
 private let roiObjectType = NSPasteboard.PasteboardType("ROIObject")
 
+extension DCMPix: ROIPlacementImage {} // whether a ROI keeps its pixels: ViewerROIInterchange.place(_:on:)
+
 extension DCMView {
 
     private var roiEditingViewer: ViewerController? { self.windowController() as? ViewerController }
@@ -225,12 +227,12 @@ extension DCMView {
             r.roImode = Int(ROI_sleep)
         }
 
+        var spacingChanges: [ROISpacingChange] = []
         for case let path as String in filenames ?? [] {
             let roiArray = RestrictedUnarchiver.unarchiveROIs(withFile: path)
 
             for case let item as ROI in roiArray ?? [] {
-                let pix = self.curDCM
-                item.setOriginAndSpacing(Float(pix?.pixelSpacingX ?? 0), Float(pix?.pixelSpacingY ?? 0), DCMPix.originCorrected(accordingToOrientation: pix))
+                ViewerROIInterchange.place(item, on: self.curDCM, from: (path as NSString).lastPathComponent, noting: &spacingChanges)
                 item.roImode = Int(ROI_selected)
                 item.curView = self
 
@@ -245,6 +247,7 @@ extension DCMView {
         }
 
         self.needsDisplay = true
+        ViewerROIInterchange.presentSpacingWarning(spacingChanges, in: self.window)
     }
 
     @objc(roiSaveSelected:)
@@ -385,6 +388,7 @@ extension DCMView {
             }
 
             var planarROIs: [ROI] = []
+            var spacingChanges: [ROISpacingChange] = []
             for case let r as ROI in roiArray {
                 if let physical = r as? HorosVolumeLengthROI {
                     // A length through the volume goes to the series and frame of reference it was measured in.
@@ -407,10 +411,8 @@ extension DCMView {
                 planarROIs.append(r)
                 r.isAliased = false
 
-                // Correct the origin only if the orientation is the same
                 r.pix = self.curDCM
-                let pix = self.curDCM
-                r.setOriginAndSpacing(Float(pix?.pixelSpacingX ?? 0), Float(pix?.pixelSpacingY ?? 0), DCMPix.originCorrected(accordingToOrientation: pix))
+                ViewerROIInterchange.place(r, on: self.curDCM, from: "", noting: &spacingChanges)
 
                 r.roImode = Int(ROI_selected)
                 r.curView = self
@@ -429,6 +431,7 @@ extension DCMView {
             }
 
             self.needsDisplay = true
+            ViewerROIInterchange.presentSpacingWarning(spacingChanges, in: self.window)
         }
 
         if let controller = self.windowController() as? NSObject, controller.responds(to: NSSelectorFromString("paste:")) {

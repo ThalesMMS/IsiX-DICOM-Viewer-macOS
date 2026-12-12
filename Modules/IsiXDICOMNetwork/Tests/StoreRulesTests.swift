@@ -27,6 +27,20 @@ struct StoreRulesTests {
         #expect(StoreSendSyntax.setting(forListenerTransferSyntax: "") == 0)
     }
 
+    /// JPEG XL Lossless (SendJPEGXLLossless) is a choice of its own, lossless,
+    /// that no default and no listener syntax lead to.
+    @Test func jpegXLLosslessIsTheSeventeenthSetting() throws {
+        #expect(StoreSendSyntax.network(forSetting: 17) == StoreNetworkSyntax(transferSyntax: UID.jpegXLLossless, quality: 0))
+        #expect(StoreSendSyntax.network(forSetting: 18) == StoreSendSyntax.network(forSetting: 0))
+        for syntax in [UID.jpegXLLossless, UID.jpegXLJPEGRecompression, UID.jpegXL] {
+            #expect(StoreSendSyntax.setting(forListenerTransferSyntax: syntax) == 0)
+        }
+        let contexts = try StoragePresentationPlan.contexts(preferredTransferSyntax: UID.jpegXLLossless, required: ["1.2.3"],
+                                                            optional: [], proposeOnlyRequired: true).get()
+        #expect(contexts.map(\.transferSyntaxes) == [[UID.jpegXLLossless],
+                                                     [UID.explicitLittleEndian, UID.explicitBigEndian, UID.implicitLittleEndian]])
+    }
+
     @Test func eachClassHasAPreferredAndAFallbackContext() throws {
         let contexts = try StoragePresentationPlan.contexts(preferredTransferSyntax: UID.jpegLossless,
                                                             required: ["1.2.3", "1.2.3", "1.2.4"], optional: ["1.2.4", "1.2.5"]).get()
@@ -63,6 +77,22 @@ struct StoreRulesTests {
         #expect(StoreConversion.of(fileSyntax: UID.jpegBaseline, file: compressed, accepted: compressed,
                                    networkSyntax: UID.jpeg2000) == .compress(warns: true))
         #expect(StoreConversion.of(fileSyntax: UID.jpeg2000, file: compressed, accepted: nil, networkSyntax: UID.jpeg2000) == .none)
+    }
+
+    /// JPEG XL and JPEG XL Lossless are a lossy and a lossless syntax of one
+    /// family; JPEG XL JPEG Recompression holds a JPEG bitstream, which a send
+    /// in JPEG XL Lossless decodes and codes again, and says so.
+    @Test func jpegXLRecompressionWarnsOnlyAcrossFamilies() {
+        let compressed = TransferSyntaxTraits(native: false, encapsulated: true, pixelDataCompressed: true)
+        func conversion(_ file: String) -> StoreConversion {
+            StoreConversion.of(fileSyntax: file, file: compressed, accepted: compressed, networkSyntax: UID.jpegXLLossless)
+        }
+        #expect(conversion(UID.jpegXLLossless) == .none)
+        #expect(conversion(UID.jpegXL) == .compress(warns: false))
+        #expect(conversion(UID.jpegXLJPEGRecompression) == .compress(warns: true))
+        #expect(conversion(UID.jpeg2000Lossless) == .compress(warns: true))
+        #expect(StoreConversion.of(fileSyntax: UID.jpegXLLossless, file: compressed, accepted: compressed,
+                                   networkSyntax: UID.jpeg2000Lossless) == .compress(warns: true))
     }
 
     @Test func moveSubOperationsOfferJPEGUnlessTold() {

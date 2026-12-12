@@ -1,122 +1,126 @@
 #!/usr/bin/env python3
-"""Run the production plugin update scans with controlled catalog transport.
-
-PluginManager is Swift: the two shipped scans are compiled with the
-Objective-C messaging helpers of PluginManager.swift, the version and
-download-name helpers of PluginManager+CAPI.m and +isVersion1Download: with
-IsiXPluginLoading; only the catalog transport is a fixture. Only version 1
-packages are proposed as updates.
-"""
+"""Use the production catalog transport and admission checks against a local TLS server."""
+import hashlib
+from http.server import BaseHTTPRequestHandler
+import io
+import json
+import os
 from pathlib import Path
+import plistlib
+import ssl
 import subprocess
 import sys
 import tempfile
-root = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(root / 'tests'))
-from sources import source_text  # noqa: E402
+import threading
+import zipfile
 
+from isix_modules import module_driver
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from local_http import ThreadingLocalHTTPServer
 
-def swift_block(text, at):
-    """From `at` to the brace closing the first block that opens after it,
-    outside comments and string literals."""
-    index, depth, opened = at, 0, False
-    while index < len(text):
-        if text.startswith('//', index):
-            index = text.find('\n', index)
-            if index < 0:
-                break
-            continue
-        if text.startswith('/*', index):
-            index = text.index('*/', index) + 2
-            continue
-        if text[index] == '"':
-            index += 1
-            while text[index] != '"':
-                index += 2 if text[index] == '\\' else 1
-        elif text[index] == '{':
-            depth, opened = depth + 1, True
-        elif text[index] == '}':
-            depth -= 1
-            if opened and depth == 0:
-                return text[at:index + 1]
-        index += 1
-    return ''
+driver = r'''
+import Foundation
+import Security
 
-
-source = source_text('PluginManager')
-methods = []
-for marker in ['@objc(checkForHorosPluginsUpdates:)', '@objc(checkForOsiriXPluginsUpdates:)']:
-    methods.append(swift_block(source, source.index(marker)).replace('PluginManagerCAPILoadCatalog(', 'FixtureLoad('))
-helpers = swift_block(source, source.index('fileprivate enum ObjC {'))
-v1 = (root / 'Horos/Sources/PluginManager+IsiXPlugins.swift').read_text()
-version1_download = swift_block(v1, v1.index('    class func isVersion1Download('))
-module = sorted((root / 'Modules/IsiXPluginLoading/Sources').glob('*.swift'))
-header = (root / 'Horos/Sources/PluginManager.h').read_bytes().decode('latin1')
-declarations = header[header.index('@class PluginManager;') + len('@class PluginManager;'):header.index('#elif __has_include("Horos-Swift.h")')]
-bridge = '#import <Foundation/Foundation.h>\n#import "HorosObjCException.h"\n' + declarations
-program = r'''
-import AppKit
-
-HELPERS
-
-let HOROS_PLUGIN_LIST_URL = "http://127.0.0.1/catalog"
-let HOROS_PLUGIN_LIST_ALT_URL = HOROS_PLUGIN_LIST_URL
-let OSIRIX_PLUGIN_LIST_URL = HOROS_PLUGIN_LIST_URL
-let OSIRIX_PLUGIN_LIST_ALT_URL = HOROS_PLUGIN_LIST_URL
-var calls = 0, mode = 0
-// The catalog the transport hands over, shared with the scans as it was in Objective-C.
-var input = NSMutableArray()
-let done = DispatchSemaphore(value: 0)
-func FixtureLoad(_ url: URL?, _ timeout: TimeInterval, _ error: NSErrorPointer) -> [Any]? {
-    precondition(!Thread.isMainThread, "Update scans must load on worker")
-    precondition(timeout == 10, "Bounded timeout required")
-    calls += 1
-    if mode == 0 {
-        error?.pointee = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: nil)
-        return nil
-    }
-    return input as? [Any]
-}
-
-@objc(PluginManager) final class PluginManager: NSObject {
-    @objc class func pluginsList() -> [Any]! { return [["name": "Synthetic", "version": "1.0"]] }
-VERSION1_DOWNLOAD
-    @objc(compareVersion:withVersion:) class func compareVersion(_ a: String!, withVersion b: String!) -> Int32 { return Int32(PluginManagerCAPICompareVersions(a, b).rawValue) }
-METHODS
-    @objc func run() {
-        autoreleasepool {
-            for m in 0..<5 {
-                mode = m
-                // Mode 4 offers a newer former plugin package: not an update for anything.
-                let package = mode == 4 ? "Synthetic.horosplugin.zip" : "Synthetic.isixplugin.zip"
-                var entries: [[String: String]] = [["name": "Synthetic", "version": mode == 3 ? "1.0" : "2.0", "download_url": "https://example.invalid/" + package]]
-                if mode == 2 { entries.append(["name": "Former", "version": "2.0", "download_url": "https://example.invalid/Former.isixplugin.zip"]) }
-                input = NSMutableArray(array: mode == 1 ? [] : entries)
-                calls = 0
-                let horos = self.checkForHorosPluginsUpdates(nil)!, osirix = self.checkForOsiriXPluginsUpdates(nil)!
-                precondition(calls == 2, "Duplicate fallback URLs should not be retried")
-                precondition(horos.count == (mode == 2 ? 1 : 0) && osirix.count == (mode == 2 ? 1 : 0), "Incorrect update result in mode \(mode)")
-                precondition(input.count == entries.count * (mode == 1 ? 0 : 1), "Update matching mutated the shared catalog")
-            }
-            print("PASS: failed/empty/current/newer catalogs, deduplicated endpoints, timeout and immutable input; scans only propose version 1 packages")
-            done.signal()
-        }
+// Only this test process recognizes the ephemeral certificate of its fixture.
+extension CatalogTransport {
+    public func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if ["localhost", "127.0.0.1"].contains(challenge.protectionSpace.host),
+           let trust = challenge.protectionSpace.serverTrust,
+           let cert = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
+           SecCertificateCopyData(cert) as Data == (try? Data(contentsOf: URL(fileURLWithPath: "leaf.der"))) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else { completionHandler(.cancelAuthenticationChallenge, nil) }
     }
 }
 
-let manager = PluginManager()
-Thread.detachNewThreadSelector(#selector(PluginManager.run), toTarget: manager, with: nil)
-done.wait()
-'''.replace('HELPERS', helpers).replace('METHODS', '\n'.join(methods)).replace('VERSION1_DOWNLOAD', version1_download)
-with tempfile.TemporaryDirectory(prefix='horos-update-catalog-') as directory:
-    p = Path(directory)
-    (p/'main.swift').write_text(program)
-    (p/'bridge.h').write_text(bridge)
-    for name in ('PluginManager+CAPI', 'HorosObjCException'):
-        subprocess.run(['xcrun', 'clang', '-c', '-fno-objc-arc', '-I', str(root/'Horos/Sources'),
-                        str(root/'Horos/Sources'/(name + '.m')), '-o', str(p/(name + '.o'))], check=True)
-    subprocess.run(['xcrun', 'swiftc', '-module-name', 'UpdateCatalog', '-import-objc-header', str(p/'bridge.h'),
-                    '-Xcc', '-I' + str(root/'Horos/Sources'), str(p/'main.swift'), *map(str, module),
-                    str(p/'PluginManager+CAPI.o'), str(p/'HorosObjCException.o'),
-                    '-framework', 'Security', '-o', str(p/'test')], check=True)
-    subprocess.run([str(p/'test')], check=True, timeout=10)
+let transport = CatalogTransport()
+let catalog = try await transport.load()
+precondition(catalog.ignored == 1 && catalog.entries.count == 6)
+for entry in catalog.entries {
+    let folder = URL(fileURLWithPath: entry.name)
+    do {
+        let result = try await transport.stage(entry, in: folder)
+        precondition(["good", "redirect"].contains(entry.name))
+        precondition(PluginCatalog.identity(at: result)?.id == entry.identifier)
+    } catch let error as PluginCatalog.Failure {
+        precondition(error == (entry.name == "hash" ? .hash : .bundle))
+        precondition(["hash", "version", "identifier", "two"].contains(entry.name))
+        if entry.name == "hash" { precondition(!FileManager.default.fileExists(atPath: folder.path)) }
+    }
+}
+print("PASS: TLS, cross-host redirect, hash before extraction, identity, version, single root and refusal of HTTP")
+'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.endswith('/redirect.zip'):
+            self.send_response(302)
+            self.send_header('Location', f'https://localhost:{self.server.server_port}/releases/download/v1/target.zip')
+            self.end_headers()
+            return
+        payload = packages[self.path.split('/')[-1]]
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    try:
+        binary = module_driver('IsiXPluginCatalog', driver, work/'validate', extra=['-D', 'DEBUG'])
+    except subprocess.CalledProcessError as e:
+        sys.exit(e.stderr)
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
+                   cwd=work, check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(['openssl', 'x509', '-in', 'cert.pem', '-outform', 'der', '-out', 'leaf.der'], cwd=work, check=True)
+    server = ThreadingLocalHTTPServer(('127.0.0.1', 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(work/'cert.pem', work/'key.pem')
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    base = f'https://127.0.0.1:{server.server_port}'
+    subprocess.run(['xcrun', 'clang', '-bundle', '-x', 'c', '-', '-o', 'Example'], input=b'int example(void){return 1;}',
+                   cwd=work, check=True)
+    packages = {}
+    entries = []
+    for name in ('good', 'redirect', 'hash', 'identifier', 'version', 'two', 'http'):
+        identifier = 'org.example.' + name
+        info = dict(CFBundleIdentifier=identifier, CFBundleVersion='1', CFBundleExecutable='Example',
+                    CFBundlePackageType='BNDL', NSPrincipalClass='Example', pluginType='Database')
+        if name == 'identifier':
+            info['CFBundleIdentifier'] = 'org.example.other'
+        if name == 'version':
+            info['CFBundleVersion'] = '2'
+        data = io.BytesIO()
+        bundle = 'Example.horosplugin'
+        with zipfile.ZipFile(data, 'w') as z:
+            z.writestr(bundle + '/Contents/Info.plist', plistlib.dumps(info))
+            z.write(work/'Example', bundle + '/Contents/MacOS/Example')
+            if name == 'two':
+                z.writestr('Second.isixplugin/Contents/Info.plist', plistlib.dumps(info))
+        payload = data.getvalue()
+        packages[name + '.zip'] = payload
+        if name == 'redirect':
+            packages['target.zip'] = payload
+        url = base + '/releases/download/v1/' + name + '.zip'
+        entries.append(dict(identifier=identifier, name=name, version='1', minimumIsiXVersion='6',
+                            license='MIT', author='Test', source=dict(url=base, revision='1'*40),
+                            bundle=bundle, summary={'en': 'Test'}, architectures=['arm64'],
+                            download=dict(url=url.replace('https:', 'http:') if name == 'http' else url,
+                                          sha256='0'*64 if name == 'hash' else hashlib.sha256(payload).hexdigest(),
+                                          size=len(payload))))
+    packages['index.json'] = json.dumps(dict(format=1, plugins=entries)).encode()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        subprocess.run([binary], cwd=work, check=True, timeout=40,
+                       env=dict(os.environ, HOROS_PLUGIN_CATALOG_TEST_URL=base+'/index.json'))
+    finally:
+        server.shutdown()
+        server.server_close()

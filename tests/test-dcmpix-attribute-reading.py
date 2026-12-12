@@ -269,6 +269,9 @@ FIXTURES = [
     fixture('rgb-8-in-16', dict(CT, BitsAllocated=16, BitsStored=8, PhotometricInterpretation='RGB')),
     fixture('palette', dict(CT, PhotometricInterpretation='PALETTE COLOR', WindowCenter='1', WindowWidth='2')),
     fixture('bits-stored-out-of-range', dict(CT, BitsStored=0), dict(CT, BitsStored=None, BitsAllocated=8), dict(CT, BitsStored=40)),
+    fixture('dx-calibrated', dict(CT, Modality='DX', ImagePositionPatient=None,
+                                  PixelSpacing=['0.125', '0.125'], ImagerPixelSpacing=['0.25', '0.25'],
+                                  EstimatedRadiographicMagnificationFactor='2')),
     fixture('imager-spacing', dict(CT, PixelSpacing=None, ImagerPixelSpacing=['0.143', '0.15'],
                                    EstimatedRadiographicMagnificationFactor='1.08')),
     fixture('single-spacing', dict(CT, PixelSpacing=['0.5'], PixelAspectRatio=['1', '0'])),
@@ -335,6 +338,9 @@ def shared_timing(old, new, also=()):
 
 
 CORRECTED = {
+    'dx-calibrated': {'spacing': lambda old, new:
+                      old == list(map(hexf, [0.0625, 0.0625, 1, 2])) and
+                      new == list(map(hexf, [0.125, 0.125, 1, 0]))},
     # Rescale Type is optional in a CT Image whose values are Hounsfield units,
     # and left out the image had no unit; one that says US, unspecified, kept
     # whatever the image held before, a missing text after a revert.
@@ -429,6 +435,8 @@ def expect(condition, message):
 
 def check_expectations(states, geometry):
     """What the reading has to produce, worked out by hand."""
+    expect(state(states, 'dx-calibrated')['spacing'][:2] == [hexf(0.125)] * 2,
+           'calibrated radiograph spacing was divided twice')
     ct = state(states, 'ct')
     expect(ct['raised'] is None, 'the CT raised %r' % ct['raised'])
     expect(ct['origin'] == [hexf(-180), hexf(-180), hexf(-37.5)], 'the CT origin is %r' % ct['origin'])

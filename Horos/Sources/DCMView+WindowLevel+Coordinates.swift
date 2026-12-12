@@ -317,12 +317,12 @@ private struct ViewAnnotationValues: @MainActor AnnotationValueSource {
                                                                  flipped: view.horos_flippedData) { index in
                         var point: [Float] = [0, 0, 0]
                         let image = index >= 0 && index < (list?.count ?? 0) ? list?.object(at: index) as? DCMPix : pix
-                        image?.convertX(view.horos_mouseXPos, pixY: view.horos_mouseYPos, toDICOMCoords: &point, pixelCenter: true)
+                        image?.convertX(view.horos_mouseXPos, pixY: view.horos_mouseYPos, toDICOMCoords: &point, pixelCenter: PlanePictureOrigin.isFirstPixelCentre(in: view))
                         return SIMD3(point[0], point[1], point[2])
                     }
                     (locationPointer[0], locationPointer[1], locationPointer[2]) = (middle.x, middle.y, middle.z)
                 } else {
-                    pix?.convertX(view.horos_mouseXPos, pixY: view.horos_mouseYPos, toDICOMCoords: locationPointer, pixelCenter: true)
+                    pix?.convertX(view.horos_mouseXPos, pixY: view.horos_mouseYPos, toDICOMCoords: locationPointer, pixelCenter: PlanePictureOrigin.isFirstPixelCentre(in: view))
                 }
             }
         }

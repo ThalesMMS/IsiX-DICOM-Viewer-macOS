@@ -807,12 +807,8 @@ extension ROI {
         } else if _type == .tOPolygon {
             if labelled() { labelOpenPolygon(splinePoints) }
         } else if _type == .tAngle {
-            if _points.count == 3 {
-                _displayTextualData = true
-                if labelled() { labelAngle() }
-            } else {
-                _displayTextualData = false
-            }
+            // An angle without its three points has no label: isTextualDataDisplayed.
+            if labelled() { labelAngle() }
         }
 
         if isSelectedOrDrawing && highlightIfSelected {

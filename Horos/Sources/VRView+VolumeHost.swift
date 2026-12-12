@@ -13,6 +13,74 @@ import IsiXVolumeRendering
 import ObjectiveC
 import IsiXPreferences
 
+/// The window may draw again without a change to the image. Match the
+/// sampling grid and scene before reusing a partial or completed average.
+@MainActor final class CinematicDisplay {
+    final class Layer {
+        let sequence = CinematicSequence()
+        var scene: [String: NSObject] = [:]
+        var picture: Data?
+    }
+    let primary = Layer()
+    let secondary = Layer()
+    var movie = false
+    var capturing = false
+    private var refining = false
+    private var generation = 0
+
+    func invalidate() {
+        generation &+= 1
+        primary.scene.removeAll()
+        secondary.scene.removeAll()
+        refining = false
+    }
+
+    func next(in view: VRView, fused: Bool, snapshot: [String: NSObject], region: [NSNumber],
+              width: Int, height: Int, depth: Data?) -> Range<Int> {
+        let layer = fused ? secondary : primary
+        if capturing {
+            invalidate()
+            layer.sequence.reset()
+            return 1..<(1 + (movie ? CinematicSequence.movie : CinematicSequence.still))
+        }
+        var scene = snapshot
+        if let volume = scene.removeValue(forKey: "volume") as? NSData {
+            scene["volumeID"] = NSNumber(value: UInt(bitPattern: ObjectIdentifier(volume)))
+        }
+        scene["grid"] = (region + [NSNumber(value: width), NSNumber(value: height)]) as NSObject
+        scene["depth"] = depth as NSData?
+        if layer.scene != scene {
+            layer.scene = scene
+            layer.picture = nil
+            layer.sequence.reset()
+            if !fused {
+                refining = false
+                schedule(view, delay: 0.15)
+            }
+        }
+        guard refining else { return 0..<1 }
+        let sample = layer.sequence.count + 1
+        if sample > CinematicSequence.still { return 1..<1 }
+        if !fused && sample < CinematicSequence.still { schedule(view, delay: 0.001) }
+        return sample..<(sample + 1)
+    }
+
+    private func schedule(_ view: VRView, delay: Double) {
+        generation &+= 1
+        let token = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak view, weak self] in
+            guard let self, token == generation, let view, view.cinematic === self,
+                  view.horosCanDrawFrame, view.window?.isVisible == true else { return }
+            guard NSEvent.pressedMouseButtons == 0 else {
+                schedule(view, delay: 0.1)
+                return
+            }
+            refining = true
+            view.display()
+        }
+    }
+}
+
 /// The MPR's switch for drawing the hidden view's next render with Metal, and
 /// whether that render drew it; on the view.
 private enum MPRVolumeMetalSlots {
@@ -134,11 +202,39 @@ extension VRView {
                 snapshot = horosVolumeSnapshot()
                 MetalPerformanceTrace.recordHost("vr.host_snapshot", startedAt: snapshotFrom)
             }
-            direct = directPicture(fused: fused, hasGeometry: depth != nil, image: image)
+            let masks = fused ? nil : horosVolumeMaskLayers()
+            let progressive = renderingMode == 0 && !(fused ? horosIsBlendingRGB : isRGB())
+                && (masks?.isEmpty ?? true) && horosStereoMode() == StereoMode.off.rawValue ? cinematic : nil
+            let samples = progressive?.next(in: self, fused: fused, snapshot: snapshot as? [String: NSObject] ?? [:],
+                                             region: region,
+                                             width: width, height: height, depth: depth) ?? 0..<1
+            if samples.isEmpty, let progressive {
+                picture = (fused ? progressive.secondary : progressive.primary).picture as NSData?
+            }
+            if samples.lowerBound == 0 {
+                direct = directPicture(fused: fused, hasGeometry: depth != nil, image: image)
+            }
             do {
-                pixels = try controller.horosVolumeMetalRender(snapshot ?? [:], fused: fused, width: width, height: height,
-                                                               imageRegion: region, geometryDepth: depth, scalarOut: opacity, forVTK: true,
-                                                               picture: direct, masks: fused ? nil : horosVolumeMaskLayers())
+                let start = samples.lowerBound > 0 ? MetalPerformanceTrace.now() : nil
+                for sample in samples {
+                    pixels = try controller.horosVolumeMetalRender(snapshot ?? [:], fused: fused, width: width, height: height,
+                                                                   imageRegion: region, geometryDepth: depth, scalarOut: opacity, forVTK: true,
+                                                                   picture: direct, masks: masks, sample: UInt32(sample))
+                    if sample > 0, let progressive, let pixels {
+                        let layer = fused ? progressive.secondary : progressive.primary
+                        guard let rgba = Self.volumePicture(bgra: pixels, scalar: opacity, projection: nil),
+                              let mean = layer.sequence.append(rgba as Data) else {
+                            reason = "Incomplete cinematic frame."
+                            break
+                        }
+                        layer.picture = mean
+                        picture = mean as NSData
+                    }
+                }
+                if let start, !samples.isEmpty {
+                    MetalPerformanceTrace.record("vr.cinematic", startedAt: start,
+                                                 extra: ["samples": samples.upperBound - 1, "capture": progressive?.capturing == true])
+                }
             } catch {
                 reason = error.localizedDescription
             }
@@ -146,11 +242,11 @@ extension VRView {
         let count = width * height
         // An RGB volume's projection hands back three values a pixel.
         let colourProjection = (fused ? horosIsBlendingRGB : isRGB()) && renderingMode != 0
-        let ready = count > 0 && (direct != nil ? pixels != nil
+        let ready = picture != nil || count > 0 && (direct != nil ? pixels != nil
             : pixels?.length == count * 4 && opacity.length == count * MemoryLayout<Float>.size * (colourProjection ? 3 : 1))
         if reason == nil && !ready { reason = "Metal returned an incomplete image." }
         let convertedFrom = MetalPerformanceTrace.hostTime()
-        if reason == nil, direct == nil, let pixels {
+        if reason == nil, direct == nil, picture == nil, let pixels {
             picture = Self.volumePicture(bgra: pixels, scalar: opacity, projection: renderingMode == 0 ? nil : snapshot)
             if picture?.length != count * 4 * MemoryLayout<UInt16>.size { reason = "Metal returned an incomplete image." }
         }
@@ -160,6 +256,9 @@ extension VRView {
             let imageReason = objc_getAssociatedObject(controller, VolumeMetalSlots.reasonKey(fused: false)) as? String
             let fusedReason = horosHasBlendingVolume ? objc_getAssociatedObject(controller, VolumeMetalSlots.reasonKey(fused: true)) as? String : nil
             var status = imageReason.map { "CPU fallback: " + $0 } ?? "Metal"
+            if let cinematic, cinematic.primary.sequence.count > 0 {
+                status += " · " + NSLocalizedString("Cinematic", comment: "") + " × " + String(cinematic.primary.sequence.count)
+            }
             if let fusedReason { status += "\nFused series, CPU fallback: " + fusedReason }
             var wl: Float = 0, ww: Float = 0
             getWLWW(&wl, &ww)

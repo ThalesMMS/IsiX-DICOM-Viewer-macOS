@@ -110,13 +110,24 @@ app_text, app_call = registration('Horos/Sources/Adapters/DCMTK/IsiXDCMTKCodecs.
 app_swift = (root / 'Horos/Sources/AppController+DCMTKCodecs.swift').read_text(encoding='utf-8')
 # The service registers the same codecs through the same adapter.
 helper_text = (root / 'Decompress/CodecService.swift').read_text(encoding='utf-8')
-if 'try IsiXDCMTKCodecs.registerCodecs()' not in helper_text:
-    failures.append('the service does not register the codecs the application registers')
+bridge_text = (root / 'Horos/Sources/JPEGXLCodecBridge.swift').read_text(encoding='utf-8')
+for name, text in (('the application', app_swift), ('the service', helper_text)):
+    if 'CodecRegistration.registerAll(' not in text:
+        failures.append(f'{name} does not register the codecs through CodecRegistration')
 for name, text, call in (('the application', app_text, app_call),):
     if 'EDC_photometricInterpretation' not in call or 'EDC_guess' in call:
         failures.append(f'{name} does not register the JPEG decoders with EDC_photometricInterpretation: {call}')
     if text.count('DJDecoderRegistration::registerCodecs(') != 1:
         failures.append(f'{name} registers the JPEG decoders more than once')
+# JPEG XL needs its frame functions: the shared registration gives them right
+# after the other codecs, from the bridge file built into both targets.
+codecs = bridge_text.find('try IsiXDCMTKCodecs.registerCodecs()')
+jpegxl = bridge_text.find('try JPEGXLCodecBridge.register()')
+if codecs < 0 or jpegxl < codecs:
+    failures.append('CodecRegistration does not register the JPEG XL frame functions after the codecs')
+project = (root / 'Horos.xcodeproj/project.pbxproj').read_text(encoding='utf-8')
+if project.count('/* JPEGXLCodecBridge.swift in Sources */ = {isa = PBXBuildFile;') != 2:
+    failures.append('JPEGXLCodecBridge.swift is not built into both the application and the service')
 if 'settings["UseJPEGColorSpace"]' not in helper_text or 'IsiXDCMTKCodecs.markersDecideColour = ' not in helper_text:
     failures.append('the service does not take the JPEG marker policy from the UseJPEGColorSpace it is sent')
 # The application reads the catalog's key, whose name is UseJPEGColorSpace.

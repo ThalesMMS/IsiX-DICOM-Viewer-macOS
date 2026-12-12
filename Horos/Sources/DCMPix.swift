@@ -367,6 +367,10 @@ struct DCMPixArrays {
     final var horos_processorsLock: NSLock?, horos_numberOfThreadsForCompute: Int32 = 0, horos_cachedGroupsOfOlderSDK: AnyObject?
     final var horos_independentOffset = NSPoint.zero, horos_independentRotation: Float = 0, horos_independentZoom: Float = 0
 
+    /// File images start at a pixel centre. A plane placed by the camera
+    /// starts at a corner, even when a caller has the image without its view.
+    @nonobjc final var originIsFirstPixelCentre = true
+
     /// The copies of the samples, the row, the width and the origin follow
     /// them: after a decode, a reading of the attributes, a copy or an
     /// image made from a buffer, never from the setters a reslice calls for
@@ -572,8 +576,9 @@ struct DCMPixArrays {
         copy.horos_maxValueOfSeries = horos_maxValueOfSeries
         copy.horos_minValueOfSeries = horos_minValueOfSeries
         copy.horos_isOriginDefined = horos_isOriginDefined
-        // [NSString stringWithString:] raised for a nil string.
-        copy.horos_modalityString = NSString(string: horos_modalityString! as String)
+        copy.originIsFirstPixelCentre = originIsFirstPixelCentre
+        // A generated plane can have pixels and geometry without a modality.
+        copy.horos_modalityString = horos_modalityString?.copy() as? NSString
         return copy
     }
 
@@ -904,7 +909,7 @@ struct DCMPixArrays {
     var originX: Double { checkLoad(); return horos_originX }
     var originY: Double { checkLoad(); return horos_originY }
     var originZ: Double { checkLoad(); return horos_originZ }
-    var isOriginDefined: Bool { horos_isOriginDefined }
+    var isOriginDefined: Bool { checkLoad(); return horos_isOriginDefined }
 
     func origin(_ o: UnsafeMutablePointer<Float>!) {
         checkLoad()

@@ -116,6 +116,30 @@ final class ObservationRegistry: @unchecked Sendable {
     private var inputs: [Int: (IsiXInputKinds, InputHandler)] = [:]
     private var overlays: [Int: (IsiXViewerID, OverlayHandler)] = [:]
     private var closed = false
+    private var mpr: [Int: MPRHandler] = [:]
+
+    func addMPR(_ handler: MPRHandler) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard let key = nextFreeKey() else { return nil }
+        mpr[key] = handler
+        return key
+    }
+
+    var mprHandlers: [MPRHandler] {
+        lock.lock(); defer { lock.unlock() }
+        return mpr.keys.sorted().compactMap { mpr[$0] }
+    }
+
+    func closeMPR(_ window: UUID) {
+        lock.lock()
+        let old = mpr
+        mpr = old.filter { _, handler in
+            if case let .overlay(id, _, _) = handler { return id != window }
+            return true
+        }
+        lock.unlock()
+        withExtendedLifetime(old) {}
+    }
 
     private func nextFreeKey() -> Int? {
         guard !closed else { return nil }
@@ -146,28 +170,34 @@ final class ObservationRegistry: @unchecked Sendable {
 
     func contains(_ key: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return handlers[key] != nil || inputs[key] != nil || overlays[key] != nil
+        return mpr[key] != nil || handlers[key] != nil || inputs[key] != nil || overlays[key] != nil
     }
 
     func remove(_ key: Int) {
-        lock.lock(); defer { lock.unlock() }
-        handlers[key] = nil
-        inputs[key] = nil
-        overlays[key] = nil
+        lock.lock()
+        let removed = (handlers.removeValue(forKey: key), inputs.removeValue(forKey: key),
+                       overlays.removeValue(forKey: key), mpr.removeValue(forKey: key))
+        lock.unlock()
+        // A closure can own another token whose deinit takes the same lock.
+        withExtendedLifetime(removed) {}
     }
 
     /// Removes every handler and refuses new ones.
     func close() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        let removed = (handlers, inputs, overlays, mpr)
         closed = true
         handlers.removeAll()
         inputs.removeAll()
         overlays.removeAll()
+        mpr.removeAll()
+        lock.unlock()
+        withExtendedLifetime(removed) {}
     }
 
     var count: Int {
         lock.lock(); defer { lock.unlock() }
-        return handlers.count + inputs.count + overlays.count
+        return handlers.count + inputs.count + overlays.count + mpr.count
     }
 
     /// The kinds of input some handler takes.

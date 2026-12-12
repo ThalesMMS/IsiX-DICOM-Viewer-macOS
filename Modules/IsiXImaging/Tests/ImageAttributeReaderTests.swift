@@ -112,6 +112,31 @@ func read(_ dataset: FakeDataset, context: ImageAttributeReadingContext = ImageA
 }
 
 @Suite struct ImageAttributeReaderTests {
+    @Test func radiographSpacingIsCorrectedOnlyAtTheDetector() throws {
+        for modality in ["DX", "MG", "IO"] {
+            func measured(_ pixel: [String]?, detector: [String]? = ["0.25", "0.5"],
+                          type: String? = nil, positioned: Bool = false) throws -> Double {
+                let data = FakeDataset(["Modality": modality, "EstimatedRadiographicMagnificationFactor": "2"])
+                data.values["PixelSpacing"] = pixel
+                data.values["ImagerPixelSpacing"] = detector
+                if let type { data.values["0028,0A02"] = [type] }
+                if positioned { data.values["ImagePositionPatient"] = ["0", "0", "0"] }
+                var geometry = try read(data).attributes.geometry
+                geometry.settlePixelSpacing()
+                return geometry.pixelSpacingX
+            }
+            #expect(try measured(nil) == 0.25)
+            #expect(try measured(["0.25", "0.5"]) == 0.25)
+            #expect(try measured(["0.25000001", "0.5"]) == 0.25)
+            #expect(try measured(["0.125", "0.5"]) == 0.5)
+            #expect(try measured(["0.125", "0.25"]) == 0.25)
+            #expect(try measured(["0.25", "0.5"], type: "FIDUCIAL") == 0.5)
+            #expect(try measured(["0.25", "0.5"], type: "GEOMETRY") == 0.5)
+            #expect(try measured(["0.25", "0.5"], detector: nil) == 0.5)
+            #expect(try measured(["0.25", "0.5"], type: "GEOMETRY", positioned: true) == 0.25)
+        }
+    }
+
     let ct = FakeDataset([
         "Rows": NSNumber(value: 512), "Columns": NSNumber(value: 256),
         "BitsAllocated": NSNumber(value: 16), "BitsStored": NSNumber(value: 12), "PixelRepresentation": NSNumber(value: 1),

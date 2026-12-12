@@ -3,14 +3,15 @@
 
 The controls live in the pane's nib, in titled groups, once in each of its ten
 copies: the first click on an inactive viewer, the Length by two clicks, the
-labels Command-Shift hides, the precise mouse with its
-movement pop-up, the MPR plane angles, the exponential slab slider and the
-"Previous" mark. Each is bound to its preference, which
-is registered with the value the app starts with, and every text is in the
-twelve catalogs.
+labels Command-Shift hides, the reduced sensitivity (a check for measuring,
+another for zoom, and the movement pop-up they share), the MPR plane angles,
+the exponential slab slider and the "Previous" mark. Each is bound to its
+preference, which is registered with the value the app starts with, and every
+text is in the twelve catalogs.
 
-The movement pop-up is bound to a property of the pane, compiled here: its
-items are tagged 25, 50 and 75 while the preference keeps the factor.
+The movement pop-up is bound to two properties of the pane, compiled here: its
+items are tagged 25, 50 and 75 while the preference keeps the factor, and it is
+enabled while either check is on.
 
 Italian and Spanish have no copy of the nib: the pane reads the texts of its
 window from the catalog when it loads, and they must fit the frames of the
@@ -37,14 +38,18 @@ source = PANE.read_text()
 failures = []
 
 defaults = default_preferences.registered()
-for key, value in {'FirstClickOnlyActivatesViewer': True, 'TwoClickLengthMeasurement': True, 'CommandShiftHidesROILabels': False, 'RememberMPRPlaneAngles': False, 'PreciseMouseForMeasuringAndZoom': False,
+for key, value in {'FirstClickOnlyActivatesViewer': True, 'TwoClickLengthMeasurement': True, 'CommandShiftHidesROILabels': False, 'RememberMPRPlaneAngles': False, 'PreciseMouseForMeasuring': False, 'PreciseMouseForZoom': False,
                    'PreciseMouseFactor': 0.5,
                    'LogarithmicThickSlabSlider': False}.items():
     if type(defaults.get(key)) is not type(value) or defaults[key] != value:
         failures.append(f'{key} is not registered as {value!r}')
+# One preference reduced both movements before each had its own.
+GONE = 'PreciseMouseForMeasuringAndZoom'
+if GONE in defaults:
+    failures.append(f'{GONE} is still registered')
 
 GROUPS = ['Mouse and interaction', 'Series and windows', 'Image display', 'MPR and thick slab']
-keys = ['First click on an inactive viewer only activates it', 'Measure Length with two clicks', 'Hide ROI labels while Command-Shift is held', 'Remember MPR plane angles', 'Precise mouse for measuring and zoom', 'Mouse movement:',
+keys = ['First click on an inactive viewer only activates it', 'Measure Length with two clicks', 'Hide ROI labels while Command-Shift is held', 'Remember MPR plane angles', 'Reduce sensitivity for:', 'Measuring', 'Zoom', 'Mouse movement:',
         'Exponential thick slab slider', 'Show "Previous" on older studies', 'Series %@', 'Window %ld'] + GROUPS
 catalogs = {}
 for path in sorted((ROOT / 'Horos/Resources').glob('*.lproj/Localizable.strings')):
@@ -64,8 +69,9 @@ BINDINGS = {
     ('value', '308', 'values.TwoClickLengthMeasurement'): 1,
     ('value', '308', 'values.CommandShiftHidesROILabels'): 1,
     ('value', '308', 'values.RememberMPRPlaneAngles'): 1,
-    ('value', '308', 'values.PreciseMouseForMeasuringAndZoom'): 1,
-    ('enabled', '308', 'values.PreciseMouseForMeasuringAndZoom'): 1,
+    ('value', '308', 'values.PreciseMouseForMeasuring'): 1,
+    ('value', '308', 'values.PreciseMouseForZoom'): 1,
+    ('enabled', '-2', 'preciseMouseFactorEnabled'): 1,
     ('selectedTag', '-2', 'preciseMouseFactorTag'): 1,
     ('value', '308', 'values.LogarithmicThickSlabSlider'): 1,
     ('value', '308', 'values.ShowPreviousExamLabel'): 1,
@@ -83,6 +89,22 @@ for language, path in variants.items():
     for key, count in BINDINGS.items():
         if found.get(key, 0) != count:
             failures.append(f'{language}: {found.get(key, 0)} bindings of {key[2]} ({key[0]})')
+    if GONE in path.read_text(encoding='utf-8'):
+        failures.append(f'{language}: a control is still bound to {GONE}')
+    # The label and its two checks, in a row, with the texts of the language.
+    row = {name: window.find(f'.//*[@id="{name}"]') for name in
+           ['precise-mouse-label', 'precise-mouse-measuring-control', 'precise-mouse-zoom-control', 'precise-mouse-factor-label', 'precise-mouse-factor-popup']}
+    if any(element is None for element in row.values()):
+        failures.append(f'{language}: the reduced sensitivity row lacks {[name for name, element in row.items() if element is None]}')
+    else:
+        frames = [element.find('rect') for element in row.values()]
+        edges = [(float(frame.get('x')), float(frame.get('x')) + float(frame.get('width'))) for frame in frames]
+        if any(left < before for (_, before), (left, _) in zip(edges, edges[1:])):
+            failures.append(f'{language}: the controls of the reduced sensitivity row overlap')
+        texts = catalogs.get('en' if language == 'Base' else language, {})
+        for name, english in [('precise-mouse-label', 'Reduce sensitivity for:'), ('precise-mouse-measuring-control', 'Measuring'), ('precise-mouse-zoom-control', 'Zoom')]:
+            if row[name].find('*[@key="cell"]').get('title') != texts.get(english, english):
+                failures.append(f'{language}: {name} does not read {texts.get(english, english)!r}')
     boxes = window.findall('./view/subviews/box')
     if [box.get('title') for box in boxes] != [catalogs.get('en' if language == 'Base' else language, {}).get(title, title) for title in GROUPS]:
         failures.append(f'{language}: the groups are {[box.get("title") for box in boxes]}')
@@ -103,9 +125,20 @@ for gone in ['addViewerInteractionControls', 'addPreviousExamCheck', 'ViewerMous
 if 'instantiatePaneNib(named: "OSIViewerPreferencePanePref"' not in source:
     failures.append('the pane does not read its texts from the catalog where the nib has no copy')
 
-# The property behind the movement pop-up.
+# The properties behind the movement pop-up.
 start = source.index('    @objc dynamic var preciseMouseFactorTag: Int {')
 factor_property = source[start:source.index('\n    }\n', start) + 7]
+start = source.index('    @objc dynamic var preciseMouseFactorEnabled: Bool {')
+factor_property += source[start:source.index('\n    }\n', start) + 7]
+# The pop-up follows the two checks as they change: the pane observes both
+# preferences and says that the property changed.
+for key in ['PreciseMouseForMeasuring', 'PreciseMouseForZoom']:
+    if source.count(f'controller.addObserver(self, forKeyPath: "values.{key}"') != 1 or \
+            source.count(f'controller.removeObserver(self, forKeyPath: "values.{key}")') != 1:
+        failures.append(f'the pane does not observe {key} for the movement pop-up')
+if not re.search(r'if keyPath == "values\.PreciseMouseForMeasuring" \|\| keyPath == "values\.PreciseMouseForZoom" \{\s*'
+                 r'self\.willChangeValue\(forKey: "preciseMouseFactorEnabled"\)\s*self\.didChangeValue\(forKey: "preciseMouseFactorEnabled"\)', source):
+    failures.append('a change of either check does not update the movement pop-up')
 driver = '''
 import Foundation
 final class Pane: NSObject {
@@ -127,6 +160,13 @@ check(pane.preciseMouseFactorTag == 50, "another factor shows 50%%")
 pane.preciseMouseFactorTag = 40
 check(UserDefaults.standard.double(forKey: "PreciseMouseFactor") == 0.5, "another tag stores 0.5")
 UserDefaults.standard.removeObject(forKey: "PreciseMouseFactor")
+for (measuring, zoom) in [(false, false), (true, false), (false, true), (true, true)] {
+    UserDefaults.standard.set(measuring, forKey: "PreciseMouseForMeasuring")
+    UserDefaults.standard.set(zoom, forKey: "PreciseMouseForZoom")
+    check(pane.preciseMouseFactorEnabled == (measuring || zoom), "the pop-up is enabled while either check is on")
+}
+UserDefaults.standard.removeObject(forKey: "PreciseMouseForMeasuring")
+UserDefaults.standard.removeObject(forKey: "PreciseMouseForZoom")
 exit(failures == 0 ? 0 : 1)
 ''' % factor_property
 with tempfile.TemporaryDirectory(prefix='viewer-interaction-preferences-') as directory:

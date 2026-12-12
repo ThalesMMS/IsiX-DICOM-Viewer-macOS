@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 import IsiXVolumeRendering
 import IsiXPreferences
 
@@ -202,6 +203,8 @@ extension VRView {
 
     @objc(nsimageQuicktime)
     func nsimageQuicktime() -> NSImage! {
+        cinematic?.movie = true
+        defer { cinematic?.movie = false }
         renderImage(withBestQuality: bestRenderingMode, waitDialog: false)
 
         let theIm = nsimage(true)
@@ -263,10 +266,22 @@ extension VRView {
 
     @objc(setViewSizeToMatrix3DExport)
     dynamic func setViewSizeToMatrix3DExport() {
+        let current = frame
         restoreSizeAfterMatrix3DExport()
         let option = processGraph.preferences[ReconstructionPreferences.exportMatrixFor3D]
         let pixels: CGFloat = option == 1 ? 512 : (option == 2 ? 768 : 0)
-        if pixels == 0 { return }
+        if pixels == 0 {
+            // The view's own size is held too. The hidden view of the MPR is
+            // sized by the plane it renders, and its window's constraints give
+            // it another size at the next layout pass: an export that draws
+            // between the render and the reading of the camera then wrote the
+            // spacing and the position of a view of that other size beside a
+            // picture of this one. Giving back the size held for an earlier
+            // export lets the constraints in, so this one is set again.
+            if frame != current { frame = current }
+            horos_matrixExportLayout = VRExportLayout(view: self, pixelSize: 0)
+            return
+        }
         horos_matrixExportLayout = VRExportLayout(view: self, pixelSize: pixels)
         display()
     }
@@ -305,6 +320,14 @@ extension VRView {
 
             exportDCM.setPixelData(dataPtr, samplesPerPixel: Int32(truncatingIfNeeded: spp),
                                    bitsPerSample: Int32(truncatingIfNeeded: bpp), width: width, height: height)
+            // The exporter is kept from one export to the next: what this
+            // picture does not give (an orientation with the preference off, a
+            // position and a thickness without a clipping range, a spacing in
+            // perspective) is not left from an earlier one. A rendering of the
+            // volume, or a plane cut through it, is not the slice whose file it
+            // is written over, whatever its matrix and its orientation.
+            exportDCM.clearGeometry()
+            exportDCM.writeNextAsPlaneOfItsOwn()
 
             exportDCM.setOffset(offset)
             exportDCM.setSigned(isSigned.boolValue)
@@ -322,25 +345,20 @@ extension VRView {
 
             let vtk = horos_vtk
             if vtk.cameraParallelProjection {
-                if fullDepth {
-                    var r = 1.0
-
-                    if vtk.hasVolumeMapper {
-                        r = vtk.rayCastImageInfoFused(false).sampleDistance
-                    }
-
-                    exportDCM.setPixelSpacing(Float(getResolution() * r), Float(getResolution() * r))
-                } else {
-                    exportDCM.setPixelSpacing(Float(getResolution()), Float(getResolution()))
-                }
+                // A full-depth picture is the ray caster's own, a pixel for each of its samples.
+                let spacing = getResolution() * (fullDepth && vtk.hasVolumeMapper ? vtk.rayCastImageInfoFused(false).sampleDistance : 1.0)
+                exportDCM.setPixelSpacing(Float(spacing), Float(spacing))
 
                 if clipRangeActivated {
                     var cos = [Float](repeating: 0, count: 9)
                     getCosMatrix(&cos)
                     exportDCM.setOrientation(&cos)
 
-                    var position = [Float](repeating: 0, count: 3)
-                    getOrigin(&position)
+                    // The camera gives the upper-left corner of the picture, and the
+                    // position of an image is the centre of its first pixel.
+                    var corner = [Float](repeating: 0, count: 3)
+                    getOrigin(&corner)
+                    var position = MPRPlaneRules.pixelCentre(corner: corner, cosines: cos, spacing: spacing).map { Float($0) }
                     exportDCM.setPosition(&position)
                     exportDCM.setSliceThickness(getClippingRangeThicknessInMm())
                 }

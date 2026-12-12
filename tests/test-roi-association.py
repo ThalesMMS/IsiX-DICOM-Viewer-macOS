@@ -242,11 +242,117 @@ let otherPhase = ROIAssociation.plan(sources: [archived(.seriesSlot, slice: 0, o
 precondition(!otherPhase.canApply)
 precondition(otherPhase.bindings[0].status == .missingReference)
 
-// The same number of images with another pixel spacing is another series.
+// The same number of images with another pixel spacing: the archive is placed
+// by its layout all the same, and the binding carries both spacings for the
+// warning the viewer shows after the import.
 let otherSpacing = ROIAssociation.plan(sources: [archived(.seriesSlot, slice: 12, of: 41, spacing: 0.5)],
                                        targets: series)
-precondition(!otherSpacing.canApply)
-precondition(otherSpacing.bindings[0].status == .geometryMismatch)
+precondition(otherSpacing.canApply, otherSpacing.summary)
+precondition(otherSpacing.bindings[0].status == .mapped && otherSpacing.bindings[0].targetIndex == 12)
+precondition(otherSpacing.bindings[0].spacingChanged)
+close(otherSpacing.bindings[0].savedPixelSpacingX, 0.5); close(otherSpacing.bindings[0].savedPixelSpacingY, 0.5)
+close(otherSpacing.bindings[0].openPixelSpacingX, 1); close(otherSpacing.bindings[0].openPixelSpacingY, 1)
+precondition(!slots.bindings.contains { $0.spacingChanged }, "the same spacing is no change")
+
+// A radiograph read at 0.125 mm, with ROIs saved on it when it read 0.124 mm
+// (a calibration, a magnification factor) or on a 0.25 mm image.
+func detector(_ spacing: Double, index: Int = 0) -> ROIAssociationImage {
+    let image = ROIAssociationImage()
+    image.index = index
+    image.seriesInstanceUID = "1.2.dx"
+    image.rows = 3480
+    image.columns = 4248
+    image.pixelSpacingX = spacing
+    image.pixelSpacingY = spacing
+    image.imagePosition = [0, 0, 0]
+    image.imageOrientation = [1, 0, 0, 0, 1, 0]
+    image.hasImageOrigin = true
+    return image
+}
+let plate = [detector(0.125)]
+for saved in [0.124, 0.25] {
+    let calibrated = ROIAssociation.plan(sources: (0..<9).map { _ in archived(.seriesSlot, slice: 0, of: 1, spacing: saved) },
+                                         targets: plate)
+    precondition(calibrated.canApply, "\(saved) -> 0.125: \(calibrated.summary)")
+    precondition(calibrated.bindings.count == 9 && calibrated.bindings.allSatisfy { $0.targetIndex == 0 && $0.spacingChanged })
+    close(calibrated.bindings[8].savedPixelSpacingX, saved); close(calibrated.bindings[8].openPixelSpacingY, 0.125)
+    precondition(calibrated.bindings[0].points == [[3, 4]], "the planner does not move the points; the viewer places them")
+
+    // A .roi file on the displayed image, and a .rois_series of another
+    // number of images placed by the origin only one image has.
+    let flat = ROIAssociation.plan(sources: [archived(.displayedImage, spacing: saved)], targets: plate, displayedIndex: 0)
+    precondition(flat.canApply && flat.bindings[0].spacingChanged, flat.summary)
+    let byOriginOnly = ROIAssociation.plan(sources: [archived(.seriesSlot, slice: 4, of: 7, spacing: saved)], targets: plate)
+    precondition(byOriginOnly.canApply && byOriginOnly.bindings[0].targetIndex == 0 && byOriginOnly.bindings[0].spacingChanged,
+                 byOriginOnly.summary)
+}
+
+// Within the tolerance (0.04%) there is nothing to say.
+let rounding = ROIAssociation.plan(sources: [archived(.seriesSlot, slice: 0, of: 1, spacing: 0.12505)], targets: plate)
+precondition(rounding.canApply && !rounding.bindings[0].spacingChanged)
+precondition(ROIAssociation.spacingDiffers(0.124, 0.124, 0.125, 0.125))
+precondition(!ROIAssociation.spacingDiffers(0.12505, 0.125, 0.125, 0.125))
+precondition(ROIAssociation.spacingDiffers(0.125, 0.25, 0.125, 0.125), "one axis is enough")
+precondition(!ROIAssociation.spacingDiffers(0, 0, 0.125, 0.125), "an unknown spacing differs from none")
+
+// A JSON document names its image: there another spacing is another image,
+// and the document is refused.
+let strict = item(name: "json", sop: "sop-a", z: 0)
+strict.image.pixelSpacingX = 0.5
+strict.image.pixelSpacingY = 0.5
+let strictPlan = ROIAssociation.plan(sources: [strict], targets: targets)
+precondition(!strictPlan.canApply && strictPlan.bindings[0].status == .geometryMismatch, strictPlan.summary)
+precondition(strictPlan.summary.contains("pixel spacing of 0.5000 x 0.5000 mm") && !strictPlan.bindings[0].spacingChanged,
+             strictPlan.summary)
+let document = ROIInterchangeSeries()
+document.seriesInstanceUID = "1.2.dx"
+let documentImage = ROIInterchangeImage()
+documentImage.sopInstanceUID = "dx-1"
+documentImage.pixelSpacingX = 0.124
+documentImage.pixelSpacingY = 0.124
+let documentROI = ROIInterchangeROI()
+documentROI.name = "field"
+documentROI.points = [NSValue(point: NSPoint(x: 3, y: 4))]
+documentImage.rois = [documentROI]
+document.images = [documentImage]
+let openSeries = ROIInterchangeSeries()
+openSeries.seriesInstanceUID = "1.2.dx"
+let openImage = ROIInterchangeImage()
+openImage.sopInstanceUID = "dx-1"
+openImage.pixelSpacingX = 0.125
+openImage.pixelSpacingY = 0.125
+openSeries.images = [openImage]
+let documentPlan = ROIAssociation.plan(document: document, against: openSeries)
+precondition(!documentPlan.canApply && documentPlan.bindings[0].status == .geometryMismatch, documentPlan.summary)
+precondition(documentPlan.summary.contains("0.1240 x 0.1240 mm but the open image has 0.1250 x 0.1250 mm"), documentPlan.summary)
+openImage.pixelSpacingX = 0.124
+openImage.pixelSpacingY = 0.124
+precondition(ROIAssociation.plan(document: document, against: openSeries).canApply, "the same spacing is the same image")
+
+// The warning: one line per file, pair of spacings and way of placing.
+let posix = Locale(identifier: "en_US_POSIX")
+let qc = ROISpacingChange(fileName: "QC.rois_series", savedPixelSpacingX: 0.124, savedPixelSpacingY: 0.124,
+                          openPixelSpacingX: 0.125, openPixelSpacingY: 0.125, keptPixels: true)
+var ct = qc
+ct.fileName = "Template.roi"
+ct.savedPixelSpacingX = 0.25; ct.savedPixelSpacingY = 0.25
+ct.keptPixels = false
+let notes = ROIAssociation.spacingNotes([qc, qc, qc, ct], locale: posix)
+precondition(notes.count == 2, "\(notes)")
+precondition(notes[0] == "QC.rois_series: 0.1240 x 0.1240 mm in the file, 0.1250 x 0.1250 mm in the open image. The ROIs stay on the same pixels, as the image has no position in the patient.", notes[0])
+precondition(notes[1] == "Template.roi: 0.2500 x 0.2500 mm in the file, 0.1250 x 0.1250 mm in the open image. The ROIs keep their size and position in millimetres.", notes[1])
+precondition(ROIAssociation.spacingNotes([], locale: posix).isEmpty)
+// A pasted ROI has no file: its line says where it was copied and pasted.
+var pastedDX = qc
+pastedDX.fileName = ""
+var pastedCT = ct
+pastedCT.fileName = ""
+let pastedNotes = ROIAssociation.spacingNotes([pastedDX, pastedCT], locale: posix)
+precondition(pastedNotes == ["Copied at 0.1240 x 0.1240 mm, pasted on an image of 0.1250 x 0.1250 mm. The ROIs stay on the same pixels, as the image has no position in the patient.",
+                             "Copied at 0.2500 x 0.2500 mm, pasted on an image of 0.1250 x 0.1250 mm. The ROIs keep their size and position in millimetres."],
+             "\(pastedNotes)")
+precondition(ROIAssociation.spacingNotes([qc], locale: Locale(identifier: "pt_BR"))[0].contains("0,1240 x 0,1240"),
+             "the decimals are the user's")
 
 // Another number of images, but an origin only one image has, still places it.
 let uniqueOrigin = ROIAssociation.plan(sources: [archived(.seriesSlot, slice: 9, of: 30)],
@@ -268,7 +374,7 @@ precondition(!mixed.canApply)
 precondition(mixed.bindings[0].status == .mapped)
 precondition(mixed.bindings[1].status == .missingReference)
 
-print("PASS: SOP/frame/time identity, reversed files, homonyms, missing and ambiguous refs, origin fallback, archive placement, reimport")
+print("PASS: SOP/frame/time identity, reversed files, homonyms, missing and ambiguous refs, origin fallback, archive placement, reimport, archive spacing changes placed and noted, JSON spacing refused")
 '''
 with tempfile.TemporaryDirectory(prefix='horos-roi-assoc-') as d:
     p = Path(d)

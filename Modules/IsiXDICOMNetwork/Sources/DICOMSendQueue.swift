@@ -20,6 +20,25 @@ public enum DICOMSendOutcome: Sendable, Hashable {
     case cancelled
 }
 
+/// One try of a send, or of a part of it: how it ended, the files a new try
+/// would send, and what tells the user how it went, which the queue runs once
+/// no try follows it.
+public struct DICOMSendTry: Sendable {
+    public var outcome: DICOMSendOutcome
+    /// The files that did not arrive and may arrive on a new try, in the
+    /// order they were sent; none unless the try failed.
+    public var unsent: [String]
+    /// Tells the user what went wrong; nil when there is nothing to tell, or
+    /// the try told it already.
+    public var report: (@Sendable () -> Void)?
+
+    public init(outcome: DICOMSendOutcome, unsent: [String] = [], report: (@Sendable () -> Void)? = nil) {
+        self.outcome = outcome
+        self.unsent = unsent
+        self.report = report
+    }
+}
+
 /// What carries the files of a send. Declared here so that the queue does not
 /// reach the app; the app implements it over its DICOM toolkit, on threads
 /// the activity window lists and cancels. A stand-in records what it is given.
@@ -35,6 +54,42 @@ public protocol DICOMSendTransport: Sendable {
     /// peer; `.failed` when the peer could not be reached that way and the
     /// files are to go by C-STORE.
     func sendByDirectTransfer(_ request: DICOMSendRequest) async -> DICOMSendOutcome
+
+    /// `store(_:)`, holding back what it tells the user, with the files of the
+    /// part that did not arrive. By default, `store(_:)` and every file of a
+    /// part that failed.
+    func tryStore(_ part: DICOMStorePart) async -> DICOMSendTry
+
+    /// `sendByDICOMweb(_:)`, holding back what it tells the user, with the
+    /// files that were not stored. By default, `sendByDICOMweb(_:)` and every
+    /// file of a send that failed.
+    func trySendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendTry
+
+    /// Waits `seconds` before the try `number` of `request`, where the user
+    /// sees it and can cancel it: false when it was cancelled. By default, a
+    /// sleep the task's cancellation ends.
+    func waitBeforeTry(_ number: Int, of request: DICOMSendRequest, seconds: TimeInterval) async -> Bool
+}
+
+extension DICOMSendTransport {
+    public func tryStore(_ part: DICOMStorePart) async -> DICOMSendTry {
+        let outcome = await store(part)
+        return DICOMSendTry(outcome: outcome, unsent: outcome == .failed ? part.files : [])
+    }
+
+    public func trySendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendTry {
+        let outcome = await sendByDICOMweb(request)
+        return DICOMSendTry(outcome: outcome, unsent: outcome == .failed ? request.allFiles : [])
+    }
+
+    public func waitBeforeTry(_ number: Int, of request: DICOMSendRequest, seconds: TimeInterval) async -> Bool {
+        do {
+            try await Task.sleep(for: .seconds(seconds))
+            return true
+        } catch {
+            return false
+        }
+    }
 }
 
 /// The DICOM sends of the process.
@@ -46,6 +101,11 @@ public protocol DICOMSendTransport: Sendable {
 /// batch at the same time. A part cancelled cancels the other parts of its
 /// batch and the batches after it, as a send stopped from its activity did.
 ///
+/// A send that failed is tried again as its options' `retry` chose: after
+/// `DICOMSendRetry.interval` seconds, with only the files that did not
+/// arrive, and without a slot while it waits. What the tries that failed
+/// would tell the user is told once, by the last one.
+///
 /// The work itself is the transport's; the queue only waits for it, and
 /// holds no thread meanwhile.
 public actor DICOMSendQueue {
@@ -54,12 +114,34 @@ public actor DICOMSendQueue {
         let start: CheckedContinuation<Void, Never>
     }
 
+    /// A try of the whole send: its outcome, the files it left, and what
+    /// each part that went wrong would tell the user.
+    private struct Attempt {
+        var outcome: DICOMSendOutcome
+        var unsent: [String] = []
+        var reports: [@Sendable () -> Void] = []
+
+        init(outcome: DICOMSendOutcome) {
+            self.outcome = outcome
+        }
+
+        init(_ single: DICOMSendTry) {
+            outcome = single.outcome
+            unsent = single.unsent
+            reports = single.report.map { [$0] } ?? []
+        }
+    }
+
     private var running = 0
     private var waiting: [Waiter] = []
     /// The sends queued or running, for any thread to read at once.
     private nonisolated let pending = Mutex(0)
+    /// The time, in seconds, that the periods of `DICOMSendRetry` count.
+    private let now: @Sendable () -> TimeInterval
 
-    public init() {}
+    public init(now: @escaping @Sendable () -> TimeInterval = { Date.timeIntervalSinceReferenceDate }) {
+        self.now = now
+    }
 
     /// The sends queued or running: those still waiting for a slot count, so
     /// that quitting can warn about them as well.
@@ -86,50 +168,93 @@ public actor DICOMSendQueue {
         return await perform(request, through: transport)
     }
 
+    /// The tries of the send: another after a failure while its retry allows
+    /// one, of the files the last left; the last try tells the user how it
+    /// went. Cancelled while it waits, it tells nothing more.
     private func perform(_ request: DICOMSendRequest, through transport: any DICOMSendTransport) async -> DICOMSendOutcome {
+        var current = request
+        var tries = 1
+        var firstFailure: TimeInterval?
+        while true {
+            let attempt = await performTry(current, through: transport)
+            if attempt.outcome == .failed, !attempt.unsent.isEmpty, !Task.isCancelled {
+                let failedAt = now()
+                let first = firstFailure ?? failedAt
+                firstFailure = first
+                if request.options.retry.allowsAnotherTry(after: tries, firstFailure: first, now: failedAt) {
+                    tries += 1
+                    guard await transport.waitBeforeTry(tries, of: current, seconds: DICOMSendRetry.interval),
+                          !Task.isCancelled else { return .cancelled }
+                    current = current.keeping(attempt.unsent)
+                    continue
+                }
+            }
+            for report in attempt.reports { report() }
+            return attempt.outcome
+        }
+    }
+
+    /// One try of every file of `request`, on a slot of its own.
+    private func performTry(_ request: DICOMSendRequest, through transport: any DICOMSendTransport) async -> Attempt {
         await takeSlot(mostConcurrentSends: request.options.mostConcurrentSends)
         defer { giveBackSlot() }
 
         switch request.route {
         case .dicomweb:
-            return await transport.sendByDICOMweb(request)
+            return Attempt(await transport.trySendByDICOMweb(request))
         case .directTransferFirst:
             let outcome = await transport.sendByDirectTransfer(request)
-            if outcome != .failed { return outcome }
+            if outcome != .failed { return Attempt(outcome: outcome) }
         case .cStore:
             break
         }
 
-        var result = DICOMSendOutcome.sent
+        var result = Attempt(outcome: .sent)
         for batch in request.batches {
-            if Task.isCancelled { return .cancelled }
-            switch await store(request.parts(of: batch), through: transport) {
-            case .cancelled: return .cancelled
-            case .failed: result = .failed
-            case .sent: break
+            if Task.isCancelled {
+                result.outcome = .cancelled
+                return result
+            }
+            let stored = await store(request.parts(of: batch), through: transport)
+            result.reports += stored.reports
+            switch stored.outcome {
+            case .cancelled:
+                result.outcome = .cancelled
+                return result
+            case .failed:
+                result.outcome = .failed
+                result.unsent += stored.unsent
+            case .sent:
+                break
             }
         }
         return result
     }
 
     /// The parts of one batch, at the same time; the first one cancelled
-    /// cancels the others.
-    private nonisolated func store(_ parts: [DICOMStorePart], through transport: any DICOMSendTransport) async -> DICOMSendOutcome {
-        await withTaskGroup(of: DICOMSendOutcome.self) { group in
-            for part in parts {
-                group.addTask { await transport.store(part) }
+    /// cancels the others. The files left keep the order of the parts.
+    private nonisolated func store(_ parts: [DICOMStorePart], through transport: any DICOMSendTransport) async -> Attempt {
+        await withTaskGroup(of: (Int, DICOMSendTry).self) { group in
+            for (index, part) in parts.enumerated() {
+                group.addTask { (index, await transport.tryStore(part)) }
             }
-            var combined = DICOMSendOutcome.sent
-            for await outcome in group {
-                switch outcome {
+            var combined = Attempt(outcome: .sent)
+            var tries: [(Int, DICOMSendTry)] = []
+            for await (index, single) in group {
+                switch single.outcome {
                 case .cancelled:
-                    if combined != .cancelled { group.cancelAll() }
-                    combined = .cancelled
+                    if combined.outcome != .cancelled { group.cancelAll() }
+                    combined.outcome = .cancelled
                 case .failed:
-                    if combined == .sent { combined = .failed }
+                    if combined.outcome == .sent { combined.outcome = .failed }
                 case .sent:
                     break
                 }
+                tries.append((index, single))
+            }
+            for (_, single) in tries.sorted(by: { $0.0 < $1.0 }) {
+                combined.unsent += single.unsent
+                if let report = single.report { combined.reports.append(report) }
             }
             return combined
         }

@@ -173,16 +173,13 @@ private func intValueOf(_ object: Any?) -> Int32 {
 public class OrthogonalMPRView: DCMView {
     /// The preferences the view reads and writes: those of the process graph.
     let preferenceStore: any PreferenceStore = PreferencesSource.process.preferences
-
     // MARK: - The former instance variables
-
     private var _crossPositionX: Float = 0 // coordinate x and Y of the cross
     private var _crossPositionY: Float = 0
     /// Retained, as the former ivar.
     private var _controller: OrthogonalMPRController? = nil
     private var _displayResliceAxes: Int = 0
     private var savedScaleValue: Float = 0
-
     private var thickSlabX: Int = 0
     private var thickSlabY: Int = 0
     /// The rows of a reformatted view that the original view's slab fuses,
@@ -213,11 +210,13 @@ public class OrthogonalMPRView: DCMView {
 
     public override dynamic func mouseUp(with event: NSEvent) {
         pressChangedLayout = false
+        if IsiXPluginHost.shared.mpr.take(event, in: self) { return }
         super.mouseUp(with: event)
     }
 
     public override dynamic func mouseDragged(with event: NSEvent) {
         if pressChangedLayout { return }
+        if IsiXPluginHost.shared.mpr.take(event, in: self) { return }
         super.mouseDragged(with: event)
         self.blendingPropagate()
     }
@@ -759,6 +758,7 @@ public class OrthogonalMPRView: DCMView {
     }
 
     public override dynamic func mouseDown(with event: NSEvent) {
+        if IsiXPluginHost.shared.mpr.take(event, in: self) { return }
         if event.clickCount == 2 {
             _controller?.restoreCrossPositions()
             _controller?.doubleClick(event, self)

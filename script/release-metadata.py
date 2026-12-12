@@ -109,6 +109,12 @@ PACKAGE_NOTICE_PATHS = {
     'ThirdPartyLicenses/DCMTK/COPYRIGHT': 'Splash/ThirdParty/DICOMSwift/DCMTK/COPYRIGHT',
     'ThirdPartyLicenses/GDCM/Copyright.txt': 'Splash/ThirdParty/DICOMSwift/GDCM/Copyright.txt',
     'ThirdPartyLicenses/GDCM/Source/DataDictionary/COPYRIGHT.dicom3tools': 'Splash/ThirdParty/DICOMSwift/GDCM/COPYRIGHT.dicom3tools',
+    'ThirdPartyLicenses/libjxl/LICENSE': 'Splash/ThirdParty/DICOMSwift/libjxl/LICENSE',
+    'ThirdPartyLicenses/libjxl/PATENTS': 'Splash/ThirdParty/DICOMSwift/libjxl/PATENTS',
+    'ThirdPartyLicenses/libjxl/AUTHORS': 'Splash/ThirdParty/DICOMSwift/libjxl/AUTHORS',
+    'ThirdPartyLicenses/brotli/LICENSE': 'Splash/ThirdParty/DICOMSwift/brotli/LICENSE',
+    'ThirdPartyLicenses/brotli/SourceCopyright.txt': 'Splash/ThirdParty/DICOMSwift/brotli/SourceCopyright.txt',
+    'ThirdPartyLicenses/JXLSwift/LICENSE': 'Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE',
 }
 
 

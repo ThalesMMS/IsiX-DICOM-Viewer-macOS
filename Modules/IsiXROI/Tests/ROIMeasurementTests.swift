@@ -256,6 +256,77 @@ import Testing
         #expect(!ROIPatientSpaceLength.isValid(payload: "not a dictionary"))
     }
 
+    /// An oblique image: rows along +y, columns along -z, 0.4 by 0.8 mm.
+    let sagittal = ROIPatientPositionRevision.Plane(orientation: [0, 1, 0, 0, 0, -1], spacingX: 0.4, spacingY: 0.8)!
+
+    @Test func thePointsOfAnImageAreCountedFromTheCornerOfItsFirstPixel() {
+        #expect(ROIPatientPositionRevision.Plane(orientation: [1, 0, 0, 0, 1], spacingX: 1, spacingY: 1) == nil)
+        #expect(ROIPatientPositionRevision.Plane(orientation: [1, 0, 0, 0, 1, 0], spacingX: 0, spacingY: 1) == nil)
+        #expect(ROIPatientPositionRevision.Plane(orientation: [1, 0, 0, 0, .nan, 0], spacingX: 1, spacingY: 1) == nil)
+        let corner = ROIPatientPositionRevision.corner(ofFirstPixelCentre: (10, 20, 30), plane: sagittal)
+        #expect(corner.x == 10 && abs(corner.y - 19.8) < 1e-12 && abs(corner.z - 30.4) < 1e-12)
+
+        // The centre of the first pixel is the point (0.5, 0.5) of the image,
+        // and the centre of pixel (column 3, row 2) is (3.5, 2.5).
+        let orientation: [Double] = [0, 1, 0, 0, 0, -1, 1, 0, 0]
+        let plane = orientation.withUnsafeBufferPointer {
+            ROIImagePlane(originX: corner.x, y: corner.y, z: corner.z, orientation: $0.baseAddress, spacingX: 0.4, spacingY: 0.8, hasFrameOfReference: true)
+        }
+        let first = plane.patientPoint(of: CGPoint(x: 0.5, y: 0.5))!.map(\.doubleValue)
+        #expect(abs(first[0] - 10) < 1e-12 && abs(first[1] - 20) < 1e-12 && abs(first[2] - 30) < 1e-12)
+        let other = plane.patientPoint(of: CGPoint(x: 3.5, y: 2.5))!.map(\.doubleValue)
+        #expect(abs(other[0] - 10) < 1e-12 && abs(other[1] - 21.2) < 1e-12 && abs(other[2] - 28.4) < 1e-12)
+        let numbers: [NSNumber] = [10, 21.2, 28.4]
+        #expect(plane.patientPoint(of: CGPoint(x: 3.5, y: 2.5)).map { zip($0, numbers).allSatisfy { abs($0.doubleValue - $1.doubleValue) < 1e-12 } } == true)
+    }
+
+    func position(_ payload: [AnyHashable: Any], _ key: String) -> [Double] {
+        (payload[key] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.doubleValue }
+    }
+
+    func close(_ a: [Double], _ b: [Double]) -> Bool {
+        a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 1e-12 }
+    }
+
+    @Test func aLengthMadeBeforeGoesBackHalfAPixelOfTheImageOfEachEnd() throws {
+        let axial: [String: Any] = ["imageOrientationPatient": [1, 0, 0, 0, 1, 0], "pixelSpacing": [1.0, 2.0]]
+        let oblique: [String: Any] = ["imageOrientationPatient": [0, 1, 0, 0, 0, -1], "pixelSpacing": [0.4, 0.8]]
+        let payload: [AnyHashable: Any] = ["version": 1, "id": "V", "series": "S", "frameOfReference": "F", "a": [10.5, 21, 5], "b": [3, 4.2, 11.6],
+                                           "referenceA": axial, "referenceB": oblique]
+        #expect(!ROIPatientPositionRevision.isCurrent(payload))
+        let updated = try #require(ROIPatientPositionRevision.upToDate(payload, seriesPlane: nil))
+        #expect(position(updated, "a") == [10, 20, 5])
+        #expect(close(position(updated, "b"), [3, 4, 12]))
+        #expect(ROIPatientPositionRevision.isCurrent(updated) && ROIPatientSpaceLength.isValid(payload: updated))
+        #expect(updated["id"] as? String == "V" && (updated["referenceA"] as? [String: Any])?.count == 2)
+        // Once only.
+        #expect(ROIPatientPositionRevision.upToDate(updated, seriesPlane: sagittal) == nil)
+
+        // An end without the image it was placed on takes the series'; with
+        // neither it stays, and the payload is not looked at again.
+        let bare: [AnyHashable: Any] = ["version": 1, "id": "V", "series": "S", "frameOfReference": "F", "a": [10.5, 21, 5], "b": [3, 4.2, 11.6]]
+        let bySeries = try #require(ROIPatientPositionRevision.upToDate(bare, seriesPlane: sagittal))
+        #expect(close(position(bySeries, "a"), [10.5, 20.8, 5.4]))
+        let left = try #require(ROIPatientPositionRevision.upToDate(bare, seriesPlane: nil))
+        #expect(position(left, "a") == [10.5, 21, 5] && ROIPatientPositionRevision.isCurrent(left))
+    }
+
+    @Test func aPathMadeBeforeGoesBackByAnImageOfItsSeriesAndWaitsForOne() throws {
+        let payload: [AnyHashable: Any] = ["version": 1, "id": "P", "series": "S", "frameOfReference": "F", "smoothed": true,
+                                           "points": [[1, 2.2, 3], [4, 5.2, 6], [7, 8.2, 10]]]
+        #expect(ROIPatientPositionRevision.upToDate(payload, seriesPlane: nil) == nil)
+        let updated = try #require(ROIPatientPositionRevision.upToDate(payload, seriesPlane: sagittal))
+        let points = (updated["points"] as? [[Double]]) ?? []
+        #expect(points.count == 3)
+        for (point, expected) in zip(points, [[1, 2, 3.4], [4, 5, 6.4], [7, 8, 10.4]]) {
+            #expect(close(point, expected))
+        }
+        #expect(ROIPatientPositionRevision.isCurrent(updated) && updated["smoothed"] as? Bool == true)
+        #expect(ROIPatientSpacePath(payload: updated) != nil)
+        #expect(ROIPatientPositionRevision.upToDate(updated, seriesPlane: sagittal) == nil)
+        #expect(ROIPatientPositionRevision.isCurrent([ROIPatientPositionRevision.key: "2"]) && !ROIPatientPositionRevision.isCurrent(nil))
+    }
+
     @Test func crossings() {
         let a = CGPoint(x: 0, y: 0), b = CGPoint(x: 10, y: 0)
         let thin = ROIPlaneCrossing(a: a, b: b, depthA: -1, depthB: 1, half: 0.5, lower: -0.5, upper: 0.5, stacked: false)

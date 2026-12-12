@@ -225,6 +225,12 @@
                                     </subviews>
                                 </view>
                             </tabViewItem>
+                            <tabViewItem label="Plugins disponíveis" identifier="catalog" id="catalog-tab">
+                                <view key="view" id="catalog-pane">
+                                    <rect key="frame" x="10" y="33" width="877" height="658"/>
+                                    <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                </view>
+                            </tabViewItem>
                         </tabViewItems>
                         <connections>
                             <outlet property="delegate" destination="-2" id="88"/>

@@ -323,7 +323,7 @@ extension DCMView {
 
         // The point of a thick slab is on the plane in its middle, the one the other viewers follow.
         let slab = SyncedSlab(shownIn: self)
-        (slab.middle ?? curDCM).convertX(self.horos_mouseXPos, pixY: self.horos_mouseYPos, toDICOMCoords: &location, pixelCenter: true)
+        (slab.middle ?? curDCM).convertX(self.horos_mouseXPos, pixY: self.horos_mouseYPos, toDICOMCoords: &location, pixelCenter: PlanePictureOrigin.isFirstPixelCentre(in: self))
 
         // The shared controller moves native consumers once. Keep the established
         // OsirixSyncNotification payload below for plugins and reference lines.

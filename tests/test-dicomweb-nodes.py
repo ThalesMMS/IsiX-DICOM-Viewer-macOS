@@ -12,6 +12,8 @@ preferences are not touched either:
   its transfer syntaxes, and composes the QIDO, WADO and STOW endpoints;
 - Implicit VR Little Endian is offered neither to retrieve nor to send, and a
   node saved with it reads as "As stored";
+- JPEG XL Lossless is offered, by its name, to retrieve and to send; the
+  other two JPEG XL syntaxes, which the application does not write, are not;
 - `DICOMWEB_SERVERS` round-trips through the preferences with keys this
   version does not know, and holds no secret;
 - the lookups part 3 uses give the valid nodes with Q&R on, and with Send on;
@@ -133,6 +135,16 @@ expect(!fresh.isValid && fresh.qidoEndpoint.isEmpty, "a node without an address 
 expect(!DICOMwebNode.transferSyntaxes.contains("1.2.840.10008.1.2"), "Implicit VR Little Endian is not offered")
 let implicitNode = DICOMwebNode(dictionary: ["RetrieveSyntax": "1.2.840.10008.1.2", "SendSyntax": "1.2.840.10008.1.2"])
 expect(implicitNode.retrieveSyntax == "*" && implicitNode.sendSyntax == "*", "a node saved with Implicit VR Little Endian reads as As stored")
+// JPEG XL Lossless can be asked for and sent in, by its name; the lossy JPEG XL syntaxes, which the application
+// does not write, are not offered.
+let jpegXLLossless = "1.2.840.10008.1.2.4.110"
+expect(DICOMwebNode.transferSyntaxes.contains(jpegXLLossless)
+       && DICOMwebNode.title(forTransferSyntax: jpegXLLossless) == "JPEG XL Lossless", "JPEG XL Lossless is offered by its name")
+expect(!DICOMwebNode.transferSyntaxes.contains("1.2.840.10008.1.2.4.111") && !DICOMwebNode.transferSyntaxes.contains("1.2.840.10008.1.2.4.112"),
+       "of JPEG XL, only the lossless syntax is offered")
+let jpegXLNode = DICOMwebNode(dictionary: ["RetrieveSyntax": jpegXLLossless, "SendSyntax": jpegXLLossless])
+expect(jpegXLNode.retrieveSyntax == jpegXLLossless && jpegXLNode.sendSyntax == jpegXLLossless,
+       "a node saved with JPEG XL Lossless keeps it both ways")
 
 // Addresses.
 for good in ["https://pacs.example/dicom-web", "https://pacs.example:8443/dicom-web/", "http://127.0.0.1:18042/dicom-web",
@@ -219,6 +231,10 @@ expect(node.stowEndpoint == "https://pacs.example/dicom-web", "STOW: the address
 node.wadoPath = "/rs/qido/"
 expect(node.stowEndpoint == "https://pacs.example/dicom-web/rs/qido", "STOW: the path QIDO and WADO share")
 node.wadoPath = ""
+node.retrieveSyntax = jpegXLLossless
+node.sendSyntax = jpegXLLossless
+expect(node.isValid, "JPEG XL Lossless is a syntax of the list, to retrieve and to send")
+node.sendSyntax = "*"
 node.retrieveSyntax = "1.2.3"
 expect(throwsError { try node.validate() }, "a syntax outside the list is refused")
 node.retrieveSyntax = "1.2.840.10008.1.2.1"

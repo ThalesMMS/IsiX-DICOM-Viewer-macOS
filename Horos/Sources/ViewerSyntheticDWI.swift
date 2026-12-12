@@ -285,6 +285,9 @@ import IsiXPreferences
                 exporter.setSigned(false)
                 exporter.setOffset(0)
                 exporter.setSlope(slope)
+                // Computed values on the grid of the acquired image whose file
+                // they are written over: its overlays and shutter are not theirs.
+                exporter.writeNextAsDerivedValues()
                 return exporter.writeDCMFile(nil)
             }
             guard let path, Self.describe(fileAt: path, target: request.target, from: slice.bValues) else {

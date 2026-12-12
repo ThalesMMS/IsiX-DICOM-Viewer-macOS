@@ -11,6 +11,14 @@
 import AppKit
 @_spi(IsiXHost) import IsiXPluginKit
 
+/// The last event of a kind the plugins were given in a view, and whether one
+/// of them took it.
+struct AnsweredViewerInput {
+    let event: NSEvent
+    weak var view: DCMView?
+    let taken: Bool
+}
+
 /// The plugins' drawing over a 2D viewer's image and their mouse and key
 /// handlers. Only the image view of an open 2D viewer takes part; nothing is
 /// done while no plugin of version 1 asked for it.
@@ -24,6 +32,13 @@ extension IsiXPluginHost {
 
     /// Gives a mouse or key event of a viewer's image to the plugins that
     /// take its kind, before the viewer acts on it; true when a plugin took it.
+    ///
+    /// An event reaches the plugins once. The view asks more than once about
+    /// an event no plugin took: a drag at the top of its handler, before it
+    /// turns a click into a measurement, and again where the plugins of the
+    /// former SDK are asked; the press again as the drag it starts with, and
+    /// when a click is replayed as a drag. The answer already given stands,
+    /// so a plugin that counts events or adds up movements counts each once.
     @objc(takesViewerInput:inView:)
     func takesViewerInput(_ event: NSEvent, in view: DCMView) -> Bool {
         guard !runtimes.isEmpty else { return false }
@@ -37,6 +52,7 @@ extension IsiXPluginHost {
         }
         let interested = runtimes.filter { $0.inputKinds.contains(kind.kinds) }
         guard !interested.isEmpty, view.curDCM != nil, let (viewer, id) = viewer(ofImageView: view) else { return false }
+        if let answer = answeredInputs[kind], answer.event === event, answer.view === view { return answer.taken }
         // A key has no position of its own: the pointer's position is taken.
         let inWindow = kind == .keyDown ? (view.window?.mouseLocationOutsideOfEventStream ?? .zero) : event.locationInWindow
         // The application keeps pixel centres at half coordinates; the plugin API at whole ones.
@@ -53,6 +69,7 @@ extension IsiXPluginHost {
         for runtime in interested where runtime.handleInput(input) {
             taken = true
         }
+        answeredInputs[kind] = AnsweredViewerInput(event: event, view: view, taken: taken)
         return taken
     }
 

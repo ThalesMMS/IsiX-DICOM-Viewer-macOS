@@ -1,7 +1,7 @@
 # IsiX DICOM Viewer
 
-[![Download for Apple Silicon Macs](https://img.shields.io/badge/Download_for_Apple_Silicon_Macs-007AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.4/IsiX-DICOM-Viewer-6.1.4-Apple-Silicon-Macs.zip)
-[![Download for Intel Macs](https://img.shields.io/badge/Download_for_Intel_Macs-555555?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.4/IsiX-DICOM-Viewer-6.1.4-Intel-Macs.zip)
+[![Download for Apple Silicon Macs](https://img.shields.io/badge/Download_for_Apple_Silicon_Macs-007AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.5/IsiX-DICOM-Viewer-6.1.5-Apple-Silicon-Macs.zip)
+[![Download for Intel Macs](https://img.shields.io/badge/Download_for_Intel_Macs-555555?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.5/IsiX-DICOM-Viewer-6.1.5-Intel-Macs.zip)
 [![Get it from App Store](https://img.shields.io/badge/Get_it_from_App_Store-000000?style=for-the-badge&logo=apple&logoColor=white)](https://apps.apple.com/app/isix-dicom-viewer/id6792369880)
 
 <p align="center"><b>macOS</b></p>
@@ -34,7 +34,7 @@
   <img src="screenshots/VisionPro.jpg" alt="IsiX DICOM Viewer on Apple Vision Pro: the studies and the details and series of a study" width="80%">
 </p>
 
-**6.1.4 stable release:** [release notes](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/tag/v6.1.4) · [IsiXPluginKit SDK](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.4/IsiXPluginKit-SDK-6.1.4.zip).
+**6.1.5 stable release:** [release notes](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/tag/v6.1.5) · [IsiXPluginKit SDK](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.5/IsiXPluginKit-SDK-6.1.5.zip).
 This release supports IsiXPluginKit v1 and compatible Horos and OsiriX plugins built for the running architecture.
 
 Browse the [latest release](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/latest)
@@ -386,7 +386,8 @@ unused build targets have been removed.
 Current dependency work includes a pinned DCMTK 3.7.0+ development revision,
 OpenSSL 3.5.9, OpenJPEG 2.5.4, and updated NIfTI-1 I/O 2.1.0 and znzlib 3.0.0
 components. The public DICOM-Swift package provides DICOMweb
-multipart and transfer support through its DicomWebClient and DicomData products. ITK and VTK remain part of the imaging
+multipart and transfer support through its DicomWebClient and DicomData products,
+segmentation layers through DicomSEG and JPEG XL frames through DicomJPEGXLCodec. ITK and VTK remain part of the imaging
 stack, with build adjustments for the current Apple toolchain. CharLS is used
 through DCMTK rather than a separate build target.
 
@@ -564,8 +565,9 @@ xcodebuild -project Horos.xcodeproj -scheme Horos \
 
 `Horos.xcodeproj` requires the public
 [DICOM-Swift package](https://github.com/ThalesMMS/DICOM-Swift) at exact version
-`4.0.0` (revision `1fc34e5a20ad9bc09cdbe2a4e6ba5da09b95567b`). The app
-links `DicomWebClient`, `DicomWebOIDC` and their `DicomData` dependency. Optional codecs, server,
+`4.2.0` (revision `e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e`). The app
+links `DicomWebClient`, `DicomWebOIDC`, `DicomSEG` and their `DicomData` dependency; the app and its
+Decompress service link `DicomJPEGXLCodec`, which compiles the vendored JPEG XL core. The other codecs, server,
 UI and ZIP products are not linked. Resolver downloads of optional dependencies
 do not imply that their code is part of the app.
 

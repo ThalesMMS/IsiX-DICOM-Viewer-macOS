@@ -27,6 +27,7 @@
   "IsiXKeychain": {"may_depend_on": ["IsiXLogging"], "role": "keychain identities and their export"},
   "IsiXLogging": {"may_depend_on": [], "role": "unified logging and the NSLog shim every module shares"},
   "IsiXMail": {"may_depend_on": ["IsiXLogging"], "role": "the SMTP client, and the mail server of the web portal as a value: the route an email takes, what stops one before it is sent and how each one ended"},
+  "IsiXPluginCatalog": {"may_depend_on": ["IsiXLogging", "IsiXPluginLoading"], "role": "plugin catalog entries, compatibility, update matching and verified downloads"},
   "IsiXPluginLoading": {"may_depend_on": ["IsiXLogging"], "role": "plugin inspection and admission before a bundle loads, and what the application lists of a running task of a plugin"},
   "IsiXPreferences": {"may_depend_on": ["IsiXLogging"], "role": "default values and, from stage 3, the typed settings, each with one key and one default; the rule of the keyboard shortcuts of menu commands"},
   "IsiXROI": {"may_depend_on": ["IsiXLogging"], "role": "ROI geometry, statistics, rasterization, editing rules and the ROI archive coder"},

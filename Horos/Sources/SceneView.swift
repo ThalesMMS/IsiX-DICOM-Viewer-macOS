@@ -80,7 +80,7 @@ class HorosSceneView: VTKView {
     }
 
     private func setUpScene() {
-        scene.setDeltaTransform { delta in PreciseMouse.appliedDelta(delta) }
+        scene.setDeltaTransform { delta in PreciseMouse.appliedDelta(delta, for: .zoom) }
         // The overlay after each render, as VTK drew its 2D actors last.
         scene.setRenderEndHandler { [weak self] in self?.horosDrawOverlay() }
         wantsLayer = true

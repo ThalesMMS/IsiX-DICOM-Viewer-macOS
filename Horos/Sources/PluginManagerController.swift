@@ -238,6 +238,7 @@ public final class PluginManagerController: NSWindowController {
     @IBOutlet @objc var pluginTable: PluginsTableView?
     @IBOutlet @objc var uninstallPluginButton: NSButton?
 
+    private let catalogPane = PluginCatalogPane()
     @IBOutlet @objc var tabView: NSTabView?
     @IBOutlet @objc var installedPluginsTabViewItem: NSTabViewItem?
 
@@ -582,6 +583,9 @@ public final class PluginManagerController: NSWindowController {
     /// its header after that.
     public override func windowDidLoad() {
         super.windowDidLoad()
+        if let item = tabView?.tabViewItems.first(where: { ($0.identifier as? String) == "catalog" }) {
+            catalogPane.attach(to: self, item: item)
+        }
         guard let pluginTable else { return }
         if let names = pluginTable.tableColumns.max(by: { $0.width < $1.width }) {
             names.minWidth = min(names.minWidth, 200)
@@ -613,6 +617,7 @@ public final class PluginManagerController: NSWindowController {
 
     @objc(tabView:willSelectTabViewItem:)
     public func tabView(_ tabView: NSTabView, willSelect tabViewItem: NSTabViewItem?) {
+        if tabViewItem?.identifier as? String == "catalog" { catalogPane.reload() }
         if tabViewItem?.isEqual(to: installedPluginsTabViewItem) == true {
             refreshPluginList()
         }

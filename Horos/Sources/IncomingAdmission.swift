@@ -200,6 +200,8 @@ struct IncomingAdmission {
 
         var storageFull = false
         var scanFailed = false
+        // A link replaced by a copy is taken by the next scan, which is asked for at the end.
+        var replacedLinks = false
         let lock = database.importFilesFromIncomingDirLock
         lock?.lock()
         if let exception = HorosObjCException.caught({
@@ -235,8 +237,7 @@ struct IncomingAdmission {
                     break
                 }
 
-                var srcPath = DicomDatabaseObjC.appending(database.incomingDirPath(), pathname) ?? pathname
-                let originalPath = srcPath
+                let srcPath = DicomDatabaseObjC.appending(database.incomingDirPath(), pathname) ?? pathname
                 let lastPathComponent = (srcPath as NSString).lastPathComponent
 
                 // An archive is expanded into a directory of its own name inside this
@@ -273,9 +274,25 @@ struct IncomingAdmission {
                     break
                 }
 
-                let originalSrcPath = srcPath
-                srcPath = (srcPath as NSString).resolvingSymlinksAndAliases() ?? srcPath
-                let isAlias = !DicomDatabaseObjC.isEqual(srcPath, originalSrcPath)
+                // Everything below moves, keeps aside or deletes the path it is
+                // given. Given what a link resolved to, that moved or deleted a
+                // file of the user's outside this folder, and a whole folder for
+                // a link to one. A link is replaced here by a copy of the file it
+                // points at, which this scan or the next takes as a file of the
+                // folder, and goes away on its own when it points at anything
+                // else. Archives are expanded into folders of this folder, under
+                // names that do not always say so: a link inside a folder is
+                // never followed.
+                switch IncomingLinkEntry.takeIn(srcPath, follow: !pathname.contains("/")) {
+                case .notALink:
+                    break
+                case .replacedByCopy:
+                    replacedLinks = true
+                    continue
+                case .removed(let reason):
+                    reportRemovedLink(lastPathComponent, reason: reason, enclosingArchive: enclosingArchive)
+                    continue
+                }
 
                 // The image of an Analyze or NIfTI pair goes into the database with its header, under the
                 // header's new name. Taken on its own it was not a file this database indexes and,
@@ -300,22 +317,20 @@ struct IncomingAdmission {
 
                 let size = (fattrs?[.size] as? NSNumber)?.int64Value ?? 0
                 if DicomDatabaseObjC.isEqual(fattrs?[.type] as? String, FileAttributeType.typeDirectory.rawValue) {
-                    // if alias assume nested folders should stay
-                    if !isAlias { // Is this directory empty?? If yes, delete it!
-                        let dirContainsStuff = FileManager.default.enumerator(atPath: srcPath, filesOnly: false).nextObject() != nil
+                    // Is this directory empty?? If yes, delete it!
+                    let dirContainsStuff = FileManager.default.enumerator(atPath: srcPath, filesOnly: false).nextObject() != nil
 
-                        if !dirContainsStuff {
-                            // The expansion has run out: this is the last moment
-                            // at which anything can still say what the archive
-                            // held. Without it an archive containing no DICOM at
-                            // all left no trace whatsoever.
-                            if enclosingArchive == nil && ArchiveImportLedger.isArchiveName(lastPathComponent) {
-                                NSLog("---- import: %@", ArchiveImportLedger.shared.verdictForArchive(srcPath, keptDirectoryName: ((database.errorsDirPath() ?? "") as NSString).lastPathComponent))
-                            }
-
-                            removeItem(srcPath)
-                            ArchiveExpansionRegistry.shared.forget(srcPath)
+                    if !dirContainsStuff {
+                        // The expansion has run out: this is the last moment
+                        // at which anything can still say what the archive
+                        // held. Without it an archive containing no DICOM at
+                        // all left no trace whatsoever.
+                        if enclosingArchive == nil && ArchiveImportLedger.isArchiveName(lastPathComponent) {
+                            NSLog("---- import: %@", ArchiveImportLedger.shared.verdictForArchive(srcPath, keptDirectoryName: ((database.errorsDirPath() ?? "") as NSString).lastPathComponent))
                         }
+
+                        removeItem(srcPath)
+                        ArchiveExpansionRegistry.shared.forget(srcPath)
                     }
                 } else if size == 0 {
                     // An empty file matched neither branch and stayed in the
@@ -370,7 +385,7 @@ struct IncomingAdmission {
                             }
                         }
                     } else {
-                        takeIncomingFile(srcPath, triageFile: triageFile, originalPath: originalPath, lastPathComponent: lastPathComponent, isAlias: isAlias,
+                        takeIncomingFile(srcPath, triageFile: triageFile, lastPathComponent: lastPathComponent,
                                               enclosingArchive: enclosingArchive, listenerCompressionSettings: listenerCompressionSettings,
                                               filesArray: filesArray, compressedPathArray: &compressedPathArray)
                     }
@@ -452,7 +467,7 @@ struct IncomingAdmission {
             // A scan that raised stopped where the same file will stop the next one:
             // what is left waits for the timer, or the passes would follow each other
             // without end.
-            if !scanFailed, enumer.nextObject() != nil { // there is more data
+            if !scanFailed, replacedLinks || enumer.nextObject() != nil { // there is more data, or copies of links to take
                 ingest.requestImport(of: database)
             }
 
@@ -479,12 +494,19 @@ struct IncomingAdmission {
     private func unpackWADORSMultipart(_ srcPath: String, enclosingArchive: String?) -> Bool {
         //if file not available for reading, do nothing
         guard let file = FileHandle(forReadingAtPath: srcPath) else { return false }
-        defer { file.closeFile() }
+        defer { try? file.close() }
 
-        var data = file.readData(ofLength: WADORSMultipart.probeLength)
-        guard WADORSMultipart.announcesDICOMParts(data) else { return false }
+        // The reads throw when the file cannot be read, where readData raised an
+        // exception Swift cannot catch. Such a file is left to the ordinary
+        // import, which refuses it.
+        guard var data = try? file.read(upToCount: WADORSMultipart.probeLength),
+              WADORSMultipart.announcesDICOMParts(data) else { return false }
         //read the rest of file
-        data.append(file.readDataToEndOfFile())
+        do {
+            data.append(try file.readToEnd() ?? Data())
+        } catch {
+            return false
+        }
 
         let name = (srcPath as NSString).lastPathComponent
         let unpacked = WADORSMultipart.unpack(data, keepAside: {
@@ -509,11 +531,27 @@ struct IncomingAdmission {
         return true
     }
 
+    /// A link of the incoming folder that was not replaced by a copy: only the
+    /// link went, and the import window says so.
+    private func reportRemovedLink(_ name: String, reason: IncomingLinkEntry.Reason, enclosingArchive: String?) {
+        database.addImportRefusalSummary(String(format: NSLocalizedString("%@ is a link that was not imported; only the link was removed, and what it points at was left as it is", comment: ""), name))
+        let why: String
+        switch reason {
+        case .notAFile: why = "it points at a folder, a device or nothing"
+        case .cannotBeRead: why = "what it points at could not be read"
+        case .notFollowed: why = "a link inside a folder of the incoming folder, where archives are expanded, is not followed"
+        }
+        NSLog("---- import: %@ is a link that was not imported (%@); the link was removed, and what it points at was left as it is", name, why)
+        if let enclosingArchive {
+            ArchiveImportLedger.shared.recordDeletedEntry(inArchive: enclosingArchive)
+        }
+    }
+
     /// A file of the incoming folder that is neither an archive nor deflated:
     /// moved into the database folder if the database indexes it, to the
     /// decompression folder if the listener converts it, kept aside or deleted
     /// otherwise.
-    private func takeIncomingFile(_ srcPath: String, triageFile: DICOMTriageFile, originalPath: String, lastPathComponent: String, isAlias: Bool, enclosingArchive: String?,
+    private func takeIncomingFile(_ srcPath: String, triageFile: DICOMTriageFile, lastPathComponent: String, enclosingArchive: String?,
                                   listenerCompressionSettings: Int32, filesArray: NSMutableArray, compressedPathArray: inout [String]) {
         var isJPEGCompressed: ObjCBool = false, isImage: ObjCBool = false, mayTranscode: ObjCBool = false
         var dstPath = DicomDatabaseObjC.appending(database.dataDirPath(), lastPathComponent)
@@ -612,20 +650,11 @@ struct IncomingAdmission {
                 dstPath = database.uniquePathForNewDataFile(withExtension: ((srcPath as NSString).pathExtension as NSString).lowercased)
             }
 
-            var result: Bool
-
-            if isAlias {
-                result = (try? dstPath.map { try FileManager.default.copyItem(atPath: srcPath, toPath: $0) }) != nil && dstPath != nil
-                removeItem(originalPath)
-                if result, let pairedImage, let dstPath {
-                    try? FileManager.default.copyItem(atPath: pairedImage, toPath: HeaderImagePair.imagePath(besideStoredHeader: dstPath))
-                    removeItem(HeaderImagePair.imagePath(besideStoredHeader: originalPath))
-                }
-            } else {
-                result = moveItem(srcPath, dstPath) == nil
-                if result, let pairedImage, let dstPath {
-                    _ = moveItem(pairedImage, HeaderImagePair.imagePath(besideStoredHeader: dstPath))
-                }
+            // A link was replaced by a copy before the scan got here, so this
+            // file is the incoming folder's own.
+            let result = moveItem(srcPath, dstPath) == nil
+            if result, let pairedImage, let dstPath {
+                _ = moveItem(pairedImage, HeaderImagePair.imagePath(besideStoredHeader: dstPath))
             }
 
             if result, let dstPath {

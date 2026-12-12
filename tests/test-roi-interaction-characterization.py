@@ -34,6 +34,11 @@ angle the other angle its lines make, 180° less the first; the reference told
 360° less it (see SECOND_ANGLE below). The angle a Length showed with the
 Length before it, under a preference, is gone with that preference: the probe
 runs the reference with it off, so that two lengths are compared as lengths.
+Whether a ROI shows its label is its own choice, and drawing an angle no
+longer writes it (see LABEL_CHOICE_CASE below).
+The image of a patient-space length is placed where its points are the same in
+the patient for both harnesses: the points of an image are counted from the
+corner of its first pixel, and the reference counted them from its position.
 
 `<git revision>` compares with that revision instead. Needs a Debug build of
 this checkout (HOROS_TEST_CONFIGURATION=Release for a Release one) and a
@@ -663,12 +668,26 @@ static void mouseOver( void)
     step( @"length in centimetres", nil, YES);
 }
 
+// The points of an image are counted from the corner of its first pixel, and
+// the image's position is that pixel's centre; the reference revision counted
+// them from the position itself. The image is placed where the point (0, 0)
+// is at the same place in the patient under either rule, so that the measure
+// compared lies over the same pixels in both harnesses.
+static void placeForPatientPoints( DCMPix *pix)
+{
+    NSArray *first = [HorosVolumeLengthROI patientPoint: NSZeroPoint pix: pix];
+    PIX_IVAR( pix, double, originX) += PIX_IVAR( pix, double, originX) - [first[ 0] doubleValue];
+    PIX_IVAR( pix, double, originY) += PIX_IVAR( pix, double, originY) - [first[ 1] doubleValue];
+    PIX_IVAR( pix, double, originZ) += PIX_IVAR( pix, double, originZ) - [first[ 2] doubleValue];
+}
+
 static void volumeLength( void)
 {
     HorosVolumeLengthROI *volume = [[[HorosVolumeLengthROI alloc] initWithType: tMesure : 0.5 : 0.625 : NSZeroPoint] autorelease];
     volume.volumeLength = @{@"version": @1, @"id": @"V1", @"series": @"1.2.3", @"frameOfReference": @"1.2.826.0.1.3680043.2.1125.1",
                             @"a": @[@-25, @20.5, @7], @"b": @[@-12.5, @31.25, @7], @"temporalIndex": @0};
     view.is2DViewer = YES;
+    placeForPatientPoints( view.curDCM);
     view.dcmPixList = [NSMutableArray arrayWithObject: view.curDCM];
     view.curImage = 0;
     begin( @"patient-space length", volume);
@@ -685,6 +704,7 @@ static void volumeLength( void)
     step( @"move", nil, YES);
     step( @"delete", ATTEMPT( @([current deleteSelectedPoint])), YES);
     view.curDCM = [ProbePix pixWithSpacing: 0.5 originZ: 30];
+    placeForPatientPoints( view.curDCM);
     step( @"another plane", nil, YES);
     view.is2DViewer = NO;
 }
@@ -1046,13 +1066,18 @@ def with_supplementary_angle(cases, current, seen):
     """The reference's records with the second angle of a two-line ROI as the
     current run tells it, where both runs tell it and their values are 360° and
     180° less the first angle; `seen` collects the cases where that happened.
+    A step that only draws the ROI again (not highlighted) records no state:
+    its label is the one of the step before it, and so is its picture's rule.
     Nothing else is touched."""
     for name, records in cases.items():
         now = current.get(name, [])
+        relabelled = False
         for index, record in enumerate(records):
             if index >= len(now):
                 continue
-            relabelled = False
+            # Without a state of its own, the step keeps the answer of the one before.
+            if any(isinstance(record.get(key), dict) for key in ('state', 'stateAfterDrawing')):
+                relabelled = False
             for key in ('state', 'stateAfterDrawing'):
                 before, after = record.get(key), now[index].get(key)
                 if not isinstance(before, dict) or not isinstance(after, dict):
@@ -1073,6 +1098,41 @@ def with_supplementary_angle(cases, current, seen):
                 for field in LABEL_PICTURE_FIELDS:
                     if field in now[index].get('picture', {}):
                         record['picture'][field] = now[index]['picture'][field]
+    return cases
+
+
+# Changed on purpose after the reference revision: whether a ROI shows its
+# label is the ROI's own choice, which the ROI panel writes, and drawing an
+# angle no longer writes it. The reference's drawing turned the choice off
+# while the angle had not its three points and on again with the third; an
+# angle without its three points now draws no label whatever the choice is,
+# so the pictures are the same. The reference's records are compared with the
+# choice as the current run tells it, where the reference's own rule explains
+# its value: after a drawing, the angle has not three points; before one, the
+# drawing before it left the choice off.
+LABEL_CHOICE_CASE = 'angle'
+LABEL_CHOICE = 'displayTextualData'
+
+
+def with_label_choice(cases, current, seen):
+    """The reference's records of an angle with the label choice as the
+    current run keeps it, where the reference's drawing had turned it off;
+    `seen` collects the steps where that happened. Nothing else is touched."""
+    now = current.get(LABEL_CHOICE_CASE, [])
+    left = None
+    for index, record in enumerate(cases.get(LABEL_CHOICE_CASE, [])):
+        for key in ('state', 'stateAfterDrawing'):
+            before = record.get(key)
+            after = now[index].get(key) if index < len(now) else None
+            if not isinstance(before, dict):
+                continue
+            told = before.get(LABEL_CHOICE)
+            explained = left == '0' if key == 'state' else len(before.get('points', ())) != 3
+            if key == 'stateAfterDrawing':
+                left = told
+            if told == '0' and isinstance(after, dict) and after.get(LABEL_CHOICE) == '1' and explained:
+                before[LABEL_CHOICE] = '1'
+                seen.add((index, key))
     return cases
 
 
@@ -1156,11 +1216,13 @@ def main():
         region_lines = {}
         later_segments = set()
         second_angles = set()
+        label_choices = set()
         for profile in PROFILES:
             b = outputs[('current', profile)]
             failures += later_segment_failures(profile, b, later_segments)
-            a = without_later_segments(with_supplementary_angle(with_length_through_slices(
-                with_region_scale(with_label_rule(outputs[('reference', profile)]), b, region_lines), b), b, second_angles))
+            a = without_later_segments(with_label_choice(with_supplementary_angle(with_length_through_slices(
+                with_region_scale(with_label_rule(outputs[('reference', profile)]), b, region_lines), b), b, second_angles),
+                b, label_choices))
             b = without_later_segments(b)
             steps += sum(len(v) for v in a.values())
             for problem in roi_harness.diff(a, b):
@@ -1174,6 +1236,8 @@ def main():
             failures.append(f'no outline that is not smoothed placed a point right at the step «{step}»')
     if not second_angles:
         failures.append('no two-line ROI told its second angle as 180\u00b0 less the first')
+    if not label_choices:
+        failures.append('no angle kept its label choice where the reference\'s drawing turned it off')
     for name, line in US_REGION_EXPECTED.items():
         if line not in region_lines.get(name, set()):
             failures.append(f'the {name} case does not tell {line}, its measure by the region\'s own scale')

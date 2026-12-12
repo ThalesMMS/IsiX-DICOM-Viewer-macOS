@@ -171,14 +171,21 @@ public enum ImageRendering {
     /// An image flipped, then scaled to `scaledWidth` by `scaledHeight` and
     /// turned by `rotation` degrees (the turn reversed by each flip) into
     /// `outputWidth` by `outputHeight`, with vImage's high-quality resampling.
-    /// A turn of a multiple of 90° keeps vImage's own edge; any other fills it
-    /// with `background` plus `backgroundOffset`. `source` is freed when
-    /// `ownsSource`; the result is allocated, or nil when an allocation failed.
+    /// A turn of a whole number of quarter turns into an output of the scaled
+    /// image's size, turned, moves the samples without resampling them: an
+    /// exported 16-bit image turned as the view shows it keeps the values of
+    /// the source, where resampling at the same angle shifted and rang them
+    /// (a block of 1s came back near 0.89). Any other whole number of quarter
+    /// turns fills what the image does not cover with `background`; any
+    /// other turn, with `background` plus `backgroundOffset`. `source` is freed when `ownsSource`; the result is
+    /// allocated, or nil when an allocation failed.
     public static func rotatedImage(_ source: UnsafeMutableRawPointer?, ownsSource: Bool, width: Int, height: Int,
                                     xFlipped: Bool, yFlipped: Bool, scaledWidth: UInt, scaledHeight: UInt,
                                     rotation: Float, outputWidth: Int32, outputHeight: Int32,
                                     background: Float, backgroundOffset: Float) -> UnsafeMutableRawPointer? {
         var rot = rotation * ImagePlaneCoordinates.degreesToRadians
+        // The turn after the flips, in degrees, as `rot` is reversed by each.
+        var turn = rotation
         var src = vImage_Buffer(data: source, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
         var owned = ownsSource
         var dst = vImage_Buffer()
@@ -199,6 +206,7 @@ public enum ImageRendering {
             src = dst
             owned = true
             rot = Float(Double(rot) * -1.0)
+            turn = -turn
         }
 
         // Scaling
@@ -220,8 +228,10 @@ public enum ImageRendering {
         dst.rowBytes = Int(outputWidth) * 4
         dst.data = malloc(Int(dst.height) * dst.rowBytes)
         if dst.data != nil && src.data != nil {
-            let v = ImagePlaneCoordinates.cInt(rotation)
-            if v % 90 == 0 {
+            if let quarter = exactQuarterTurn(turn, from: src, into: dst),
+               vImageRotate90_PlanarF(&src, &dst, quarter, background, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+                // The samples moved as they are.
+            } else if isWholeQuarterTurns(rotation) {
                 vImageRotate_PlanarF(&src, &dst, nil, -rot, background, vImage_Flags(kvImageHighQualityResampling))
             } else {
                 vImageRotate_PlanarF(&src, &dst, nil, -rot, background + backgroundOffset,
@@ -230,5 +240,30 @@ public enum ImageRendering {
         }
         free(src.data)
         return dst.data
+    }
+
+    /// Whether a turn of `degrees` is a whole number of quarter turns. The
+    /// angle is compared as it is: truncated to an integer first, 90.5° and
+    /// 0.7° passed for 90° and 0°, and the corners they uncover were left
+    /// without the background offset that every other turn gives its own (a
+    /// fused image showed them, opaque, over the image beneath).
+    static func isWholeQuarterTurns(_ degrees: Float) -> Bool {
+        degrees.isFinite && abs(degrees) < 1_000_000 && degrees.truncatingRemainder(dividingBy: 90) == 0
+    }
+
+    /// The vImageRotate90 constant of a turn of `degrees` clockwise when it
+    /// is a whole number of quarter turns and `destination` has the size of
+    /// `source` so turned, or nil: another angle resamples, and another size
+    /// is not filled by a turn alone.
+    static func exactQuarterTurn(_ degrees: Float, from source: vImage_Buffer,
+                                 into destination: vImage_Buffer) -> UInt8? {
+        guard isWholeQuarterTurns(degrees) else { return nil }
+        let quarters = ((Int(degrees / 90) % 4) + 4) % 4
+        let sideways = quarters % 2 == 1
+        guard destination.width == (sideways ? source.height : source.width),
+              destination.height == (sideways ? source.width : source.height) else { return nil }
+        let constants = [kRotate0DegreesClockwise, kRotate90DegreesClockwise, kRotate180DegreesClockwise,
+                         kRotate270DegreesClockwise]
+        return UInt8(constants[quarters])
     }
 }

@@ -491,7 +491,8 @@ public final class SendController: NSWindowController {
             NSLog("DCMTKStoreSCU threads: %d", Int32(bitPattern: associations))
         }
         let options = DICOMSendOptions(callingAETitle: UserDefaults.defaultAETitle(), associationsPerBatch: associations,
-                                       mostConcurrentSends: preferences[NetworkPreferences.maximumSendGlobalControllerConcurrentThreads])
+                                       mostConcurrentSends: preferences[NetworkPreferences.maximumSendGlobalControllerConcurrentThreads],
+                                       retry: DICOMSendRetry(preference: preferences[NetworkPreferences.sendRetryOnFailure]))
         return DICOMSendRequest(destination: destination, batches: batches,
                                 transferSyntax: _askedTransferSyntax ?? preferences[NetworkPreferences.sendTransferSyntax], compression: 1,
                                 route: route, options: options)

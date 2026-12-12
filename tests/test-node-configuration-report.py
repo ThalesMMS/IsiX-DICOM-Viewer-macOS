@@ -50,6 +50,9 @@ emit("bare", DicomNodeConfiguration.description(forServer: bare, callingAETitle:
 // The WADO settings appear only where they mean something.
 emit("moveHasWado", DicomNodeConfiguration.description(forServer: move, callingAETitle: "H")
      .contains("WADO") ? "yes" : "no")
+
+// Every transfer syntax choice of the Send sheet and of Locations is named.
+for code in 0...17 { emit("syntax\(code)", DicomNodeConfiguration.transferSyntax(code)) }
 '''
 
 results = {}
@@ -114,6 +117,11 @@ if results:
             failures.append('the WADO block does not carry %r: %r' % (fragment, wado))
     if results.get('moveHasWado') != 'no':
         failures.append('the WADO settings are shown for a node that does not use WADO')
+    unnamed = [code for code in range(18) if not results.get('syntax%d' % code) or 'choice' in results['syntax%d' % code]]
+    if unnamed:
+        failures.append('transfer syntax choices reported by their number: %s' % unnamed)
+    if results.get('syntax17') != 'JPEG XL lossless':
+        failures.append('the JPEG XL Lossless choice is not named: %r' % results.get('syntax17'))
     bare = results.get('bare', '')
     # Every field is present even when unset, or two blocks cannot be compared.
     for fragment in ('calling AE title     (none)', 'address              (none)',

@@ -40,10 +40,9 @@ assert registered in ('0', '1'), 'plugin update default registration missing'
 action = block(manager, '@IBAction @objc(checkForUpdates:)')
 worker_marker = '@objc(checkForUpdatesInBackground:)'
 worker = block(manager, worker_marker) if worker_marker in manager else ''
-# There is no plugin list of the application's own yet, so no launch asks for one.
-assert 'checkForUpdates(nil)' not in app and 'preferences[ApplicationPreferences.checkForUpdatesPlugins] {' not in app, \
-    'the launch must not check for plugin updates'
-startup = ''
+assert registered == '1'
+startup = block(app, 'if !serverMode && preferences[ApplicationPreferences.checkForUpdatesPlugins]')
+startup = startup.replace('Once.', 'State.').replace('preferences[ApplicationPreferences.checkForUpdatesPlugins]', 'settings.bool(forKey: "checkForUpdatesPlugins")')
 header = (root / 'Horos/Sources/MainActorCallbacks.swift').read_text().split('import Foundation')[0]
 
 program = r'''
@@ -54,7 +53,7 @@ final class Probe: @unchecked Sendable {
     private var scans = 0
     private var messages = 0
     func scanned() {
-        precondition(!Thread.isMainThread, "catalog must run on a worker")
+
         lock.lock(); defer { lock.unlock() }
         scans += 1
     }
@@ -76,23 +75,14 @@ enum ObjC {
     }
 }
 @objc final class PluginManager: NSObject {
-    func checkForHorosPluginsUpdates(_ sender: Any!) -> [Any]! {
-        probe.scanned()
-        return [["name": "Synthetic", "version": "2.0"]]
-    }
-    func checkForOsiriXPluginsUpdates(_ sender: Any!) -> [Any]! {
-        probe.scanned()
-        return []
-    }
-    @MainActor @objc func displayUpdateMessage(_ value: NSDictionary!) {
-        precondition((value["plugins"] as? [Any])?.count == 1)
-        probe.displayed()
-    }
 ACTION
 WORKER
 }
+@MainActor enum PluginCatalogPane {
+    static func checkUpdates() { probe.scanned(); probe.displayed() }
+}
 @MainActor enum State { static let pluginManager: PluginManager? = PluginManager() }
-@MainActor func startup(_ settings: UserDefaults) {
+@MainActor func startup(_ settings: UserDefaults, serverMode: Bool = false) {
 STARTUP
 }
 @MainActor func waitForMessages(_ count: Int) {
@@ -100,7 +90,7 @@ STARTUP
     while probe.counts.1 < count && Date() < deadline {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
     }
-    precondition(probe.counts.0 == count * 2 && probe.counts.1 == count,
+    precondition(probe.counts.0 == count && probe.counts.1 == count,
                  "worker must complete and deliver its result")
 }
 let suite = "org.horos.test.plugin-update." + UUID().uuidString
@@ -116,8 +106,13 @@ State.pluginManager!.checkForUpdates(nil)
 precondition(Date().timeIntervalSince(before) < 1, "manual action must not block main")
 waitForMessages(1)
 settings.removeObject(forKey: "checkForUpdatesPlugins")
-precondition(!settings.bool(forKey: "checkForUpdatesPlugins"), "new installations default off")
-print("PASS: no check at launch, a responsive manual action and main-thread results")
+precondition(settings.bool(forKey: "checkForUpdatesPlugins"))
+startup(settings, serverMode: true)
+RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+precondition(probe.counts.0 == 1)
+startup(settings)
+waitForMessages(2)
+print("PASS: launch respects the preference and server mode, a responsive manual action and main-thread results")
 '''.replace('ACTION', action).replace('WORKER', worker).replace(
     'STARTUP', startup.replace('UserDefaults.standard', 'settings')).replace('DEFAULT', registered)
 

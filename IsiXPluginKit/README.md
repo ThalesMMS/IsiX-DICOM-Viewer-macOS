@@ -73,6 +73,8 @@ adopt `IsiXPlugin`; otherwise the plugin is refused too.
 | `command.shortcut` | suggesting a keyboard shortcut for a command (`IsiXCommand.shortcut`) |
 | `task.indeterminate` | telling that a task is under way without a fraction, after it reported one (`IsiXTaskProgress.reportIndeterminate(message:)`) |
 | `dicom.seg` | mask layers saved as DICOM segmentation series, with `viewer.mask` (`saveMaskLayer(_:as:progress:)`), and segmentation series listed and read back as layer drafts, with `database.read` (`segmentations(forSeries:)`, `readSegmentation(seriesInstanceUID:ontoSeries:phase:progress:)` and `readSegmentationResult(seriesInstanceUID:ontoSeries:phase:progress:)`) |
+| `viewer.mpr` | read MPR windows and measurements, receive mouse input and draw on individual planes, with `viewer.read` |
+| `viewer.mpr.drive` | move the cross and align a 3D MPR plane, with `viewer.read` and `viewer.mpr` |
 | `viewer.volume` | the images of a phase read as one volume off the main actor, with `viewer.read` (`volume(phase:progress:)`), and the statistics of a region over the volume: a set of ROIs, with `roi` (`volumeStatistics(of:progress:)`), or one label of a mask layer, with `viewer.mask` (`volumeStatistics(ofLabel:inMaskLayer:progress:)`) |
 
 A call that needs a capability the plugin did not declare throws
@@ -431,6 +433,53 @@ overlay = try viewer.addOverlay { overlay in
 }
 ```
 
+## MPR windows
+
+Declare `viewer.read` and `viewer.mpr`. Call `context.mprWindows()` for
+windows already open. Keep the token from `context.observeMPR` for
+`.opened`, `.planesChanged` and `.willClose`. Match the UUID to
+`IsiXMPRWindow.id`. Movement notifications are grouped on the main queue
+and a release schedules a final update. A handle held after a window
+closes throws `viewerClosed` on a snapshot.
+
+`try window.snapshot()` gives the source viewer ID, phase, cross in patient
+millimetres when the planes intersect, and the available planes. A 3D MPR
+or curved MPR window exposes its three oblique planes. An orthogonal
+window exposes the original, X and Y reslices in that order. Use each
+plane's zero-based `index` and check `isInteractive` before requesting
+input from the user. The stretched and straightened images are excluded.
+
+The plane's geometry uses the centre of pixel (0, 0), matching mask
+sampling. It includes the in-plane axes and spacing. The plane also gives
+the normal, projection, slab thickness in millimetres and visible plane
+measurements with `patientPoints`. A point stored in the source viewer
+can snap to the nearest slice. Use the mouse event for an unsnapped point.
+
+```swift
+input = try context.interceptMPRInput { event in
+    guard picking, event.kind == .mouseDown else { return false }
+    record(event.windowID, event.plane.index, event.patientPoint)
+    return true
+}
+overlay = try window.addOverlay(on: 0) { plane, canvas in
+    let point = plane.geometry.pixelPoint(of: landmark)
+    canvas.strokeEllipse(in: CGRect(x: point.x - 3, y: point.y - 3, width: 6, height: 6))
+}
+```
+
+The MPR handler is separate from 2D input. Returning true on mouse down
+takes the whole press, including drag and release. Keep the observation
+tokens alive. Overlay coordinates are plane pixels with no extra half-pixel
+offset. Call `window.setNeedsDisplay(on:)` when your marks change.
+
+With `viewer.mpr.drive`, call `try window.moveCross(to: point)` or, in
+3D MPR, `try window.align(index, through: a, b, c)`. Supply finite patient
+coordinates in millimetres. Alignment places the cross at a, orients the
+row toward b and rotates all three cameras together so the chosen plane
+contains c. Collinear points are rejected. Moving during a press throws.
+A request made in the release handler runs on the next main queue turn
+if the window remains open and no new press has started.
+
 ## Label masks
 
 With `viewer.mask`, a plugin lays a label volume over a viewer's series - a
@@ -766,6 +815,8 @@ in place of a load that fails on a missing symbol.
 
 | Addition | Capability | Applications |
 | --- | --- | --- |
+| `IsiXMPRWindow`, snapshots, MPR events, mouse input and plane overlays | `viewer.mpr` with `viewer.read` | after 6.1.3 |
+| `IsiXMPRWindow.moveCross(to:)` and `align(_:through:_:_:)` | `viewer.mpr.drive` with `viewer.mpr` and `viewer.read` | after 6.1.3 |
 | `IsiXCommand.Placement.report`, the Report menu | `report` | after 6.0.3 |
 | `IsiXDatabase.open4DViewer(forSeries:)`, several series in one 4D viewer | `viewer.4d` | after 6.0.7 |
 | `IsiXROIColor`; `color` and `opacity` of `IsiXROIDraft`, `IsiXROIUpdate` and `IsiXROI` | `roi.color` | after 6.0.9 |

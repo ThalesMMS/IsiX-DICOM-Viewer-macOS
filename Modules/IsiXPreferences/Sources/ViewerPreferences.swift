@@ -138,7 +138,8 @@ public enum ViewerPreferences {
     public static let petWindowTo = PreferenceKey<Float>("PETWLWWTO", registered: "100")
     public static let petWindowToSUV = PreferenceKey<Float>("PETWLWWTOSUV", registered: "6")
     public static let preciseMouseFactor = PreferenceKey<Float>("PreciseMouseFactor", registered: .double(0.5))
-    public static let preciseMouseForMeasuringAndZoom = PreferenceKey<Bool>("PreciseMouseForMeasuringAndZoom", registered: false)
+    public static let preciseMouseForMeasuring = PreferenceKey<Bool>("PreciseMouseForMeasuring", registered: false)
+    public static let preciseMouseForZoom = PreferenceKey<Bool>("PreciseMouseForZoom", registered: false)
     public static let printsAt100PercentMinimum = PreferenceKey<Bool>("printAt100%Minimum", registered: "1")
     public static let reserveScreenForDB = PreferenceKey<Bool>("ReserveScreenForDB", registered: "1")
     public static let roiArrowThickness = PreferenceKey<Float>("ROIArrowThickness", registered: "1")
@@ -198,9 +199,11 @@ public enum ViewerPreferences {
     /// (PreviousStudyRule.Reference, IsiXImaging). Registered as the integer the pop-up of the Viewers pane
     /// writes; a value stored as the text "0" or "1" is read as that integer.
     public static let previousExamReference = PreferenceKey<Int>("PreviousExamReference", registered: 0)
-    /// On, a 2D window alone on screen that shows a previous exam has that study's frame and fill. Off, as
-    /// registered, "Previous" on its image is all that says so (WindowFrameRule, IsiXImaging).
-    public static let previousExamColoursLoneWindow = PreferenceKey<Bool>("PreviousExamColoursLoneWindow", registered: false)
+    /// On, as registered, a 2D window alone on screen that shows a previous exam has that study's frame, fill
+    /// and number colour, so that "Previous" on its image and its colours say the same. Off, "Previous" is all
+    /// that says so (WindowFrameRule, IsiXImaging). Registered rather than written: a user who turned it off has
+    /// false stored in the application's domain, which is read before the registered value.
+    public static let previousExamColoursLoneWindow = PreferenceKey<Bool>("PreviousExamColoursLoneWindow", registered: true)
     public static let showScrollPositionPreview = PreferenceKey<Bool>("ShowScrollPositionPreview", registered: "1")
     public static let softwareInterpolation = PreferenceKey<Bool>("SOFTWAREINTERPOLATION", registered: "1")
     public static let softwareInterpolationMaximum = PreferenceKey<Int>("SOFTWAREINTERPOLATION_MAX", registered: "512")
@@ -367,7 +370,7 @@ public enum ViewerPreferences {
         noPropagateInSeriesForXA, onlyDisplayImagesOfSamePatient, opacityTableNM, openPDFwithPreview, overflowLines,
         parallelPlaneTolerance, parallelPlaneToleranceForSync, petBlendingCLUT, petCLUTMode, petDefaultCLUT,
         petDefaultOpacityTable, petMinimumValue, petOpacityTable, petWindowingMode, petWindowFrom, petWindowFromSUV,
-        petWindowTo, petWindowToSUV, preciseMouseFactor, preciseMouseForMeasuringAndZoom, printsAt100PercentMinimum,
+        petWindowTo, petWindowToSUV, preciseMouseFactor, preciseMouseForMeasuring, preciseMouseForZoom, printsAt100PercentMinimum,
         reserveScreenForDB, roiArrowThickness, roiColorB, roiColorG, roiColorR, roiColorRotation, roiDrawPlainEdge,
         roiJoinOverlappingOnAdjacentImage, roiLabelBackground, roiLabelBackgroundOpacity, roiLabelShowArea,
         roiLabelShowMax, roiLabelShowMean, roiLabelShowMedian, roiLabelShowMin, roiLabelShowSDev, roiLabelShowSum,

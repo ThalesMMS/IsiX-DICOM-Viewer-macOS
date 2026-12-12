@@ -65,7 +65,7 @@ for name in ('NSNotification.Name.OsirixSyncSeries', 'NSNotification.Name.Osirix
 cross = body(mpr, 'public dynamic func computeCrossReferenceLines(_ sender: MPRDCMView!)')
 require(cross.rstrip('}').rstrip().endswith('self.publishSyncPosition()'),
         'a move of the cross is not published')
-publish = body(mpr, 'fileprivate func publishSyncPosition()')
+publish = body(mpr, 'func publishSyncPosition()')
 require('PatientCrosshairController.shared.publish(point, viewer: viewer, owner: self)' in publish,
         'the MPR does not reuse the patient crosshair the 2D viewers follow')
 require('!followingSync' in publish and 'isKeyWindow' in publish,
@@ -79,10 +79,14 @@ crosshair = body(mpr, 'fileprivate dynamic func patientCrosshairChanged(_ note: 
 require('crosshair.sourceOwner !== self' in crosshair and 'crosshair.point(forViewer: viewer)' in crosshair,
         'the MPR does not follow the crosshair of other viewers')
 
-move = body(mpr, 'private func moveCross(to target: SIMD3<Double>, halfSlice: Double)')
+move = body(mpr, 'func moveCross(to target: SIMD3<Double>, halfSlice: Double, publish: Bool = false)')
 require('hiddenVRView?.factor()' in move and 'camera.focalPoint' in move and 'followingSync = true' in move
         and 'clear(owner: self)' in move,
         'the cross does not move all cameras by the same patient vector')
+
+require('lastSyncCenter = publish ? nil : self.crossCenter()' in move
+        and 'moveCross(to: target, halfSlice: 0, publish: true)' in sources.source_text('IsiXPluginHost+MPR'),
+        'a plugin move must reach Sync without echoing an incoming position')
 
 close = body(mpr, 'public override dynamic func windowWillClose(_ notification: Notification)')
 require('PatientCrosshairController.shared.clear(owner: self)' in close,

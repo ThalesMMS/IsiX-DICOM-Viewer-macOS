@@ -199,6 +199,8 @@ final class DICOMExport {
     func setSigned(_ signed: Bool) {}
     func setOffset(_ offset: Int32) {}
     func setModalityAsSource(_ source: Bool) {}
+    func clearGeometry() {}
+    func writeNextAsPlaneOfItsOwn() {}
     func writeDCMFile(_ path: String?) -> String? { outcome == .unwritten ? nil : "/exported.dcm" }
 }
 

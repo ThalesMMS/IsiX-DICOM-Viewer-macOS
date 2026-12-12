@@ -20,6 +20,14 @@ syntax table:
   compression, and whether the log warns of a recompression;
 - the move sub-operations' syntaxes, with and without DontSupportJPEGForCSMove.
 
+The settings added since the Objective-C++ (ADDED_SETTINGS), which it sent in
+Explicit VR Little Endian as unknown codes, are expected to send what they name
+now, and the old rules for presentation contexts and conversions are run for
+their syntaxes too, so that their plans and conversions are compared like the
+others'. One rule changed with them (SAME_FAMILY_ADDED): a file in JPEG XL sent
+in JPEG XL Lossless is a lossy and a lossless syntax of one family, which the
+log does not warn of, as it did not of JPEG 2000's and JPEG-LS's pairs.
+
 Exits 2 without the Debug build's DCMTK, or when the history does not reach a
 revision with the Objective-C++ (a shallow clone).
 """
@@ -64,6 +72,16 @@ def braces(text, start):
             return text[at:index + 1]
     raise ValueError(start)
 
+
+# The settings added since the Objective-C++: the code, DCMTK's name of the
+# syntax it sends, its UID and its quality.
+ADDED_SETTINGS = {
+    17: ('EXS_JPEGXLLossless', '1.2.840.10008.1.2.4.110', 0),  # SendJPEGXLLossless
+}
+# The (file syntax, network syntax) recompressions the log no longer warns of.
+# JPEG XL JPEG Recompression is not in JPEG XL's pair: a send decodes the JPEG
+# bitstream it keeps and codes it again, as it does JPEG Baseline's.
+SAME_FAMILY_ADDED = {('1.2.840.10008.1.2.4.112', '1.2.840.10008.1.2.4.110')}
 
 flags = dcmtk_flags('dcmnet')
 store, move, send = old(STORE), old(MOVE), old(SEND)
@@ -159,6 +177,12 @@ int main()
         for (auto n : networks) seen = seen || n == context.opt_networkTransferSyntax;
         if (!seen) networks.push_back(context.opt_networkTransferSyntax);
     }
+    // The syntaxes of the settings added since, through the same rules.
+    for (E_TransferSyntax added : {@@ADDED@@}) {
+        bool seen = false;
+        for (auto n : networks) seen = seen || n == added;
+        if (!seen) networks.push_back(added);
+    }
 
     // The listener's syntax.
     for (int value = -1; value < 120; value++) printf("LISTENER %d %s %d\n", value, uid((E_TransferSyntax)value).c_str(), old_listener(value));
@@ -216,7 +240,8 @@ int main()
 program = (OLD.replace('@@CODES@@', codes).replace('@@CONTEXTS@@', contexts).replace('@@LISTENER@@', listener)
            .replace('@@DEFLATED@@', deflated.replace('DcmXfer filexfer(dcmff.getDataset()->getOriginalXfer());', ''))
            .replace('@@CONVERSION@@', conversion).replace('@@SETTINGS@@', setting_switch)
-           .replace('@@MOVE@@', move_syntaxes))
+           .replace('@@MOVE@@', move_syntaxes)
+           .replace('@@ADDED@@', ', '.join(name for name, _, _ in ADDED_SETTINGS.values())))
 
 DRIVER = r'''
 import Foundation
@@ -313,9 +338,31 @@ with tempfile.TemporaryDirectory(prefix='isix-store-rules-') as temporary:
         print('FAIL: the module driver did not run')
         sys.exit(1)
 
-before = [line for line in ran.stdout.splitlines() if not line.startswith(('XFER ', 'SHORT ', 'UNKNOWN '))]
+uids = {int(f[1]): f[2] for f in (line.split(' ') for line in ran.stdout.splitlines()) if f[0] == 'XFER'}
+before, changed = [], {'SETTING': 0, 'CONVERT': 0}
+for line in ran.stdout.splitlines():
+    f = line.split(' ')
+    if f[0] in ('XFER', 'SHORT', 'UNKNOWN'):
+        continue
+    if f[0] == 'SETTING' and int(f[1]) in ADDED_SETTINGS:
+        _, uid, quality = ADDED_SETTINGS[int(f[1])]
+        line = 'SETTING %s %s %d' % (f[1], uid, quality)
+        changed['SETTING'] += 1
+    elif f[0] == 'CONVERT' and f[4] == '3' and (f[5], uids.get(int(f[3]))) in SAME_FAMILY_ADDED:
+        line = ' '.join(f[:4] + ['2'] + f[5:])
+        changed['CONVERT'] += 1
+    before.append(line)
 after = new.stdout.splitlines()
 failures = []
+# Each expectation of a change is used, or it no longer says what it documents.
+if changed['SETTING'] != len(ADDED_SETTINGS):
+    failures.append('%d of the %d added settings were compared' % (changed['SETTING'], len(ADDED_SETTINGS)))
+if not changed['CONVERT']:
+    failures.append('no conversion of SAME_FAMILY_ADDED was compared')
+added_plans = [line for line in before if line.startswith('PLAN ') and line.split(' ')[1] in
+               {uid for _, uid, _ in ADDED_SETTINGS.values()}]
+if len(added_plans) < 40:
+    failures.append('only %d plans of the added settings\' syntaxes were compared' % len(added_plans))
 if len(before) != len(after):
     failures.append('%d results before, %d now' % (len(before), len(after)))
 for was, now in zip(before, after):
@@ -333,5 +380,6 @@ for failure in failures:
     print('FAIL:', failure)
 if failures:
     sys.exit(1)
-print('PASS: %s as the Objective-C++ of %s had them' % (', '.join('%d %s' % (count, kind.lower()) for kind, count in sorted(kinds.items())),
-                                                      reference[:12]))
+print('PASS: %s as the Objective-C++ of %s had them, but for %d added setting(s), their %d plans and %d conversion(s) '
+      'that no longer warn' % (', '.join('%d %s' % (count, kind.lower()) for kind, count in sorted(kinds.items())),
+                               reference[:12], changed['SETTING'], len(added_plans), changed['CONVERT']))

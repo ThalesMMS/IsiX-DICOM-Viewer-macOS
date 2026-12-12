@@ -218,10 +218,10 @@ struct ROIPatientSpacePathTests {
 
     // MARK: Payload and editing
 
-    private func payload(points: [[Any]], extra: [String: Any] = [:]) -> NSDictionary {
+    private func payload(points: [[Any]], extra: [String: Any] = [:]) -> [String: Any] {
         var values: [String: Any] = ["version": 1, "id": "p", "series": "1.2.3", "frameOfReference": "1.2.4", "points": points]
         values.merge(extra) { _, new in new }
-        return values as NSDictionary
+        return values
     }
 
     @Test func payloadRoundTrip() throws {
@@ -242,7 +242,7 @@ struct ROIPatientSpacePathTests {
         #expect(!ROIPatientSpacePath.isValid(payload: payload(points: [[1, 2, 3], [1, 2, 3]])))
         // The two ends of a length between slices are not a path.
         #expect(!ROIPatientSpacePath.isValid(payload: ["version": 1, "id": "l", "series": "s", "frameOfReference": "f",
-                                                        "a": [0, 0, 0], "b": [1, 1, 1]] as NSDictionary))
+                                                        "a": [0, 0, 0], "b": [1, 1, 1]] as [String: Any]))
     }
 
     @Test func movingAVertexAndThePathKeepsTheOthersInPlace() {

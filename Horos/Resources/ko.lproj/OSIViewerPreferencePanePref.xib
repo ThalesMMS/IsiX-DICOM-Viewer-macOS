@@ -68,19 +68,39 @@
                                         <binding destination="308" name="value" keyPath="values.CommandShiftHidesROILabels" id="command-shift-labels-control-binding"/>
                                     </connections>
                                 </button>
-                                <button horizontalCompressionResistancePriority="1000" id="precise-mouse-control">
-                                    <rect key="frame" x="10" y="70" width="400" height="18"/>
+                                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" id="precise-mouse-label">
+                                    <rect key="frame" x="10" y="71" width="232" height="16"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                                    <buttonCell key="cell" type="check" title="측정 및 확대/축소 시 정밀 마우스 사용" bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="precise-mouse-control-cell">
+                                    <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="left" title="감도를 낮출 동작:" id="precise-mouse-label-cell">
+                                        <font key="font" metaFont="system"/>
+                                        <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                                        <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
+                                    </textFieldCell>
+                                </textField>
+                                <button horizontalCompressionResistancePriority="1000" id="precise-mouse-measuring-control">
+                                    <rect key="frame" x="246" y="70" width="124" height="18"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <buttonCell key="cell" type="check" title="측정" bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="precise-mouse-measuring-control-cell">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                         <font key="font" metaFont="system"/>
                                     </buttonCell>
                                     <connections>
-                                        <binding destination="308" name="value" keyPath="values.PreciseMouseForMeasuringAndZoom" id="precise-mouse-control-binding"/>
+                                        <binding destination="308" name="value" keyPath="values.PreciseMouseForMeasuring" id="precise-mouse-measuring-control-binding"/>
+                                    </connections>
+                                </button>
+                                <button horizontalCompressionResistancePriority="1000" id="precise-mouse-zoom-control">
+                                    <rect key="frame" x="374" y="70" width="100" height="18"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <buttonCell key="cell" type="check" title="확대/축소" bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="precise-mouse-zoom-control-cell">
+                                        <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
+                                        <font key="font" metaFont="system"/>
+                                    </buttonCell>
+                                    <connections>
+                                        <binding destination="308" name="value" keyPath="values.PreciseMouseForZoom" id="precise-mouse-zoom-control-binding"/>
                                     </connections>
                                 </button>
                                 <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" id="precise-mouse-factor-label">
-                                    <rect key="frame" x="416" y="71" width="250" height="16"/>
+                                    <rect key="frame" x="478" y="71" width="188" height="16"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="마우스 이동량:" id="precise-mouse-factor-label-cell">
                                         <font key="font" metaFont="system"/>
@@ -104,7 +124,7 @@
                                     </popUpButtonCell>
                                     <connections>
                                         <binding destination="-2" name="selectedTag" keyPath="preciseMouseFactorTag" id="precise-mouse-factor-popup-selectedTag-binding"/>
-                                        <binding destination="308" name="enabled" keyPath="values.PreciseMouseForMeasuringAndZoom" id="precise-mouse-factor-popup-enabled-binding"/>
+                                        <binding destination="-2" name="enabled" keyPath="preciseMouseFactorEnabled" id="precise-mouse-factor-popup-enabled-binding"/>
                                     </connections>
                                 </popUpButton>
                                 <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" id="tool-style-label">

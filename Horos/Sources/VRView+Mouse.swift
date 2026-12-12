@@ -997,7 +997,7 @@ extension VRView {
         } else {
             // A float, as the Objective-C kept it.
             let distance = Float(vtk.cameraDistance)
-            vtk.cameraDolly(1.0 + PreciseMouse.appliedDelta(-Double(theEvent.deltaY)) / 1200.0)
+            vtk.cameraDolly(1.0 + PreciseMouse.appliedDelta(-Double(theEvent.deltaY), for: .zoom) / 1200.0)
             vtk.cameraDistance = Double(distance)
             vtk.cameraComputeViewPlaneNormal()
             vtk.cameraOrthogonalizeViewUp()

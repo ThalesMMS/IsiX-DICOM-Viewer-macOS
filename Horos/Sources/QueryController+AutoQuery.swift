@@ -242,6 +242,7 @@ extension QueryController {
         NSLog("auto-retrieving switched")
 
         RetrieveInTransfer.withLock { $0.removeAll() }
+        QueryController.autoretrieveImportGrace.forgetAll()
 
         if autoQueryValue, shownAutoQRInstance?.autoRetrieving == true {
             refreshAutoQR(self)

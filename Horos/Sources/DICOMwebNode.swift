@@ -94,8 +94,9 @@ public final class DICOMwebNode: NSObject {
     @objc public static let asStored = DICOMwebNodeRecord.asStored
 
     /// The syntaxes a node may ask for or send, first "As stored": those Horos
-    /// decodes, which DCMTK can also write when a Send Syntax asks for it.
-    /// DICOMweb carries no Implicit VR Little Endian.
+    /// decodes, which DCMTK, with the codecs the application registers, can
+    /// also write when a Send Syntax asks for it. Of JPEG XL, only the
+    /// lossless syntax is written. DICOMweb carries no Implicit VR Little Endian.
     @objc public static let transferSyntaxes: [String] = [
         asStored,
         "1.2.840.10008.1.2.1",      // Explicit VR Little Endian
@@ -108,6 +109,7 @@ public final class DICOMwebNode: NSObject {
         "1.2.840.10008.1.2.4.81",   // JPEG-LS Near-Lossless
         "1.2.840.10008.1.2.4.90",   // JPEG 2000 Lossless
         "1.2.840.10008.1.2.4.91",   // JPEG 2000
+        "1.2.840.10008.1.2.4.110",  // JPEG XL Lossless
         "1.2.840.10008.1.2.5",      // RLE Lossless
     ]
 
@@ -122,6 +124,7 @@ public final class DICOMwebNode: NSObject {
         "1.2.840.10008.1.2.4.81": "JPEG-LS Near-Lossless",
         "1.2.840.10008.1.2.4.90": "JPEG 2000 Lossless",
         "1.2.840.10008.1.2.4.91": "JPEG 2000",
+        "1.2.840.10008.1.2.4.110": "JPEG XL Lossless",
         "1.2.840.10008.1.2.5": "RLE Lossless",
     ]
 

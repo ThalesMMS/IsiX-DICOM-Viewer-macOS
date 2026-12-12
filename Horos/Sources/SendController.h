@@ -64,7 +64,8 @@ enum TransferSyntaxCodes
     SendJPEGLSLossless = 13, 
 	SendJPEGLSLossy10 = 14,  
 	SendJPEGLSLossy20 = 15, 
-	SendJPEGLSLossy50 = 16
+	SendJPEGLSLossy50 = 16,
+	SendJPEGXLLossless = 17
 };
 
 

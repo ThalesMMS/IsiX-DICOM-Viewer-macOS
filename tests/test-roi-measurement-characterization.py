@@ -498,13 +498,23 @@ int main( int argc, const char **argv) { @autoreleasepool {
     HorosVolumeLengthROI *volume = [[[HorosVolumeLengthROI alloc] initWithType: tMesure : 0.5 : 0.625 : NSZeroPoint] autorelease];
     volume.volumeLength = @{@"version": @1, @"id": @"V1", @"series": @"1.2.3", @"frameOfReference": @"1.2.826.0.1.3680043.2.1125.1",
                             @"a": @[@0.25, @-3.5, @0], @"b": @[@3.75, @4, @12.5], @"temporalIndex": @0};
-    addCase( @"patient-space length", volume, pix);
+    // The points of an image are counted from the corner of its first pixel,
+    // and the image's position is that pixel's centre; the reference revision
+    // counted them from the position itself. This image is placed where the
+    // point (0, 0) is at the same place in the patient under either rule, so
+    // that the same points are compared in both harnesses.
+    ProbePix *placed = [ProbePix pixWithSpacing: 0.5];
+    NSArray *first = [HorosVolumeLengthROI patientPoint: NSZeroPoint pix: placed];
+    PIX_IVAR( placed, double, originX) += PIX_IVAR( placed, double, originX) - [first[ 0] doubleValue];
+    PIX_IVAR( placed, double, originY) += PIX_IVAR( placed, double, originY) - [first[ 1] doubleValue];
+    PIX_IVAR( placed, double, originZ) += PIX_IVAR( placed, double, originZ) - [first[ 2] doubleValue];
+    addCase( @"patient-space length", volume, placed);
     NSMutableDictionary *v = cases[ @"patient-space length"];
     v[@"distanceMM"] = F( volume.distanceMM);
-    v[@"validGeometry"] = @([HorosVolumeLengthROI validGeometry: pix]);
-    v[@"patientPoint"] = [[HorosVolumeLengthROI patientPoint: NSMakePoint( 12.25, -3.5) pix: pix] description];
+    v[@"validGeometry"] = @([HorosVolumeLengthROI validGeometry: placed]);
+    v[@"patientPoint"] = [[HorosVolumeLengthROI patientPoint: NSMakePoint( 12.25, -3.5) pix: placed] description];
     double depth = 0;
-    NSPoint projected = [HorosVolumeLengthROI projectPoint: @[@1.5, @-2.25, @9.75] pix: pix depth: &depth];
+    NSPoint projected = [HorosVolumeLengthROI projectPoint: @[@1.5, @-2.25, @9.75] pix: placed depth: &depth];
     v[@"projectPoint"] = [NSString stringWithFormat: @"%@ %@", P( projected), F( depth)];
     v[@"validPayload"] = @[@([HorosVolumeLengthROI validPayload: volume.volumeLength]),
                            @([HorosVolumeLengthROI validPayload: @{@"version": @2}]),

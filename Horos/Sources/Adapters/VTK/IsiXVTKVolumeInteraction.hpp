@@ -121,6 +121,32 @@ private:
     HorosBoxWidget *Grabbed = nullptr;
 };
 
+/// The smallest diameter, in points, of a handle of the crop box on the
+/// screen. The handles are spheres sized by the volume: on a large display
+/// they project to a few pixels, hard to see over bone and to take with the
+/// pointer.
+constexpr double HorosCropHandleFloorPoints = 10.0;
+
+/// The dark ring, in display pixels, drawn around each handle of the crop
+/// box: a green disc alone does not show over white bone.
+constexpr double HorosCropHandleOutline = 1.0;
+
+/// The radius, in display pixels, of a handle of the crop box whose sphere
+/// projects to `projected` pixels, on a render window of `dpi` dots per inch:
+/// the sphere's, but never under half of HorosCropHandleFloorPoints at that
+/// density, 72 dots a point, nor under one pixel. The VR view sets its
+/// window's DPI from its backing scale whenever the view's size or scale
+/// changes and before each render, and the box reads it each time it is drawn
+/// or picked, so the floor follows the window to a screen of another scale.
+/// A handle is drawn at this radius inside its ring and picked anywhere on the
+/// ring.
+inline double HorosCropHandleDisplayRadius(double projected, int dpi)
+{
+    double radius = projected > 1.0 ? projected : 1.0;
+    double floor = dpi > 0 ? HorosCropHandleFloorPoints * dpi / 72.0 / 2.0 : 0.0;
+    return floor > radius ? floor : radius;
+}
+
 /// The crop box as vtkBoxWidget was: eight corners, a handle on each face and
 /// one in the middle, picked on the handles or on the faces. A face handle
 /// moves its face, the middle one or a shift-picked face moves the box, a
@@ -175,6 +201,10 @@ private:
     void PositionHandles();
     void ComputeNormals();
     double HandleRadius();
+    /// Handle `i`'s radius on the display, whose centre is `centre`, for a
+    /// sphere of `radius` in world units, at the render window's DPI
+    /// (HorosCropHandleDisplayRadius): what Draw and PickHandle both take.
+    double HandleDisplayRadius(vtkRenderer *renderer, int i, double radius, const double up[3], const double centre[3]);
     int PickHandle(int x, int y, double pick[3]);
     int PickFace(int x, int y, double pick[3]);
     void GetDirection(const double nx[3], const double ny[3], const double nz[3], double dir[3]);

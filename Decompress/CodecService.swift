@@ -64,15 +64,10 @@ struct Carried<Value>: @unchecked Sendable {
 
 final class CodecService: NSObject, DecompressServiceInterface {
 
-    /// The codecs the application registers too (IsiXDCMTKCodecs): JPEG with
-    /// the colour model the Photometric Interpretation decides, JPEG-LS, RLE
-    /// and JPEG 2000. Once, when the service starts.
+    /// The codecs the application registers too (CodecRegistration). Once,
+    /// when the service starts.
     static func registerCodecs() {
-        do {
-            try IsiXDCMTKCodecs.registerCodecs()
-        } catch {
-            NSLog("Decompress service: the codecs could not be registered: %@", error.localizedDescription)
-        }
+        CodecRegistration.registerAll(logPrefix: "Decompress service:")
     }
 
     /// The calls arrive one after the other on the connection's queue; the

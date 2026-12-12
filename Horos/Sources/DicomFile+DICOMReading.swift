@@ -861,8 +861,11 @@ struct ParsedDICOMFiles {
         let fileExtension = (path as NSString).pathExtension.lowercased()
         guard dicomExtensions.contains(fileExtension), !pluginExtensions.contains(fileExtension),
               let handle = FileHandle(forReadingAtPath: path) else { return false }
-        defer { handle.closeFile() }
-        let head = handle.readData(ofLength: 132)
+        defer { try? handle.close() }
+        // A file that opens and then fails to read (a device, a medium pulled
+        // out) throws here; readData(ofLength:) raised an Objective-C exception
+        // that Swift cannot catch, and the import stopped the app.
+        guard let head = try? handle.read(upToCount: 132) else { return false }
         return head.count == 132 && head[128..<132].elementsEqual("DICM".utf8)
     }
 

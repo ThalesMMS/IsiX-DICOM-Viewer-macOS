@@ -473,6 +473,8 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
                             }
                         }
 
+                        // A rendering along the path, not the slice whose file it is written over.
+                        dcmSequence.writeNextAsPlaneOfItsOwn()
                         if let f = dcmSequence.writeDCMFile(nil) {
                             producedFiles.add(NSDictionary(object: f, forKey: "file" as NSString))
                         }

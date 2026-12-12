@@ -510,7 +510,9 @@ public:
             const Uint16 bytesPerSample = info.bitsAllocated / 8;
             const Uint64 samples = Uint64(info.rows) * info.columns;
             const Uint64 frameSize = samples * info.samplesPerPixel * bytesPerSample;
-            if (frameSize * info.frames > length) return EC_CannotChangeRepresentation;
+            // Compared by division: Number of Frames comes from the dataset, and
+            // the product of a large frame and a large count can wrap past 2^64.
+            if (Uint64(info.frames) > length / frameSize) return EC_CannotChangeRepresentation;
 
             int quality = 0;
             if (toRepParam && strcmp(toRepParam->className(), "HorosJPEG2000RepresentationParameter") == 0)

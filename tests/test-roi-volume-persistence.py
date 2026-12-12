@@ -285,6 +285,10 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 @interface HorosVolumeLengthROI : ROI
 @property(copy) NSDictionary *volumeLength;
 @property(readonly) NSString *volumeIdentifier;
+// The real one takes its positions back to the points clicked, once, with an
+// image of the series it enters (ROIPatientPositionRevision, covered by
+// IsiXROI's tests); the double records what it was asked.
+- (void)bringPositionsUpToDateWith:(nullable DCMPix *)image;
 @end
 
 @class DicomStudy, DicomSeries, DicomImage;
@@ -396,6 +400,7 @@ NSString * const OsirixRemoveROINotification = @"remove";
 NSString * const OsirixROIChangeNotification = @"change";
 static char HorosVolumeLengthStateKey;
 static NSUInteger volumeCopyCount;
+static NSUInteger upToDateCount; static id upToDateROI, upToDateImage;
 
 // The Swift methods, as the Objective-C of the app sees them.
 @interface ViewerController (ROI)
@@ -441,6 +446,7 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 
 @implementation HorosVolumeLengthROI
 - (NSString *)volumeIdentifier { return self.volumeLength[@"id"]; }
+- (void)bringPositionsUpToDateWith:(DCMPix *)image { upToDateCount++; upToDateROI = self; upToDateImage = image; }
 - (id)copyWithZone:(NSZone *)zone {
     volumeCopyCount++;
     HorosVolumeLengthROI *copy = [super copyWithZone:zone]; copy.volumeLength = self.volumeLength;
@@ -627,7 +633,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     [v->roiList[0][1] addObject:planar(@"another slice 2D")];
     HorosVolumeLengthROI *a = length(@"length-A", 0, 12), *b = length(@"length-B", 1, 20);
     [v addVolumeLengthROI:a]; [v addVolumeLengthROI:b movieIndex:1];
+    CHECK(upToDateCount == 2 && upToDateROI == b && upToDateImage == [v horos_pixListAt:1].firstObject,
+          "a measure entering a time point is brought up to date with the first image of that time point");
     [v addVolumeLengthROI:a];
+    CHECK(upToDateCount == 3 && upToDateROI == a && upToDateImage == [v horos_pixListAt:0].firstObject, "and each time it enters one");
     uniqueAliases(v, 0, @"length-A", 3); uniqueAliases(v, 1, @"length-B", 2);
     uniqueAliases(v, 0, @"length-B", 0); uniqueAliases(v, 1, @"length-A", 0);
     CHECK(v->undoQueue.count == 0, "registration does not create an undo operation");

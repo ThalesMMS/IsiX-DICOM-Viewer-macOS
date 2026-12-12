@@ -144,7 +144,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     private var undoQueue: NSMutableArray?
     private var redoQueue: NSMutableArray?
-    private var pressInPlane = false // A press in a plane under way: see planePressBegan().
+    private(set) var pressInPlane = false // A press in a plane under way: see planePressBegan().
     private weak var pressEntry: AnyObject?
 
     /// viewer2D and fusedViewer2D: assigned, not retained; each viewer clears its field as it is released (UnretainedViewers).
@@ -154,7 +154,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     /// its own -windowWillClose: balances, released by -windowWillClose:.
     private unowned(unsafe) var hiddenVRController: VRController? = nil
     /// hiddenVRView: assigned, the view of hiddenVRController.
-    private unowned(unsafe) var hiddenVRView: (NSView & HorosMPRVRViewMessages)? = nil
+    private(set) unowned(unsafe) var hiddenVRView: (NSView & HorosMPRVRViewMessages)? = nil
 
     /// filesList, pixList and volumeData: assigned, not retained; the viewer
     /// that opened the MPR owns them.
@@ -578,6 +578,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
         free(imagePtr)
 
+        emptyPix?.originIsFirstPixelCentre = MPRPlaneRules.originIsFirstPixelCentre
         emptyPix?.imageObjectID = oP?.imageObjectID
         emptyPix?.displayInverted = oP?.displayInverted ?? false
         emptyPix?.srcFile = oP?.srcFile
@@ -1280,9 +1281,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc(computeCrossReferenceLines:)
     public dynamic func computeCrossReferenceLines(_ sender: MPRDCMView!) {
-        var a = [Float](repeating: 0, count: 6)
-        var b = [Float](repeating: 0, count: 6)
-
+        defer { IsiXPluginHost.shared.mpr.changed(self) }
+        var a = [Float](repeating: 0, count: 6), b = [Float](repeating: 0, count: 6)
         if sender != nil {
             if Self.planesLayoutZoomSync.value(in: self.preferenceStore) {
                 MPRZoomSynchronizer.carryZoom(of: self.selectedView(), to: [mprView1, mprView2, mprView3])
@@ -1640,7 +1640,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         return rememberedPlaneStateLocation
     }
 
-    private func saveRememberedPlanes() {
+    func saveRememberedPlanes() {
         guard !isInitializing, let location = planeStateLocation(),
               let factor = hiddenVRView?.factor(), factor.isFinite, factor > 0,
               let center = crossCenter() else { return }
@@ -3691,7 +3691,7 @@ extension MPRController {
     }
 
     /// The centre of the cross: where the planes of the three views meet.
-    private func crossCenter() -> SIMD3<Double>? {
+    func crossCenter() -> SIMD3<Double>? {
         let planes = [mprView1, mprView2, mprView3].compactMap { self.plane(of: $0?.pix) }
         return MPRPositionSync.intersection(planes)
     }
@@ -3699,7 +3699,7 @@ extension MPRController {
     /// Moves of the cross in the key MPR window go to the 2D viewers through
     /// the patient crosshair they already follow (the 2D and orthogonal MPR
     /// crosshair tool): each moves to its slice nearest to the point.
-    fileprivate func publishSyncPosition() {
+    func publishSyncPosition() {
         guard self.isSyncOn, !followingSync, !isInitializing, !self.horos_windowWillClose,
               self.window?.isKeyWindow ?? false, let viewer = viewer2D,
               let center = self.crossCenter() else { return }
@@ -3712,7 +3712,7 @@ extension MPRController {
     /// Moves the cross to a patient point: every camera shifts by the same
     /// vector, so the planes keep their orientation. The volume of the hidden
     /// VR view is in patient millimetres times its factor.
-    private func moveCross(to target: SIMD3<Double>, halfSlice: Double) {
+    func moveCross(to target: SIMD3<Double>, halfSlice: Double, publish: Bool = false) {
         guard let center = self.crossCenter(),
               MPRPositionSync.shouldFollow(from: center, to: target, halfSlice: halfSlice),
               let factor = hiddenVRView?.factor(), factor > 0 else { return }
@@ -3736,7 +3736,7 @@ extension MPRController {
             view.restoreCamera()
             view.updateViewMPR(false)
         }
-        lastSyncCenter = self.crossCenter()
+        lastSyncCenter = publish ? nil : self.crossCenter()
         // A crosshair this MPR published earlier no longer marks its cross.
         PatientCrosshairController.shared.clear(owner: self)
     }

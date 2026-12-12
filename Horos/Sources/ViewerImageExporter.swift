@@ -189,6 +189,10 @@ enum ViewerImageFormat: Int {
             var thickness: Float = 0, location: Float = 0
             imageView?.getThickSlabThickness(&thickness, location: &location)
 
+            // The viewer's exporter keeps what an earlier image set: a
+            // picture of all the viewers, which has none of it, would carry
+            // the orientation and position of the last single image.
+            exportDCM?.clearGeometry()
             if !allViewers {
                 exportDCM?.setSliceThickness(Double(thickness))
                 exportDCM?.setSlicePosition(location)
@@ -206,6 +210,16 @@ enum ViewerImageFormat: Int {
             exportDCM?.setSigned(isSigned.boolValue)
             exportDCM?.setOffset(offset)
             exportDCM?.setModalityAsSource(SeriesExportSettings.keepsModality(format: format))
+            // The pixels in memory and the picture of the view are both
+            // mirrored and turned as the view shows them; a thick slab or a
+            // fusion holds other values than the image's, and the views of
+            // several viewers side by side lie in no plane of the source.
+            if allViewers {
+                exportDCM?.pixelTransform = .reformatted
+            } else if let imageView {
+                exportDCM?.pixelTransform = ViewSecondaryCapture.pixelTransform(of: imageView,
+                                                                                 screenCapture: request.screenCapture)
+            }
 
             f = exportDCM?.writeDCMFile(destination, withExportDCM: imageView?.dcmExportPlugin)
             if f == nil {

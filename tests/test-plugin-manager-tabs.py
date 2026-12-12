@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
-"""The Plugins Manager shows the installed plugins only.
-
-The OsiriX and Horos catalog tabs, their outlets, web views and catalog
-downloads are gone from the ten localized nibs and from the controller: both
-catalogs only listed plugins of the former API, which the app refuses after the
-download. Opening the window loads nothing from the network.
-
-Updates come from PluginManager's update check and download through the
-controller's -downloadPluginUpdate:, only for a version 1 package
-(.isixplugin): a former plugin package is never downloaded as an update. The
-download reports in a status line (a spinner and a text field) below the plugin
-list of the Installed Plugins tab, which the controller's statusControls hands
-to the download and the installation.
-
-The ten nibs keep one structure: with their localized texts set aside, they are
-the same.
-"""
+"""Both plugin tabs share a structure across localizations. Only the catalog tab triggers a fetch."""
 from pathlib import Path
 import re
 import sys
@@ -50,8 +34,8 @@ for xib in xibs:
     text = xib.read_text(encoding='utf-8')
     shapes[name] = structure(text)
     ids = [item_id for _, item_id in re.findall(r'<tabViewItem label="[^"]*" identifier="([^"]*)" id="([^"]+)"', text)]
-    if ids != ['14']:
-        failures.append(f'{name}: tabs {ids}, expected only the installed plugins (14)')
+    if ids != ['14', 'catalog-tab']:
+        failures.append(f'{name}: tabs {ids}, expected installed and available plugins')
     outlets = dict(re.findall(r'<outlet property="([^"]+)" destination="([^"]+)"', text))
     for outlet in outlets:
         if outlet.lower().startswith(('osirix', 'horosplugin')) or 'validatedInHorosBox' in outlet:
@@ -89,10 +73,10 @@ if not re.search(r'func statusControls\(forPath path: String\)[^{]*\{\s*return \
     failures.append('PluginManagerController.swift does not report downloads in the Installed Plugins status line')
 
 manager = (root / 'Horos/Sources/PluginManager.swift').read_text(encoding='utf-8')
-routes = re.findall(r'if PluginManager\.isVersion1Download\(pluginURL\) \{\s*'
-                    r'_ = pluginManagerController\??\.perform\(NSSelectorFromString\("downloadPluginUpdate:"\), with: pluginURL\)', manager)
-if len(routes) != 2:
-    failures.append(f'PluginManager.swift routes {len(routes)} of the 2 update downloads through -downloadPluginUpdate:')
+if 'PluginCatalogPane.checkUpdates()' not in manager or 'catalogPane.reload()' not in controller:
+    failures.append('Missing catalog update or tab selection action')
+if 'downloadPluginUpdate:' in manager:
+    failures.append('Updates must go through the verified catalog')
 for gone in ('downloadOsiriXPlugin:', 'setOsiriXPluginDownloadURL:', 'downloadHorosPlugin:', 'setHorosPluginDownloadURL:'):
     if gone in manager:
         failures.append(f'PluginManager.swift still sends {gone}, which the controller no longer answers')
@@ -105,5 +89,4 @@ for failure in failures:
     print('FAIL:', failure)
 if failures:
     sys.exit(1)
-print(f'PASS: {len(xibs)} Plugins Manager nibs of one structure show the installed plugins only, with the download status '
-      'line in that tab; the controller has no catalog, and version 1 plugin updates download through -downloadPluginUpdate:')
+print(f'PASS: {len(xibs)} localized plugin managers include both tabs and keep the legacy actions disconnected')

@@ -41,15 +41,15 @@ public struct ROIPatientSpacePath: Sendable, Equatable {
     /// nil unless `payload` is a version 1 path with its identifiers and two
     /// finite vertices or more, not all at one place.
     public init?(payload: Any?) {
-        guard let payload = payload as? NSDictionary, Self.integer(payload["version"]) == 1 else { return nil }
+        guard let payload = payload as? [AnyHashable: Any], Self.integer(payload["version"]) == 1 else { return nil }
         for key in ["id", "series", "frameOfReference"] {
-            guard let value = payload[key] as? NSString, value.length > 0 else { return nil }
+            guard let value = payload[key] as? String, !value.isEmpty else { return nil }
         }
-        guard let listed = payload["points"] as? NSArray, listed.count >= 2 else { return nil }
+        guard let listed = payload["points"] as? [Any], listed.count >= 2 else { return nil }
         var vertices: [Point] = []
         vertices.reserveCapacity(listed.count)
         for entry in listed {
-            guard let coordinates = entry as? NSArray, coordinates.count == 3 else { return nil }
+            guard let coordinates = entry as? [Any], coordinates.count == 3 else { return nil }
             var point = Point()
             for i in 0..<3 {
                 guard let number = coordinates[i] as? NSNumber, number.doubleValue.isFinite else { return nil }

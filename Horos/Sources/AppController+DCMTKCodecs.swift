@@ -80,11 +80,7 @@ extension AppController {
     /// which runs while the plugins load, before -initDCMTK. Registering
     /// twice is a no-op.
     @objc nonisolated static func registerDCMTKCodecs() {
-        do {
-            try IsiXDCMTKCodecs.registerCodecs()
-        } catch {
-            NSLog("---- DCMTK codecs could not be registered: %@", error.localizedDescription)
-        }
+        CodecRegistration.registerAll(logPrefix: "----")
         _ = JPEGColourPreference.observation
     }
 

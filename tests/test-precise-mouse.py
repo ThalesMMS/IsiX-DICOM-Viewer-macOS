@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Compile the production sensitivity helper and its ROI/zoom event consumers.
 
+The sensitivity is reduced for measuring, for zoom, or for both: each has its
+preference, and they share the factor. Measuring is the drag of a measurement's
+point; zoom is the 2D zoom drag, the horizontal wheel and the dolly of the 3D
+views. Each consumer is checked with the other group's preference on and its
+own off, when it must not slow down.
+
 A precise drag keeps the system cursor on the point it moves: the cursor is
 detached from the mouse, the point advances by the mouse's movement times the
 factor, and the cursor is put back on it. The ROI handlers then take that point
@@ -84,22 +90,35 @@ final class Recorder: PreciseDragCursor {
 }
 MainActor.assumeIsolated {
     let defaults = UserDefaults.standard
-    defaults.removeObject(forKey: PreciseMouse.enabledKey)
+    precondition(PreciseMouse.measuringKey == "PreciseMouseForMeasuring" && PreciseMouse.zoomKey == "PreciseMouseForZoom")
+    defaults.removeObject(forKey: PreciseMouse.measuringKey)
+    defaults.removeObject(forKey: PreciseMouse.zoomKey)
     defaults.removeObject(forKey: PreciseMouse.factorKey)
-    precondition(PreciseMouse.effectiveFactor == 1)
+    precondition(PreciseMouse.factor(for: .measuring) == 1 && PreciseMouse.factor(for: .zoom) == 1 && PreciseMouse.effectiveFactor == 1)
+    // The option that reduced both is gone: its key reduces nothing.
+    defaults.set(true, forKey: "PreciseMouseForMeasuringAndZoom")
+    precondition(PreciseMouse.factor(for: .measuring) == 1 && PreciseMouse.factor(for: .zoom) == 1)
+    defaults.removeObject(forKey: "PreciseMouseForMeasuringAndZoom")
     let anchor = NSPoint(x: -10, y: 20), point = NSPoint(x: 70, y: -60)
     precondition(PreciseMouse.point(point, from: anchor) == point)
     let view = DCMView(frame: .zero)
     let roi = TestROI()
     view.horos_curRoiList = [roi] as NSArray
     let imageEnd = view.convert(fromNSView2GL: view.eventPoint)
-    for enabled in [false, true] {
-        defaults.set(enabled, forKey: PreciseMouse.enabledKey)
+    for (measuring, zoom) in [(false, false), (true, false), (false, true), (true, true)] {
+        defaults.set(measuring, forKey: PreciseMouse.measuringKey)
+        defaults.set(zoom, forKey: PreciseMouse.zoomKey)
         for selectedFactor in [0.25, 0.5, 0.75] {
             defaults.set(selectedFactor, forKey: PreciseMouse.factorKey)
-            let factor = enabled ? selectedFactor : 1
-            precondition(PreciseMouse.appliedDelta(-80) == -80 * factor)
-            precondition(PreciseMouse.point(point, from: anchor) == NSPoint(x: -10 + 80 * factor, y: 20 - 80 * factor))
+            // Each group has the factor only while its own preference is on.
+            let measuringFactor = measuring ? selectedFactor : 1, zoomFactor = zoom ? selectedFactor : 1
+            precondition(PreciseMouse.factor(for: .measuring) == measuringFactor && PreciseMouse.factor(for: .zoom) == zoomFactor)
+            precondition(PreciseMouse.effectiveFactor == min(measuringFactor, zoomFactor))
+            precondition(PreciseMouse.appliedDelta(-80, for: .zoom) == -80 * zoomFactor)
+            precondition(PreciseMouse.appliedDelta(-80, for: .measuring) == -80 * measuringFactor)
+            // What Objective-C and the 3D interactors call is a zoom.
+            precondition(PreciseMouse.appliedDelta(-80) == -80 * zoomFactor)
+            precondition(PreciseMouse.point(point, from: anchor) == NSPoint(x: -10 + 80 * measuringFactor, y: 20 - 80 * measuringFactor))
             // The drag already scaled the point: a ROI takes it unchanged.
             for kind in [Kind.tMesure, .tROI, .tOval, .tPencil, .tOPolygon, .tPlain] {
                 roi.type = kind
@@ -108,10 +127,11 @@ MainActor.assumeIsolated {
                 precondition(roi.received == imageEnd)
             }
             view.mouseDraggedZoom(nil)
-            precondition(view.scaleValue == Float(2 + factor))
+            precondition(view.scaleValue == Float(2 + zoomFactor))
             view.scaleValue = 2
         }
     }
+    defaults.set(false, forKey: PreciseMouse.zoomKey)
     // Which drags slow down: handles, measurements being drawn, 2D points moved.
     for kind in [Kind.tMesure, .tArrow, .tROI, .tOval, .tAngle, .tPencil, .tOPolygon, .t2DPoint] {
         roi.type = kind; roi.roImode = ROI_selectedModify
@@ -147,10 +167,17 @@ MainActor.assumeIsolated {
     let top = NSScreen.screens.first?.frame.maxY ?? 0
     func display(_ x: CGFloat, _ y: CGFloat) -> String { "\(x + 100),\(top - (y + 200))" }
     let start = NSPoint(x: 10, y: 10)
-    defaults.set(true, forKey: PreciseMouse.enabledKey)
+    // Reduced for zoom alone, the drag of a point is not precise: the cursor is never touched.
+    defaults.set(false, forKey: PreciseMouse.measuringKey)
+    defaults.set(true, forKey: PreciseMouse.zoomKey)
     defaults.set(0.5, forKey: PreciseMouse.factorKey)
-    // The first movement: the point takes half of what the cursor went, and the cursor goes there.
     var at = PreciseDrag.step(in: window, location: NSPoint(x: 30, y: 50), delta: CGVector(dx: 20, dy: 40), dragged: true, anchor: start, precise: true)
+    precondition(at == NSPoint(x: 30, y: 50) && recorder.calls.isEmpty)
+    // Reduced for measuring alone, it is.
+    defaults.set(true, forKey: PreciseMouse.measuringKey)
+    defaults.set(false, forKey: PreciseMouse.zoomKey)
+    // The first movement: the point takes half of what the cursor went, and the cursor goes there.
+    at = PreciseDrag.step(in: window, location: NSPoint(x: 30, y: 50), delta: CGVector(dx: 20, dy: 40), dragged: true, anchor: start, precise: true)
     precondition(at == NSPoint(x: 20, y: 30) && recorder.calls == ["detach " + display(20, 30)])
     // Then the mouse's own movement, halved, whatever the event's location says.
     at = PreciseDrag.step(in: window, location: NSPoint(x: 20, y: 30), delta: CGVector(dx: 8, dy: -4), dragged: true, anchor: start, precise: true)
@@ -176,19 +203,22 @@ MainActor.assumeIsolated {
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     precondition(recorder.calls.last == "attach" && recorder.calls.count == 7)
     // Off, or at full speed, the cursor is never touched.
-    defaults.set(false, forKey: PreciseMouse.enabledKey)
+    defaults.set(false, forKey: PreciseMouse.measuringKey)
     at = PreciseDrag.step(in: window, location: NSPoint(x: 30, y: 50), delta: CGVector(dx: 20, dy: 40), dragged: true, anchor: start, precise: true)
     precondition(at == NSPoint(x: 30, y: 50) && recorder.calls.count == 7)
     for invalid in [0.0, -1, 1, 42, Double.infinity] {
         defaults.set(invalid, forKey: PreciseMouse.factorKey)
-        precondition(PreciseMouse.effectiveFactor == 1)
-        defaults.set(true, forKey: PreciseMouse.enabledKey)
-        precondition(PreciseMouse.effectiveFactor == 0.5)
-        defaults.set(false, forKey: PreciseMouse.enabledKey)
+        for (movement, key) in [(PreciseMouse.Movement.measuring, PreciseMouse.measuringKey), (.zoom, PreciseMouse.zoomKey)] {
+            precondition(PreciseMouse.factor(for: movement) == 1)
+            defaults.set(true, forKey: key)
+            precondition(PreciseMouse.factor(for: movement) == 0.5)
+            defaults.set(false, forKey: key)
+        }
     }
-    defaults.removeObject(forKey: PreciseMouse.enabledKey)
+    defaults.removeObject(forKey: PreciseMouse.measuringKey)
+    defaults.removeObject(forKey: PreciseMouse.zoomKey)
     defaults.removeObject(forKey: PreciseMouse.factorKey)
-    print("PASS: ROIs take the dragged point, the precise drag keeps the cursor on it and always gives the mouse back")
+    print("PASS: measuring and zoom are reduced apart; ROIs take the dragged point, the precise drag keeps the cursor on it and always gives the mouse back")
 }
 '''.replace('POINT_METHODS', point_methods).replace('ROI_METHOD', roi_method).replace('ZOOM_METHOD', zoom_method)
 # The interactor is the VTK adapter's; the view gives it the precise-mouse scale.
@@ -201,8 +231,20 @@ dolly = block(interaction, 'void HorosVRInteractor::Dolly()')
 # through the VTK adapter; the drag is Swift (VRView+Mouse.swift), and the check
 # runs its expression on a stand-in camera.
 mouse = (root / 'Horos/Sources/VRView+Mouse.swift').read_text()
-endoscopy = re.search(r'vtk\.cameraDolly\((1\.0 \+ PreciseMouse\.appliedDelta\(-Double\(theEvent\.deltaY\)\) / 1200\.0)\)', mouse).group(1)
-wheel = re.search(r'deltaX = Float\(PreciseMouse\.appliedDelta\(Double\(deltaX\)\)\)\s*self\.scaleValue = sScaleValue \+ deltaX \* self\.horos_scaleValue / 10\n', scrolling).group()
+endoscopy = re.search(r'vtk\.cameraDolly\((1\.0 \+ PreciseMouse\.appliedDelta\(-Double\(theEvent\.deltaY\), for: \.zoom\) / 1200\.0)\)', mouse).group(1)
+wheel = re.search(r'deltaX = Float\(PreciseMouse\.appliedDelta\(Double\(deltaX\), for: \.zoom\)\)\s*self\.scaleValue = sScaleValue \+ deltaX \* self\.horos_scaleValue / 10\n', scrolling).group()
+# The zoom drags of the 2D viewer and of the CPR's transverse view ask for the zoom's factor.
+zoom_drag = 'self.viewport.zoomDragScale(delta: PreciseMouse.appliedDelta(Double(current.y - self.horos_start.y), for: .zoom),'
+assert zoom_drag in zoom_method, 'the 2D zoom drag does not take the zoom factor'
+assert zoom_drag in (root / 'Horos/Sources/CPRTransverseView.swift').read_text(), 'the CPR zoom drag does not take the zoom factor'
+# No consumer is left on a factor that does not say which movement it scales.
+for consumer in ['DCMView+MouseDragging.swift', 'DCMView+Scrolling.swift', 'CPRTransverseView.swift', 'VRView+Mouse.swift', 'VRView.swift', 'SceneView.swift']:
+    text = (root / 'Horos/Sources' / consumer).read_text()
+    calls = [line for line in text.split('\n') if 'PreciseMouse.appliedDelta(' in line]
+    assert calls and all('for: .zoom)' in line for line in calls) and 'effectiveFactor' not in text, \
+        f'{consumer} scales a movement without saying which'
+assert "PreciseMouse.factor(for: .measuring)" in block((root / 'Horos/Sources/PreciseMouse.swift').read_text(), '    static func step('), \
+    'the precise drag does not take the measuring factor'
 # The drag reads its point once, from the session, and every handler after it the same.
 mouse_dragged = block(dragging, '    @objc(mouseDragged:)')
 assert 'PreciseDrag.location(of: event, in: self.window' in mouse_dragged
@@ -214,13 +256,13 @@ assert 'PreciseMouse' not in block(interaction, 'void HorosVRInteractor::Dolly(d
 assert 'DeltaTransform' not in block(interaction, 'void HorosVRInteractor::Dolly(double factor)')
 # The VR view (VRView.swift) hands its interactor the precise-mouse scaling as
 # a closure; the harness's transform is the closure's expression in Objective-C.
-assert 'horos_vtk.setInteractorDeltaTransform { PreciseMouse.appliedDelta($0) }' in vr and \
+assert 'horos_vtk.setInteractorDeltaTransform { PreciseMouse.appliedDelta($0, for: .zoom) }' in vr and \
     'o->horosInteractor->SetDeltaTransform(o->deltaTransform);' in \
     (root / 'Horos/Sources/Adapters/VTK/IsiXVTKVolumeView.mm').read_text(), 'the VR view does not scale its dolly'
 delta = 'static double HorosPreciseMouseDelta(double delta) { return [HorosPreciseMouse appliedDelta: delta]; }'
 # The surface views' scene (HorosSceneView, Swift) hands the same scaling to
 # its interactor through the VTK adapter.
-assert 'scene.setDeltaTransform { delta in PreciseMouse.appliedDelta(delta) }' in \
+assert 'scene.setDeltaTransform { delta in PreciseMouse.appliedDelta(delta, for: .zoom) }' in \
     (root / 'Horos/Sources/SceneView.swift').read_text(), 'the surface view does not scale its dolly'
 assert '_interactor->SetDeltaTransform(transform);' in \
     (root / 'Horos/Sources/Adapters/VTK/IsiXVTKScene.mm').read_text(), 'the scene adapter drops the dolly scaling'
@@ -250,16 +292,19 @@ struct Camera { double result = 0; void Dolly(double value) { result = value; } 
 @end
 int main() { @autoreleasepool {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    for (int enabled = 0; enabled < 2; enabled++) {
-        [defaults setBool:enabled forKey:@"PreciseMouseForMeasuringAndZoom"];
+    // The dolly is a zoom: the measuring preference alone leaves it as it is.
+    for (int measuring = 0; measuring < 2; measuring++) for (int zoom = 0; zoom < 2; zoom++) {
+        [defaults setBool:measuring forKey:@"PreciseMouseForMeasuring"];
+        [defaults setBool:zoom forKey:@"PreciseMouseForZoom"];
         for (double selected : {0.25, 0.5, 0.75}) {
             [defaults setDouble:selected forKey:@"PreciseMouseFactor"];
-            double factor = enabled ? selected : 1;
+            double factor = zoom ? selected : 1;
             HorosVRInteractor interactor; interactor.Dolly();
             assert(fabs(interactor.result - pow(1.1, 10*80*factor/256)) < 1e-12);
         }
     }
-    [defaults removeObjectForKey:@"PreciseMouseForMeasuringAndZoom"];
+    [defaults removeObjectForKey:@"PreciseMouseForMeasuring"];
+    [defaults removeObjectForKey:@"PreciseMouseForZoom"];
     [defaults removeObjectForKey:@"PreciseMouseFactor"];
     NSLog(@"PASS: actual VR/MPR Dolly consumers");
 } }
@@ -279,11 +324,12 @@ final class Wheel {
     }
 }
 let defaults = UserDefaults.standard
-for enabled in [false, true] {
-    defaults.set(enabled, forKey: "PreciseMouseForMeasuringAndZoom")
+for (measuring, zoom) in [(false, false), (true, false), (false, true), (true, true)] {
+    defaults.set(measuring, forKey: "PreciseMouseForMeasuring")
+    defaults.set(zoom, forKey: "PreciseMouseForZoom")
     for selected in [0.25, 0.5, 0.75] {
         defaults.set(selected, forKey: "PreciseMouseFactor")
-        let factor = enabled ? selected : 1
+        let factor = zoom ? selected : 1
         let wheel = Wheel()
         wheel.apply()
         precondition(abs(Double(wheel.scaleValue) - (2 + 0.4 * factor)) < 1e-6)
@@ -293,9 +339,10 @@ for enabled in [false, true] {
         precondition(abs(camera.result - (1 + 80 * factor / 1200)) < 1e-12)
     }
 }
-defaults.removeObject(forKey: "PreciseMouseForMeasuringAndZoom")
+defaults.removeObject(forKey: "PreciseMouseForMeasuring")
+defaults.removeObject(forKey: "PreciseMouseForZoom")
 defaults.removeObject(forKey: "PreciseMouseFactor")
-print("PASS: the horizontal-wheel zoom and the endoscopy's dolly consume the precise factor")
+print("PASS: the horizontal-wheel zoom and the endoscopy's dolly consume the zoom factor, and not the measuring one")
 '''.replace('WHEEL', wheel).replace('ENDOSCOPY', endoscopy)
 with tempfile.TemporaryDirectory(prefix='horos-precise-mouse-') as directory:
     tmp = Path(directory)

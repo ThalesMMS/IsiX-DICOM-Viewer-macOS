@@ -497,6 +497,8 @@ final class MasksOnlyViewer: IsiXViewerBackend {
 
 @MainActor
 class FakeHost: IsiXHostBackend {
+    var mpr: [any IsiXMPRBackend] = []
+    func mprWindows() -> [any IsiXMPRBackend] { mpr }
     var viewers: [FakeViewer] = []
     /// Set for a host whose viewers predate the calls for many ROIs.
     var formerViewers = false
@@ -699,9 +701,61 @@ func load(_ url: URL, entry: String? = nil, host: FakeHost, capabilities: Set<Is
 }
 
 @MainActor
+private final class FakeMPR: IsiXMPRBackend {
+    let id = UUID()
+    let viewer = FakeViewer()
+    var closed = false
+    var calls = [String]()
+    var plane: IsiXMPRPlane {
+        IsiXMPRPlane(index: 0, geometry: viewer.geometry(0), slabThickness: 2, projection: .mean,
+                     isInteractive: true, measurements: [])
+    }
+    func snapshot() throws -> IsiXMPRSnapshot {
+        guard !closed else { throw IsiXPluginError.viewerClosed }
+        return IsiXMPRSnapshot(kind: .oblique, source: viewer.viewerID, phase: 0, planes: [plane], cross: nil)
+    }
+    func redraw(_ index: Int) { calls.append("redraw") }
+    func moveCross(to point: IsiXVector3) throws { calls.append("move") }
+    func align(_ plane: Int, through points: [IsiXVector3]) throws { calls.append("align") }
+}
+
+@MainActor
+private func exerciseMPR(_ url: URL) -> [String] {
+    let permissions: [Set<IsiXCapability>] = [[.viewerRead], [.viewerMPR], [.viewerRead, .viewerMPR],
+                                               [.viewerRead, .viewerMPR, .viewerMPRDrive]]
+    return permissions.map { capabilities in
+        let host = FakeHost(), window = FakeMPR()
+        host.mpr = [window]
+        var info = [String: Any]()
+        guard let runtime = load(url, entry: "ProbePlugins.MPRPlugin", host: host, capabilities: capabilities, output: &info)
+        else { return "load failed" }
+        guard runtime.usesMPR else { return info["activationError"] == nil ? "unexpected activation" : "refused" }
+        runtime.deliverMPR(.opened(window.id))
+        runtime.deliverMPR(.planesChanged(window.id))
+        let input = IsiXMPRInput(windowID: window.id, plane: window.plane, kind: .mouseDown,
+                                 location: .init(x: 0, y: 0), modifierFlags: [])
+        guard runtime.handleMPRInput(input), runtime.inputKinds.isEmpty else { return "input" }
+        let canvas = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        runtime.drawMPR(UUID(), plane: window.plane, in: canvas)
+        runtime.drawMPR(window.id, plane: window.plane, in: canvas)
+        window.closed = true
+        runtime.deliverMPR(.willClose(window.id))
+        runtime.drawMPR(window.id, plane: window.plane, in: canvas)
+        let trace = describe(runtime.instance) + "|" + window.calls.joined(separator: ",")
+        runtime.deactivate()
+        guard !runtime.handleMPRInput(input), runtime.observationCount == 0 else { return "leak" }
+        return trace
+    }
+}
+
+@MainActor
 func run() -> [String: Any] {
     let arguments = CommandLine.arguments.dropFirst().map { URL(fileURLWithPath: $0) }
     var result: [String: Any] = ["hostArchitecture": MachOImage.hostArchitecture]
+
+    result["mpr"] = exerciseMPR(arguments[1])
+    if CommandLine.arguments[1] == "--mpr" { return result }
 
     // The example: commands, viewer, pixels, geometry, ROIs, commit, events, closing, deactivation.
     let host = FakeHost()

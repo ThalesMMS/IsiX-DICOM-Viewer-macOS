@@ -121,7 +121,6 @@ private typealias CrossLines = ((Float, Float, Float), (Float, Float, Float))
 @objc(CPRMPRDCMView)
 public final class CPRMPRDCMView: DCMView {
     // MARK: - The former instance variables
-
     /// delegate: weak, the CPRController, gone when the window closes.
     private weak var _delegate: CPRViewDelegate?
     private var viewID: Int32 = 0
@@ -149,10 +148,8 @@ public final class CPRMPRDCMView: DCMView {
     /// _ROIManager: made once, released with the view.
     private var _ROIManager: OSIROIManager? = nil
     private var _dontUseAutoLOD = false
-
     private var crossLinesA: CrossLines = ((0, 0, 0), (0, 0, 0))
     private var crossLinesB: CrossLines = ((0, 0, 0), (0, 0, 0))
-
     private var _viewExport: Int32 = 0
     private var _fromIntervalExport: Float = 0
     private var _toIntervalExport: Float = 0
@@ -989,7 +986,7 @@ public final class CPRMPRDCMView: DCMView {
                 sc[0] = Float(Double(sc[0]) / (pixA?.pixelSpacingX ?? 0))
                 sc[1] = Float(Double(sc[1]) / (pixA?.pixelSpacingY ?? 0))
                 pixA?.convertX(sc[0], pixY: sc[1], toDICOMCoords: &location, pixelCenter: true)
-                _pix?.convertDICOMCoords(&location, toSliceCoords: &sc, pixelCenter: true)
+                _pix?.convertDICOMCoords(&location, toSliceCoords: &sc, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre)
 
                 roiPointSize(Float(10 * backingScaleFactor))
                 roiBegin(GL_POINTS)
@@ -1007,7 +1004,7 @@ public final class CPRMPRDCMView: DCMView {
                 sc[0] = Float(Double(sc[0]) / (pixB?.pixelSpacingX ?? 0))
                 sc[1] = Float(Double(sc[1]) / (pixB?.pixelSpacingY ?? 0))
                 pixB?.convertX(sc[0], pixY: sc[1], toDICOMCoords: &location, pixelCenter: true)
-                _pix?.convertDICOMCoords(&location, toSliceCoords: &sc, pixelCenter: true)
+                _pix?.convertDICOMCoords(&location, toSliceCoords: &sc, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre)
 
                 roiPointSize(Float(10 * backingScaleFactor))
                 roiBegin(GL_POINTS)
@@ -1025,7 +1022,7 @@ public final class CPRMPRDCMView: DCMView {
                 var sc = [Float](repeating: 0, count: 3)
                 var dc: [Float] = [pt?.x ?? 0, pt?.y ?? 0, pt?.z ?? 0]
 
-                _pix?.convertDICOMCoords(&dc, toSliceCoords: &sc, pixelCenter: true)
+                _pix?.convertDICOMCoords(&dc, toSliceCoords: &sc, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre)
 
                 roiPointSize(Float(10 * backingScaleFactor))
                 roiBegin(GL_POINTS)
@@ -1320,7 +1317,7 @@ public final class CPRMPRDCMView: DCMView {
                         if Double(distance) < (_pix?.sliceThickness ?? 0) {
                             var sc = [Float](repeating: 0, count: 3)
 
-                            _pix?.convertDICOMCoords(&location, toSliceCoords: &sc, pixelCenter: true)
+                            _pix?.convertDICOMCoords(&location, toSliceCoords: &sc, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre)
 
                             sc[0] = Float(Double(sc[0]) / (_pix?.pixelSpacingX ?? 0))
                             sc[1] = Float(Double(sc[1]) / (_pix?.pixelSpacingY ?? 0))
@@ -1355,35 +1352,8 @@ public final class CPRMPRDCMView: DCMView {
 
     @objc(add2DPoint:)
     private dynamic func add2DPoint(_ r: UnsafeMutablePointer<Float>) {
-        let viewer2D = windowControllerIvar?.viewer()
-
-        if let viewer2D = viewer2D {
-            let p = (viewer2D.pixList() as NSArray?)?.object(at: 0) as? DCMPix
-
-            var sc = [Float](repeating: 0, count: 3)
-
-            p?.convertDICOMCoords(r, toSliceCoords: &sc, pixelCenter: true)
-
-            sc[0] = Float(Double(sc[0]) / (p?.pixelSpacingX ?? 0))
-            sc[1] = Float(Double(sc[1]) / (p?.pixelSpacingY ?? 0))
-            sc[2] = Float(Double(sc[2]) / (p?.sliceInterval ?? 0))
-
-            sc[2] = Float(round(Double(sc[2])))
-
-            if sc[2] >= 0 && sc[2] < Float((viewer2D.pixList() as NSArray?)?.count ?? 0) {
-                // Create the new 2D Point ROI
-                let new2DPointROI: ROI = ROI(type: .t2DPoint, Float(p?.pixelSpacingX ?? 0), Float(p?.pixelSpacingY ?? 0),
-                                             DCMPix.originCorrected(accordingToOrientation: p))
-
-                new2DPointROI.rect = NSMakeRect(CGFloat(sc[0]), CGFloat(sc[1]), 0, 0)
-
-                viewer2D.imageView()?.roiSet(new2DPointROI)
-                ((viewer2D.roiList() as NSArray?)?.object(at: Int(sc[2])) as? NSMutableArray)?.add(new2DPointROI)
-
-                // notify the change
-                NotificationCenter.default.post(name: NSNotification.Name.OsirixROIChange, object: new2DPointROI, userInfo: nil)
-            }
-        }
+        guard let viewer2D = windowControllerIvar?.viewer() else { return }
+        MPRSourcePoint.add(at: r, to: viewer2D, phase: Int(windowControllerIvar?.curMovieIndex ?? 0))
     }
 
     public override dynamic func roiChange(_ note: Notification!) {
@@ -1403,7 +1373,7 @@ public final class CPRMPRDCMView: DCMView {
         let r = note?.object as? ROI
 
         if r?.type == .t2DPoint, let parent = r?.parent {
-            windowControllerIvar?.viewer()?.delete(parent)
+            windowControllerIvar?.viewer().map { MPRSourcePoint.remove(parent, from: $0, phase: Int(windowControllerIvar?.curMovieIndex ?? 0)) }
             r?.parent = nil
         }
 
@@ -1658,6 +1628,7 @@ public final class CPRMPRDCMView: DCMView {
     }
 
     public override dynamic func mouseDown(with theEvent: NSEvent) {
+        if IsiXPluginHost.shared.mpr.take(theEvent, in: self) { return }
         var relativePositionOnCurve: CGFloat
         var distanceToCurve: CGFloat = 0
 
@@ -1802,7 +1773,7 @@ public final class CPRMPRDCMView: DCMView {
                             if r.type == .t2DPoint, let parent = r.parent {
                                 mode = Int32(truncatingIfNeeded: r.roImode)
                                 if mode == ROI_selected || mode == ROI_selectedModify || mode == ROI_drawing {
-                                    windowControllerIvar?.viewer()?.delete(parent)
+                                    windowControllerIvar?.viewer().map { MPRSourcePoint.remove(parent, from: $0, phase: Int(windowControllerIvar?.curMovieIndex ?? 0)) }
                                     r.parent = nil
                                 }
                             }
@@ -1900,6 +1871,7 @@ public final class CPRMPRDCMView: DCMView {
     }
 
     public override dynamic func mouseUp(with theEvent: NSEvent) {
+        if IsiXPluginHost.shared.mpr.take(theEvent, in: self) { return }
         var relativePositionOnCurve: CGFloat
         var distanceToCurve: CGFloat = 0
         let viewPoint = self.convert(theEvent.locationInWindow, from: nil)
@@ -1949,7 +1921,7 @@ public final class CPRMPRDCMView: DCMView {
                 for case let r as ROI in self.curRoiList ?? NSMutableArray() {
                     if r.type == .t2DPoint && r.parent == nil {
                         var location = [Float](repeating: 0, count: 3)
-                        _pix?.convertX(Float(r.rect.origin.x), pixY: Float(r.rect.origin.y), toDICOMCoords: &location, pixelCenter: true)
+                        _pix?.convertX(Float(r.rect.origin.x), pixY: Float(r.rect.origin.y), toDICOMCoords: &location, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre)
                         self.add2DPoint(&location)
                     }
                 }
@@ -2052,6 +2024,7 @@ public final class CPRMPRDCMView: DCMView {
     }
 
     public override dynamic func mouseDragged(with theEvent: NSEvent) {
+        if IsiXPluginHost.shared.mpr.take(theEvent, in: self) { return }
         self.restoreCamera()
 
         if _rotateLines {
@@ -2143,7 +2116,7 @@ public final class CPRMPRDCMView: DCMView {
     public dynamic func updateMousePosition(_ theEvent: NSEvent!) {
         var location = [Float](repeating: 0, count: 3)
 
-        _pix?.convertX(self.mouseXPos, pixY: self.mouseYPos, toDICOMCoords: &location, pixelCenter: true)
+        _pix?.convertX(self.mouseXPos, pixY: self.mouseYPos, toDICOMCoords: &location, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre)
 
         let pt = Point3D.point(withX: location[0], y: location[1], z: location[2])
         windowControllerIvar?.mousePosition = pt

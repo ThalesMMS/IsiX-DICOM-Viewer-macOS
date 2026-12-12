@@ -172,6 +172,11 @@ extension VRView {
     dynamic func getRawPixels(_ width: UnsafeMutablePointer<Int>!, _ height: UnsafeMutablePointer<Int>!, _ spp: UnsafeMutablePointer<Int>!,
                               _ bpp: UnsafeMutablePointer<Int>!, _ screenCapture: Bool, _ force8bits: Bool,
                               offset: UnsafeMutablePointer<Int32>!, isSigned: UnsafeMutablePointer<ObjCBool>!) -> UnsafeMutablePointer<UInt8>! {
+        if force8bits, let cinematic {
+            cinematic.capturing = true
+            defer { cinematic.capturing = false }
+            guard horosRenderFrame() else { return nil }
+        }
         var buf: UnsafeMutablePointer<UInt8>? = nil
 
         let drawLock = VRView.horos_drawLock

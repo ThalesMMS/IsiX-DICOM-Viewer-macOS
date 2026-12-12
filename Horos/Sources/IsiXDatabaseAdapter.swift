@@ -479,6 +479,10 @@ extension IsiXPluginHost: IsiXDatabaseBackend {
                 exporter.setSlicePosition(Float(geometry.sliceLocation))
             }
             let path = folder.appendingPathComponent(String(format: "image-%04d.dcm", index + 1)).path
+            // What the plugin computed is never the image whose file gives the
+            // patient and the study, even on that image's matrix and
+            // orientation: each write says so, and leaves that image's
+            // overlays, shutter and collimator out.
             let written: String?
             switch image {
             case .rgba8(let buffer):
@@ -488,6 +492,7 @@ extension IsiXPluginHost: IsiXDatabaseBackend {
                     _ = exporter.setPixelData(UnsafeMutablePointer(mutating: base), samplesPerPixel: 4, bitsPerSample: 8,
                                               width: buffer.width, height: buffer.height)
                     exporter.setSlope(1)
+                    exporter.writeNextAsDerivedValues()
                     return exporter.writeDCMFile(path)
                 }
             case .float32(let buffer):
@@ -500,6 +505,7 @@ extension IsiXPluginHost: IsiXDatabaseBackend {
                     // Setting the pixels makes them unsigned with an offset of -1024: signed, intercept 0, after it.
                     exporter.setSigned(true)
                     exporter.setSlope(Float(encoded.slope))
+                    exporter.writeNextAsDerivedValues()
                     return exporter.writeDCMFile(path)
                 }
             @unknown default:

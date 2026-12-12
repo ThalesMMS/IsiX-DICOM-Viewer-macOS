@@ -56,6 +56,8 @@ public struct IsiXCapability: RawRepresentable, Hashable, Sendable, CustomString
 
     /// Viewers, their series, images, geometry and pixels, and their events.
     public static let viewerRead = IsiXCapability(rawValue: "viewer.read")
+    public static let viewerMPR = IsiXCapability(rawValue: "viewer.mpr")
+    public static let viewerMPRDrive = IsiXCapability(rawValue: "viewer.mpr.drive")
     /// Committing pixels, changing the window level of a viewer and opening
     /// a series the plugin computed in a new viewer.
     public static let viewerWrite = IsiXCapability(rawValue: "viewer.write")

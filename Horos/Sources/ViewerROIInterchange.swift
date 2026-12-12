@@ -9,7 +9,18 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXROI
 import UniformTypeIdentifiers
+
+/// What placing a ROI on an image needs to know of it besides its spacing and
+/// origin: whether it has a position in the patient. DCMPix conforms in
+/// DCMView+ROIEditing.swift, whose paste places ROIs the same way. The
+/// interchange reads it through this protocol, not as a member of DCMPix,
+/// because this file is also compiled alone, against a stand-in DCMPix that
+/// does not declare it.
+protocol ROIPlacementImage: AnyObject {
+    var isOriginDefined: Bool { get }
+}
 
 /// The ROI interchange of a 2D viewer: its ROIs as the records of the JSON
 /// document (ROIInterchange, written as IsiXROI's ROIInterchangeDocument) and
@@ -89,8 +100,28 @@ import UniformTypeIdentifiers
         return (payload, points)
     }
 
+    /// The points a ROI keeps in the patient rather than on an image: the two
+    /// endpoints of a Length between slices, the vertices of a path through
+    /// the volume, three coordinates each. Nil for any other ROI, and for
+    /// one of these without valid points. What such a ROI has for points on
+    /// an image is only what that image last showed of them.
+    static func patientVertices(of roi: ROI) -> [[Double]]? {
+        let vertices: [[Double]]?
+        if let path = roi as? VolumePathROI {
+            vertices = path.volumeLength.flatMap { ROIInterchangeDocument.VolumePath.from(payload: $0) }?.points
+        } else if let length = roi as? HorosVolumeLengthROI, let payload = length.volumeLength,
+                  HorosVolumeLengthROI.validPayload(payload) {
+            vertices = volumeLengthEndpoints(payload)?.points
+        } else {
+            return nil
+        }
+        guard let vertices, !vertices.isEmpty, vertices.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }) else { return nil }
+        return vertices
+    }
+
     /// The record of `roi` on the image `pix`: nil for a layer, a Length
-    /// without valid patient endpoints or a brush without a mask.
+    /// without valid patient endpoints, a path through the volume without
+    /// valid vertices or a brush without a mask.
     static func record(for roi: ROI, pix: DCMPix) -> ROIInterchangeROI? {
         if roi.type == .tLayerROI {
             return nil // Layers carry an image, not a geometry; not part of the format.
@@ -121,13 +152,24 @@ import UniformTypeIdentifiers
 
         record.points = points
         record.patientPoints = patientPoints
-        if roi is VolumePathROI {
-            // The format has no record for a path through the volume, and its
-            // points on one image are not the path.
-            NSLog("ROI interchange: path \"%@\" is a path through the volume, which the format does not hold; not exported", (roi.name ?? "") as NSString)
-            return nil
-        }
-        if let physical = roi as? HorosVolumeLengthROI {
+        if let path = roi as? VolumePathROI {
+            // The path is its vertices in the patient. The points of one
+            // image are what that image last showed of it: the record gives
+            // instead where each vertex projects on this image, a preview.
+            guard let payload = path.volumeLength, let physical = ROIInterchangeDocument.VolumePath.from(payload: payload) else {
+                NSLog("ROI interchange: path \"%@\" has no valid patient vertices; not exported", (roi.name ?? "") as NSString)
+                return nil
+            }
+            record.volumePath = physical.payload
+            record.patientPoints = physical.points
+            record.points = physical.points.map { vertex in
+                var depth = 0.0
+                let shown = HorosVolumeLengthROI.projectPoint(vertex.map { NSNumber(value: $0) }, pix: pix, depth: &depth)
+                // An image without a usable plane has no preview to give; the
+                // file must still be written, and JSON has no infinity.
+                return NSValue(point: shown.x.isFinite && shown.y.isFinite ? shown : .zero)
+            }
+        } else if let physical = roi as? HorosVolumeLengthROI {
             // A Length without its patient endpoints has nothing to export: the
             // pixel pair is only a preview of them.
             guard let payload = physical.volumeLength, HorosVolumeLengthROI.validPayload(payload),
@@ -154,7 +196,8 @@ import UniformTypeIdentifiers
         record.green = Double(color.green) / 65535.0
         record.blue = Double(color.blue) / 65535.0
 
-        record.isSpline = roi.isSpline
+        // A path's smoothing is in its record, not in the ROI's spline.
+        record.isSpline = roi.isSpline && record.volumePath == nil
         record.groupID = roi.groupID
 
         if roi.type == .tPlain {
@@ -231,8 +274,21 @@ import UniformTypeIdentifiers
                     var converted: [ROIInterchangeROI] = []
 
                     for roi in rois.rois(at: x) {
-                        if roi is HorosVolumeLengthROI && x != Int(roi.originalIndexForAlias) { continue }
-                        if let r = viewer.interchangeROI(for: roi, pix: pix) { converted.append(r) }
+                        // What the format cannot hold is left out and said,
+                        // so that the export keeps the rest and warns.
+                        guard takesRecord(roi, image: x) else {
+                            if let reason = leftOut(roi, image: x, timePoint: y) { series.skippedROIs.append(reason) }
+                            continue
+                        }
+                        if let r = viewer.interchangeROI(for: roi, pix: pix) {
+                            if belongsElsewhere(r, in: series, timePoint: y) {
+                                series.skippedROIs.append("\(describe(roi, image: x, timePoint: y)) was measured on another series than the file's and was left out.")
+                            } else {
+                                converted.append(r)
+                            }
+                        } else {
+                            series.skippedROIs.append("\(describe(roi, image: x, timePoint: y)) has an incomplete geometry and was left out.")
+                        }
                     }
 
                     record.rois = converted
@@ -246,15 +302,70 @@ import UniformTypeIdentifiers
         return series
     }
 
+    /// "ROI "name" on image n", with its time point in a 4D series.
+    private static func describe(_ roi: ROI, image x: Int, timePoint y: Int) -> String {
+        "ROI \"\(roi.name ?? "")\" on image \(x + 1)" + (y > 0 ? " of time point \(y + 1)" : "")
+    }
+
+    /// Whether `roi`, listed on image `x`, takes a record there: a ROI
+    /// through the volume only on its anchor image, and only the kinds the
+    /// format holds. The guided copy between series finds the ROI of a
+    /// record by its position among these.
+    static func takesRecord(_ roi: ROI, image x: Int) -> Bool {
+        if roi is HorosVolumeLengthROI && x != Int(roi.originalIndexForAlias) { return false }
+        return leftOut(roi, image: x, timePoint: 0) == nil
+    }
+
+    /// Whether the record of a ROI measured in the patient names another
+    /// series, Frame of Reference or time point than the document's, as in a
+    /// 4D viewer made of several series: the file holds one series, and its
+    /// reader refuses the whole file for such a record.
+    private static func belongsElsewhere(_ record: ROIInterchangeROI, in series: ROIInterchangeSeries, timePoint y: Int) -> Bool {
+        guard let payload = record.volumePath ?? record.volumeLength else { return false }
+        let timePoint = (payload["temporalIndex"] as? NSNumber)?.intValue
+        return payload["series"] as? String != series.seriesInstanceUID
+            || payload["frameOfReference"] as? String != series.frameOfReferenceUID
+            || (timePoint != nil && timePoint != y)
+    }
+
+    /// How many reasons an alert writes out before counting the rest, so
+    /// that it fits the screen.
+    static let reasonsListed = ROIAssociationPlan.problemsListed
+
+    /// `reasons` one per line, the first `reasonsListed`, then how many more.
+    static func listed(_ reasons: [String]) -> String {
+        var lines = Array(reasons.prefix(reasonsListed))
+        if reasons.count > reasonsListed { lines.append("… and \(reasons.count - reasonsListed) more.") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Why the format cannot hold `roi` at all, nil when it can: a layer is
+    /// an image, and some kinds of ROI have no record.
+    private static func leftOut(_ roi: ROI, image x: Int, timePoint y: Int) -> String? {
+        if roi.type == .tLayerROI {
+            return "\(describe(roi, image: x, timePoint: y)) is a layer, an image the format does not hold, and was left out."
+        }
+        if ROIInterchangeType(rawValue: Int(roi.type.rawValue)) == nil {
+            return "\(describe(roi, image: x, timePoint: y)) is a kind of ROI the format does not hold (code \(roi.type.rawValue)) and was left out."
+        }
+        return nil
+    }
+
     // MARK: - Conversion from interchange records
 
-    /// The ROI of `record` on the image `pix`; nil for an invalid Length, a
-    /// brush whose mask is not its size, or an unknown type.
+    /// The ROI of `record` on the image `pix`; nil for an invalid Length or
+    /// path, a brush whose mask is not its size, or an unknown type.
     static func roi(from record: ROIInterchangeROI, pix: DCMPix) -> ROI? {
         let origin = DCMPix.originCorrected(accordingToOrientation: pix)
         var roi: ROI? = nil
 
-        if let volumeLength = record.volumeLength {
+        if let payload = record.volumePath {
+            guard ROIInterchangeDocument.VolumePath.from(payload: payload) != nil,
+                  let path = VolumePathROI(type: .tOPolygon, Float(pix.pixelSpacingX), Float(pix.pixelSpacingY), origin) else { return nil }
+            path.volumeLength = payload
+            path.name = record.name
+            roi = path
+        } else if let volumeLength = record.volumeLength {
             if !HorosVolumeLengthROI.validPayload(volumeLength) { return nil }
             let physical = HorosVolumeLengthROI(type: .tMesure, Float(pix.pixelSpacingX), Float(pix.pixelSpacingY), origin)
             physical?.volumeLength = volumeLength
@@ -312,7 +423,8 @@ import UniformTypeIdentifiers
         color.blue = UInt16(unit(record.blue) * 65535.0)
         roi.rgbcolor = color
 
-        roi.isSpline = record.isSpline
+        // A path's smoothing is in its payload.
+        roi.isSpline = record.isSpline && !(roi is VolumePathROI)
         roi.groupID = record.groupID
         roi.pix = pix
 
@@ -324,15 +436,26 @@ import UniformTypeIdentifiers
 
     // MARK: - Export
 
-    /// Writes every ROI of the series (all temporal positions) to `url`.
-    static func export(_ viewer: ViewerController, to url: URL) throws {
+    /// Writes every ROI of the series (all temporal positions) to `url`, and
+    /// answers why the ROIs the format cannot hold were left out.
+    @discardableResult
+    static func export(_ viewer: ViewerController, to url: URL) throws -> [String] {
         let series = viewer.interchangeSeries(includingROIs: true)
         let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? NSObject) ?? ("" as NSString)
         let generator = NSString(format: "IsiX DICOM Viewer %@", version) as String
 
-        let data = try ROIInterchange.encode(series, generator: generator)
+        let data: Data
+        do {
+            data = try ROIInterchange.encode(series, generator: generator)
+        } catch let error as ROIInterchangeError where error.code == .noROIs && !series.skippedROIs.isEmpty {
+            throw ROIInterchangeError(code: .noROIs, reason: "None of the ROIs of this series can be exported.\n" + listed(series.skippedROIs))
+        }
 
         try data.write(to: url, options: .atomic)
+        for reason in series.skippedROIs {
+            NSLog("ROI interchange: %@", reason)
+        }
+        return series.skippedROIs
     }
 
     /// Asks for a destination and writes every ROI of the series.
@@ -352,7 +475,15 @@ import UniformTypeIdentifiers
             }
 
             do {
-                try viewer.exportROIInterchange(to: url)
+                let leftOut = try export(viewer, to: url)
+                if !leftOut.isEmpty {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = NSLocalizedString("ROIs Export Warning", comment: "")
+                    alert.informativeText = String(format: NSLocalizedString("%@ was exported, but some ROIs were left out.\n\n%@", comment: ""),
+                                                   url.lastPathComponent, listed(leftOut))
+                    alert.runModal()
+                }
             } catch {
                 let alert = NSAlert()
                 alert.alertStyle = .critical
@@ -496,8 +627,94 @@ import UniformTypeIdentifiers
         return Target(pix: pix, lists: lists, index: x)
     }
 
+    /// Whether `pix` has a position in the patient: an Image Position
+    /// (Patient), or the position of a reconstructed plane. A projection
+    /// radiograph (CR, DX, MG, XA) has none. An image that does not say is
+    /// taken as placed, and the ROI keeps its millimetres there. The image's
+    /// attributes must be loaded, as reading its spacing does.
+    private static func hasPatientPosition(_ pix: DCMPix) -> Bool {
+        (pix as AnyObject as? ROIPlacementImage)?.isOriginDefined ?? true
+    }
+
+    /// Puts a ROI saved on another image, or copied from one, on `pix`, and
+    /// answers whether it stayed on the pixels it was on.
+    ///
+    /// An image with a position in the patient takes it by
+    /// `setOriginAndSpacing`: the ROI keeps its size and place in millimetres
+    /// from the image origin, its points scaled by the ratio of the two
+    /// spacings. An image without one has only its detector: the
+    /// millimetres from its corner come from a spacing that a calibration or a
+    /// magnification factor changes, and scaling by them would slide the ROI
+    /// off what it was drawn on: from 0.124 to 0.125 mm, by 3.4 mm at the far
+    /// edge of a 43 cm plate. There the ROI stays on its pixels and takes the
+    /// image's spacing and origin as they are, as a reprojected ROI does.
+    @discardableResult
+    static func place(_ roi: ROI, on pix: DCMPix) -> Bool {
+        // The spacing is read first: it loads the attributes the position is part of.
+        let spacingX = pix.pixelSpacingX, spacingY = pix.pixelSpacingY
+        let origin = DCMPix.originCorrected(accordingToOrientation: pix)
+        if spacingX == 0 || spacingY == 0 || hasPatientPosition(pix) {
+            roi.setOriginAndSpacing(Float(spacingX), Float(spacingY), origin)
+            return false
+        }
+        roi.imageOrigin = origin
+        roi.pixelSpacingX = spacingX
+        roi.pixelSpacingY = spacingY
+        return true
+    }
+
+    /// Places a ROI that no association plan has seen, loaded from a .roi file
+    /// onto the displayed image or pasted, by `place(_:on:)`, and appends to
+    /// `changes` what the warning after the load or the paste says
+    /// (`presentSpacingWarning`) when the ROI was saved on, or copied from, an
+    /// image of another pixel spacing. An empty `fileName` is a pasted ROI.
+    /// The ROI's own spacing is the one it was saved or copied with; it is
+    /// read before `place(_:on:)` gives it the image's. Without an image the
+    /// ROI is left as it is.
+    static func place(_ roi: ROI, on pix: DCMPix?, from fileName: String, noting changes: inout [ROISpacingChange]) {
+        guard let pix else { return }
+        let savedX = roi.pixelSpacingX, savedY = roi.pixelSpacingY
+        let keptPixels = place(roi, on: pix)
+        let openX = pix.pixelSpacingX, openY = pix.pixelSpacingY
+        guard ROIAssociation.spacingDiffers(savedX, savedY, openX, openY) else { return }
+        changes.append(ROISpacingChange(fileName: fileName, savedPixelSpacingX: savedX, savedPixelSpacingY: savedY,
+                                        openPixelSpacingX: openX, openPixelSpacingY: openY, keptPixels: keptPixels))
+    }
+
+    /// Says, after an import or a paste, which ROIs went on images of another
+    /// pixel spacing, both spacings and how they were placed. A sheet on the
+    /// window: the ROIs are already in place and nothing waits for the answer.
+    /// Without a window the lines are only logged.
+    static func presentSpacingWarning(_ changes: [ROISpacingChange], in window: NSWindow?) {
+        let lines = ROIAssociation.spacingNotes(changes)
+        if lines.isEmpty { return }
+        for line in lines {
+            NSLog("ROI association: %@", line)
+        }
+        guard let window else { return }
+
+        var files: [String] = []
+        for change in changes where !change.fileName.isEmpty && !files.contains(change.fileName) {
+            files.append(change.fileName)
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if files.isEmpty {
+            alert.messageText = NSLocalizedString("ROIs Paste Warning", comment: "")
+            alert.informativeText = String(format: NSLocalizedString("The ROIs were pasted, but they were copied from an image with another pixel spacing.\n\n%@", comment: ""),
+                                           listed(lines))
+        } else {
+            alert.messageText = NSLocalizedString("ROIs Import Warning", comment: "")
+            alert.informativeText = String(format: NSLocalizedString("The ROIs of %@ were imported, but they were saved on an image with another pixel spacing.\n\n%@", comment: ""),
+                                           ListFormatter.localizedString(byJoining: files), listed(lines))
+        }
+        alert.beginSheetModal(for: window, completionHandler: nil)
+    }
+
     /// Matches the archived ROIs against the open series and adds them, as
-    /// one undo step; nothing is added when the match fails.
+    /// one undo step; nothing is added when the match fails. A ROI saved on
+    /// an image of another pixel spacing is placed all the same
+    /// (`place(_:on:)`), and a warning says so after the import.
     static func apply(_ items: [ROIAssociationItem], rois: [Any], in viewer: ViewerController) throws {
         if items.isEmpty {
             throw importError(ROIAssociationStatus.insufficient.rawValue, "The archive decoded but contains no ROIs.")
@@ -516,6 +733,7 @@ import UniformTypeIdentifiers
         viewer.roiSelectDeselectAll(nil)
 
         var added: UInt = 0
+        var spacingChanges: [ROISpacingChange] = []
         for (i, binding) in plan.bindings.enumerated() {
             guard binding.targetIndex >= 0, binding.targetIndex < targets.count, i < rois.count,
                   let roi = rois[i] as? ROI else {
@@ -539,7 +757,15 @@ import UniformTypeIdentifiers
                 roi.pixelSpacingX = pix.pixelSpacingX
                 roi.pixelSpacingY = pix.pixelSpacingY
             } else {
-                roi.setOriginAndSpacing(Float(pix.pixelSpacingX), Float(pix.pixelSpacingY), DCMPix.originCorrected(accordingToOrientation: pix))
+                let keptPixels = place(roi, on: pix)
+                if binding.spacingChanged {
+                    spacingChanges.append(ROISpacingChange(fileName: items[i].fileName ?? "",
+                                                           savedPixelSpacingX: binding.savedPixelSpacingX,
+                                                           savedPixelSpacingY: binding.savedPixelSpacingY,
+                                                           openPixelSpacingX: binding.openPixelSpacingX,
+                                                           openPixelSpacingY: binding.openPixelSpacingY,
+                                                           keptPixels: keptPixels))
+                }
             }
 
             roi.pix = pix
@@ -556,6 +782,7 @@ import UniformTypeIdentifiers
         viewer.imageView().setIndex(viewer.imageView().curImage)
         viewer.imageView().needsDisplay = true
         NSLog("ROI association: imported %lu ROI(s)", added)
+        presentSpacingWarning(spacingChanges, in: viewer.window)
     }
 
     /// [value integerValue] on an id: 0 for nil or for an object without it.
@@ -723,7 +950,7 @@ import UniformTypeIdentifiers
                 alert.alertStyle = .warning
                 alert.messageText = NSLocalizedString("ROIs Import Warning", comment: "")
                 alert.informativeText = String(format: NSLocalizedString("%@ was imported, but some ROIs were skipped.\n\n%@", comment: ""),
-                                               (path as NSString).lastPathComponent, skipped.joined(separator: "\n"))
+                                               (path as NSString).lastPathComponent, listed(skipped))
                 alert.runModal()
             }
         } catch {

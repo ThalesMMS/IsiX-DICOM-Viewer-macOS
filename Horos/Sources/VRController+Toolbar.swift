@@ -191,6 +191,12 @@ extension VRController {
         case Self.croppingItem:
             button(item, label: L("Crop"), palette: L("Cropping Cube"), tip: L("Show and manipulate cropping cube"),
                    image: NSImage(named: Self.croppingItem), target: vrView, action: #selector(VRView.showCropCube(_:)))
+            // The only way to the crop box. ToolbarPolicy.prepare raises the
+            // items with controls to .high, and together they can be wider
+            // than a notebook's window: a plain button at the standard
+            // priority went to the overflow menu before any of them. At .high
+            // the controls at the end of the bar go there instead.
+            item.visibilityPriority = .high
         case Self.orientationItem:
             button(item, label: L("Orientation"), palette: L("Orientation Cube"), tip: L("Show orientation cube"),
                    image: NSImage(named: Self.orientationItem), target: vrView, action: #selector(VRView.switchOrientationWidget(_:)))
@@ -217,7 +223,16 @@ extension VRController {
             viewItem(item, label: L("Fusion"), palette: L("Fusion"), tip: L("Fusion Mode and Percentage"), view: BlendingView,
                      fixedMaximum: false)
         case Self.modeItem:
-            viewItem(item, label: L("Mode"), palette: L("Mode"), tip: L("Mode"), view: modeView, fixedMaximum: false)
+            let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+            popup.addItems(withTitles: ["VR", "MIP", L("Cinematic")])
+            popup.lastItem?.tag = 4
+            popup.item(at: 1)?.tag = 1
+            popup.selectItem(withTag: vrView?.cinematic != nil ? 4 : (modeMatrix?.selectedCell()?.tag ?? 0))
+            popup.target = self
+            popup.action = #selector(setMode(_:))
+            popup.sizeToFit()
+            if willBeInserted { modePopup = popup }
+            viewItem(item, label: L("Mode"), palette: L("Mode"), tip: L("Mode"), view: popup, fixedMaximum: true)
         case Self.lodItem:
             viewItem(item, label: L("Level of Detail"), palette: L("Level of Detail"), tip: L("Change Level of Detail"), view: LODView,
                      fixedMaximum: false)
@@ -259,7 +274,7 @@ extension VRController {
     public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         let identifiers: [String]
         if styleName == "standard" {
-            identifiers = [Self.toolsItem, Self.wlwwItem, Self.clutEditorsViewItem, Self.presetsPanelItem, Self.lodItem, Self.captureItem,
+            identifiers = [Self.toolsItem, Self.modeItem, Self.wlwwItem, Self.clutEditorsViewItem, Self.presetsPanelItem, Self.lodItem, Self.captureItem,
                            Self.croppingItem, Self.orientationItem, Self.shadingItem, Self.perspectiveItem, Self.convolutionViewItem,
                            Self.clippingRangeViewItem, NSToolbarItem.Identifier.flexibleSpace.rawValue, Self.qtExportItem,
                            Self.orientationsViewItem, Self.resetItem, Self.revertItem, Self.exportItem, Self.flyThruItem]

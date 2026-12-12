@@ -86,6 +86,10 @@
 		FFD602BD02B74490A70B691E /* Decompress.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = AB724FF60ADE6ECB00A212A0 /* Decompress.xpc */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		93EFEBC7CF8742A194A46450 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80DF8CA0072B42D08C63C8B1 /* main.swift */; };
 		DD339160F6054CCA87FFC510 /* CodecService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9F0B135988E44CCB5E79DF8 /* CodecService.swift */; };
+		F535C68D4DC577BDCAA5683C /* JPEGXLCodecBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC539CA809C4B063E856F9D4 /* JPEGXLCodecBridge.swift */; };
+		BD1213FDAAE97BBC013F8C31 /* JPEGXLCodecBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC539CA809C4B063E856F9D4 /* JPEGXLCodecBridge.swift */; };
+		F9D23979F8B457A9A10F92D6 /* DicomJPEGXLCodec in Frameworks */ = {isa = PBXBuildFile; productRef = 6A04E8C7DFF51BD060CDC1F5 /* DicomJPEGXLCodec */; };
+		0F244C3803F292BD52A267BF /* DicomJPEGXLCodec in Frameworks */ = {isa = PBXBuildFile; productRef = BFBE67CCD06334CDBAF12BA6 /* DicomJPEGXLCodec */; };
 		BC885B0CD8024199B650D4B1 /* FirstFrameTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFEEB51F15FE468C94772D8A /* FirstFrameTest.swift */; };
 		030EE596F7FA224307E330F7 /* UnifiedLogNSLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 910A760B1DAAE696EE000A9A /* UnifiedLogNSLog.swift */; };
 		5D6E6D2E57B964AAF6F1E0FD /* IsiXLogging in Frameworks */ = {isa = PBXBuildFile; productRef = 33FE4A62120F3DE924B3C888 /* IsiXLogging */; };
@@ -209,6 +213,9 @@
 		5F9A0C000000000000002010 /* AutoCleanupPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F9A0C000000000000001010 /* AutoCleanupPreview.swift */; };
 		5F9A0C000000000000002020 /* ApplicationMenuLookup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F9A0C000000000000001020 /* ApplicationMenuLookup.swift */; };
 		99E3A59DBF64555CAB4F65B6 /* RetrieveListenerRequirement.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24200105551B5A3B9BA97357 /* RetrieveListenerRequirement.swift */; };
+		97289CC1423D41EA8FE0C2C6 /* PlanePictureOrigin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0932DF8F9B4A44069058793F /* PlanePictureOrigin.swift */; };
+		AA064A1DAEAD42F383AB533A /* MPRSourcePoint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FE04B61666B4E59BBA9F568 /* MPRSourcePoint.swift */; };
+		3A194E7A5FDF4E72B544B2C1 /* IncomingLinkEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D7DA7D3C9E3468EA4973514 /* IncomingLinkEntry.swift */; };
 		A855D0BFA09E47D2AF74407C /* NSImage+DisplayedPixels.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED1E8CB129B942069D503DD0 /* NSImage+DisplayedPixels.swift */; };
 		CE0E6E1B23B3461F90A04085 /* WindowNibCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40C112A0AD67438BB8F4C28A /* WindowNibCatalog.swift */; };
 		F65A999AAD214A6E85FC1D73 /* WebPortalMailPassword.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0446BBE134A41AC9E2C0F5B /* WebPortalMailPassword.swift */; };
@@ -391,6 +398,7 @@
 		E897F85C31A44FB7A1410F01 /* IsiXDatabaseAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 291BC6A9B48649AC88B3ADB0 /* IsiXDatabaseAdapter.swift */; };
 		59E6A8F0A958434BAFB52008 /* IsiXPluginCommandGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64BECECBDAD3471CB7ED2FE3 /* IsiXPluginCommandGuard.swift */; };
 		B0D6104DE3404F7A952D0DE4 /* IsiXPluginHost+ViewerInteraction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 891C2227CC934139815A27B3 /* IsiXPluginHost+ViewerInteraction.swift */; };
+		61C81E9E119EA023BA6302A4 /* IsiXPluginHost+MPR.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61C81E9E119EA023BA6302A5 /* IsiXPluginHost+MPR.swift */; };
 		A9EEA77C558A455594A8CF57 /* VRView+Subclasses.swift in Sources */ = {isa = PBXBuildFile; fileRef = A699E12FFEE947EE9FBABD93 /* VRView+Subclasses.swift */; };
 		134F764412094A208CA18615 /* VRView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B8DB94CDF146F6849461C0 /* VRView.swift */; };
 		E13CD6881551475E9686F69A /* VRView+Mouse.swift in Sources */ = {isa = PBXBuildFile; fileRef = C98B5FCF1E5F42BDAFFEDE09 /* VRView+Mouse.swift */; };
@@ -684,6 +692,7 @@
 		581DC3E6C18F4360829D5430 /* ViewerController+ROIVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E57CB552E084BE8AD198E7A /* ViewerController+ROIVolume.swift */; };
 		7B63CEDFB3CE48F882490C56 /* ViewerController+KeyImages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A187D6A727C44FA82F74F86 /* ViewerController+KeyImages.swift */; };
 		6C8956DB16734536B989DD3B /* DCMView+Capture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 449AB7AA4B064B6A9B4FAF86 /* DCMView+Capture.swift */; };
+		5F84B0F1C5A286C2947C6BA7 /* ViewSecondaryCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7D1CF118B302CA5995E8DFF /* ViewSecondaryCapture.swift */; };
 		09068CF7C6AF4BBA93BF8191 /* BrowserController+PatientListAlbum.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39A8D8E477F446AE9771BFC3 /* BrowserController+PatientListAlbum.swift */; };
 		9A32E42EDEC9492ABCF989A0 /* BrowserController+DatabaseMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5975A6090C6245E0AC8D710C /* BrowserController+DatabaseMaintenance.swift */; };
 		8357303E33A848288D9D7AB8 /* BrowserController+DatabaseSwitching.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FC9D3CCF1494D048F0958E7 /* BrowserController+DatabaseSwitching.swift */; };
@@ -1940,6 +1949,8 @@
 		6910A1B2C3D4E5F601691002 /* NetworkNotices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6910A1B2C3D4E5F601691001 /* NetworkNotices.swift */; };
 		DC02BFE533A074EEF3DEC85B /* HorosJPEG2000Codec.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEF476139C677FA946E41A66 /* HorosJPEG2000Codec.cpp */; };
 		49F1EEF51BDFC546F2F27389 /* HorosJPEG2000Codec.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEF476139C677FA946E41A66 /* HorosJPEG2000Codec.cpp */; };
+		FBC15540099ABAA4E426E827 /* IsiXJPEGXLCodec.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 39E45EC83D26F90412DA6837 /* IsiXJPEGXLCodec.cpp */; };
+		91C8F91ED6B8DFA70B93620F /* IsiXJPEGXLCodec.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 39E45EC83D26F90412DA6837 /* IsiXJPEGXLCodec.cpp */; };
 		A07CA54EF4C58AE3B0CFF0CF /* HorosDCMTKObject.mm in Sources */ = {isa = PBXBuildFile; fileRef = A65FE11066F5C1D36FFCEBC8 /* HorosDCMTKObject.mm */; };
 		D9D2F9D224331C97C2AB1B32 /* HorosDCMTKObject.mm in Sources */ = {isa = PBXBuildFile; fileRef = A65FE11066F5C1D36FFCEBC8 /* HorosDCMTKObject.mm */; };
 		BE35DA66381C5A060C02DDD3 /* HorosDICOMServices.mm in Sources */ = {isa = PBXBuildFile; fileRef = 591DBAA2FDAB337EF8ACF7BC /* HorosDICOMServices.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
@@ -2231,6 +2242,7 @@
 		A29EB2E4FFCD5AF979AB49AA /* PluginManager+CAPI.m in Sources */ = {isa = PBXBuildFile; fileRef = 736565C3F0D3A0F989E60325 /* PluginManager+CAPI.m */; };
 		229289254283D139C4693A34 /* pluginSDKAdditions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2201CB9C229B3BCEB6446BE8 /* pluginSDKAdditions.swift */; };
 		541B101E7D50CA963D12A658 /* PluginManagerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CA745983D05AE69E82E5310 /* PluginManagerController.swift */; };
+		51C81E9E119EA023BA6302A4 /* PluginCatalogPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51C81E9E119EA023BA6302A5 /* PluginCatalogPane.swift */; };
 		A8C3CF6BE1AA5E03DBF87F4E /* DicomStudy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49765928A6E9F18966165826 /* DicomStudy.swift */; };
 		2743AB6FD9B647BF5A26564F /* DicomStudy+CAPI.m in Sources */ = {isa = PBXBuildFile; fileRef = 8B6610807D2095A45E9E3431 /* DicomStudy+CAPI.m */; };
 		A997213E9E97C1F915CAF871 /* DicomImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 239B1B99E50758F406FB9E67 /* DicomImage.swift */; };
@@ -2307,6 +2319,7 @@
 		BDA1D4311D6D458690285FD8 /* IsiXNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC4ECAB90C954F759EDEEB07 /* IsiXNetwork.swift */; };
 		0F05D7493CAD4015BDC141A0 /* IsiXEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EC285FBF7814F43B03A541B /* IsiXEvents.swift */; };
 		6FC567C616024E8798D31EE6 /* IsiXViewerInteraction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 835ADA7060D04716B85FC1B6 /* IsiXViewerInteraction.swift */; };
+		61C81E9E119EA023BA6302A2 /* IsiXMPR.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61C81E9E119EA023BA6302A3 /* IsiXMPR.swift */; };
 		BA26F67A023E4B00BF615943 /* IsiXHostInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96BC82AC381841C2A942F2A1 /* IsiXHostInterface.swift */; };
 		FBCC4BE089E54E91B35AE5E6 /* IsiXImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 327E13ACE9AC44D2A7BBB1C5 /* IsiXImage.swift */; };
 		A39F393E74014D29B97742D4 /* IsiXPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3955A6618CB149CC9008FF6D /* IsiXPlugin.swift */; };
@@ -2317,6 +2330,7 @@
 		7BB46BA9A95F478E90685D40 /* IsiXPluginKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F4522050005447AB4136BF6 /* IsiXPluginKit.framework */; };
 		495963C5E6BF47FB9E020E44 /* IsiXPluginKit.framework in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = 3F4522050005447AB4136BF6 /* IsiXPluginKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		5255D151875A4992ADB2A3FF /* IsiXPluginLoading in Frameworks */ = {isa = PBXBuildFile; productRef = A8D6840B655949B1B0D33550 /* IsiXPluginLoading */; };
+		51C81E9E119EA023BA6302A2 /* IsiXPluginCatalog in Frameworks */ = {isa = PBXBuildFile; productRef = 51C81E9E119EA023BA6302A3 /* IsiXPluginCatalog */; };
 		FBCCA84CCBDC1413CE891765 /* IsiXImaging in Frameworks */ = {isa = PBXBuildFile; productRef = 3C7B2A940943A56A08463EB6 /* IsiXImaging */; };
 		AF7A553DE2784FBC921B15A7 /* IsiXDatabase in Frameworks */ = {isa = PBXBuildFile; productRef = 256456574E784012972FA303 /* IsiXDatabase */; };
 		5F0AF14BFCD547B8B75ACB75 /* IsiXGeometry in Frameworks */ = {isa = PBXBuildFile; productRef = B21BE2F07ACE42788F6F39C2 /* IsiXGeometry */; };
@@ -2657,6 +2671,9 @@
 		5F9A0C000000000000001010 /* AutoCleanupPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AutoCleanupPreview.swift"; sourceTree = "<group>"; };
 		5F9A0C000000000000001020 /* ApplicationMenuLookup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ApplicationMenuLookup.swift"; sourceTree = "<group>"; };
 		24200105551B5A3B9BA97357 /* RetrieveListenerRequirement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RetrieveListenerRequirement.swift"; sourceTree = "<group>"; };
+		0932DF8F9B4A44069058793F /* PlanePictureOrigin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PlanePictureOrigin.swift"; sourceTree = "<group>"; };
+		5FE04B61666B4E59BBA9F568 /* MPRSourcePoint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MPRSourcePoint.swift"; sourceTree = "<group>"; };
+		9D7DA7D3C9E3468EA4973514 /* IncomingLinkEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IncomingLinkEntry.swift"; sourceTree = "<group>"; };
 		ED1E8CB129B942069D503DD0 /* NSImage+DisplayedPixels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NSImage+DisplayedPixels.swift"; sourceTree = "<group>"; };
 		40C112A0AD67438BB8F4C28A /* WindowNibCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WindowNibCatalog.swift"; sourceTree = "<group>"; };
 		E0446BBE134A41AC9E2C0F5B /* WebPortalMailPassword.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WebPortalMailPassword.swift"; sourceTree = "<group>"; };
@@ -2839,6 +2856,7 @@
 		291BC6A9B48649AC88B3ADB0 /* IsiXDatabaseAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IsiXDatabaseAdapter.swift"; sourceTree = "<group>"; };
 		64BECECBDAD3471CB7ED2FE3 /* IsiXPluginCommandGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IsiXPluginCommandGuard.swift"; sourceTree = "<group>"; };
 		891C2227CC934139815A27B3 /* IsiXPluginHost+ViewerInteraction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IsiXPluginHost+ViewerInteraction.swift"; sourceTree = "<group>"; };
+		61C81E9E119EA023BA6302A5 /* IsiXPluginHost+MPR.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IsiXPluginHost+MPR.swift"; sourceTree = "<group>"; };
 		A699E12FFEE947EE9FBABD93 /* VRView+Subclasses.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VRView+Subclasses.swift"; sourceTree = "<group>"; };
 		49B8DB94CDF146F6849461C0 /* VRView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VRView.swift"; sourceTree = "<group>"; };
 		C98B5FCF1E5F42BDAFFEDE09 /* VRView+Mouse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VRView+Mouse.swift"; sourceTree = "<group>"; };
@@ -2936,6 +2954,7 @@
 		3B22D831A77C42929F880D25 /* DicomImage+KeyObjects.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DicomImage+KeyObjects.swift"; sourceTree = "<group>"; };
 		7B62070450EBAB3ED7901ECA /* KeyObjectSelectionIndexing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyObjectSelectionIndexing.swift; sourceTree = "<group>"; };
 		ED7485319DC74D10ABA86F1F /* AppController+DCMTKCodecs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppController+DCMTKCodecs.swift"; sourceTree = "<group>"; };
+		FC539CA809C4B063E856F9D4 /* JPEGXLCodecBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "JPEGXLCodecBridge.swift"; sourceTree = "<group>"; };
 		9657375FB495A1A2A22FC474 /* ViewerStudyCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerStudyCommands.swift; sourceTree = "<group>"; };
 		CDA6CEFFAD6853E5379937E8 /* ViewerSpacingGapFill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerSpacingGapFill.swift; sourceTree = "<group>"; };
 		52A2B933B2AFA620BC168E2F /* ViewerKeyObjectDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerKeyObjectDocument.swift; sourceTree = "<group>"; };
@@ -3128,6 +3147,7 @@
 		1E57CB552E084BE8AD198E7A /* ViewerController+ROIVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerController+ROIVolume.swift"; sourceTree = "<group>"; };
 		5A187D6A727C44FA82F74F86 /* ViewerController+KeyImages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ViewerController+KeyImages.swift"; sourceTree = "<group>"; };
 		449AB7AA4B064B6A9B4FAF86 /* DCMView+Capture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DCMView+Capture.swift"; sourceTree = "<group>"; };
+		B7D1CF118B302CA5995E8DFF /* ViewSecondaryCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewSecondaryCapture.swift; sourceTree = "<group>"; };
 		39A8D8E477F446AE9771BFC3 /* BrowserController+PatientListAlbum.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BrowserController+PatientListAlbum.swift"; sourceTree = "<group>"; };
 		5975A6090C6245E0AC8D710C /* BrowserController+DatabaseMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BrowserController+DatabaseMaintenance.swift"; sourceTree = "<group>"; };
 		2FC9D3CCF1494D048F0958E7 /* BrowserController+DatabaseSwitching.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BrowserController+DatabaseSwitching.swift"; sourceTree = "<group>"; };
@@ -4460,6 +4480,8 @@
 		6910A1B2C3D4E5F601691001 /* NetworkNotices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkNotices.swift; sourceTree = "<group>"; };
 		DEF476139C677FA946E41A66 /* HorosJPEG2000Codec.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "HorosJPEG2000Codec.cpp"; sourceTree = "<group>"; };
 		8BF327044FD8E8C944006B5A /* HorosJPEG2000Codec.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = "HorosJPEG2000Codec.hpp"; sourceTree = "<group>"; };
+		39E45EC83D26F90412DA6837 /* IsiXJPEGXLCodec.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "IsiXJPEGXLCodec.cpp"; sourceTree = "<group>"; };
+		5E1D7FADAA2E0E494673DD85 /* IsiXJPEGXLCodec.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = "IsiXJPEGXLCodec.hpp"; sourceTree = "<group>"; };
 		A65FE11066F5C1D36FFCEBC8 /* HorosDCMTKObject.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = "HorosDCMTKObject.mm"; sourceTree = "<group>"; };
 		66B62BDD69BF0672D90F7059 /* HorosDCMTKObject.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "HorosDCMTKObject.h"; sourceTree = "<group>"; };
 		4F299A4D9FD78955B31652FE /* HorosDICOMLegacyNames.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = "HorosDICOMLegacyNames.hpp"; sourceTree = "<group>"; };
@@ -4753,6 +4775,7 @@
 		736565C3F0D3A0F989E60325 /* PluginManager+CAPI.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = "PluginManager+CAPI.m"; sourceTree = "<group>"; };
 		2201CB9C229B3BCEB6446BE8 /* pluginSDKAdditions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = pluginSDKAdditions.swift; sourceTree = "<group>"; };
 		0CA745983D05AE69E82E5310 /* PluginManagerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginManagerController.swift; sourceTree = "<group>"; };
+		51C81E9E119EA023BA6302A5 /* PluginCatalogPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginCatalogPane.swift; sourceTree = "<group>"; };
 		49765928A6E9F18966165826 /* DicomStudy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DicomStudy.swift; sourceTree = "<group>"; };
 		8B6610807D2095A45E9E3431 /* DicomStudy+CAPI.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "DicomStudy+CAPI.m"; sourceTree = "<group>"; };
 		239B1B99E50758F406FB9E67 /* DicomImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DicomImage.swift; sourceTree = "<group>"; };
@@ -5374,6 +5397,7 @@
 		CC4ECAB90C954F759EDEEB07 /* IsiXNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IsiXNetwork.swift; sourceTree = "<group>"; };
 		8EC285FBF7814F43B03A541B /* IsiXEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IsiXEvents.swift; sourceTree = "<group>"; };
 		835ADA7060D04716B85FC1B6 /* IsiXViewerInteraction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IsiXViewerInteraction.swift; sourceTree = "<group>"; };
+		61C81E9E119EA023BA6302A3 /* IsiXMPR.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IsiXMPR.swift; sourceTree = "<group>"; };
 		96BC82AC381841C2A942F2A1 /* IsiXHostInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IsiXHostInterface.swift; sourceTree = "<group>"; };
 		327E13ACE9AC44D2A7BBB1C5 /* IsiXImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IsiXImage.swift; sourceTree = "<group>"; };
 		3955A6618CB149CC9008FF6D /* IsiXPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IsiXPlugin.swift; sourceTree = "<group>"; };
@@ -5463,6 +5487,8 @@
 				841524C5113D6BDB008250E6 /* QuartzCore.framework in Frameworks */,
 				7BB46BA9A95F478E90685D40 /* IsiXPluginKit.framework in Frameworks */,
 				5255D151875A4992ADB2A3FF /* IsiXPluginLoading in Frameworks */,
+				51C81E9E119EA023BA6302A2 /* IsiXPluginCatalog in Frameworks */,
+				F9D23979F8B457A9A10F92D6 /* DicomJPEGXLCodec in Frameworks */,
 			);
 		};
 		AB724FEA0ADE6ECB00A212A0 /* Frameworks */ = {
@@ -5480,6 +5506,7 @@
 				AB724FF20ADE6ECB00A212A0 /* libz.dylib in Frameworks */,
 				CE8D062C0FD8733C00165DDE /* Accelerate.framework in Frameworks */,
 				84DE8CD311AC227B0029396D /* WebKit.framework in Frameworks */,
+				0F244C3803F292BD52A267BF /* DicomJPEGXLCodec in Frameworks */,
 			);
 		};
 		92D065B7F6D249F2A437A8D7 /* Frameworks */ = {
@@ -5583,6 +5610,8 @@
 				A65FE11066F5C1D36FFCEBC8 /* HorosDCMTKObject.mm */,
 				DEF476139C677FA946E41A66 /* HorosJPEG2000Codec.cpp */,
 				8BF327044FD8E8C944006B5A /* HorosJPEG2000Codec.hpp */,
+				39E45EC83D26F90412DA6837 /* IsiXJPEGXLCodec.cpp */,
+				5E1D7FADAA2E0E494673DD85 /* IsiXJPEGXLCodec.hpp */,
 				C75C698CF17195A80E1EC268 /* HorosStructuredReportBridge.cpp */,
 				85D16E2E21A609857078BC1F /* HorosStructuredReportBridge.hpp */,
 				0150E3E145938AB7EF08B797 /* HorosDictionaryLookup.hpp */,
@@ -6690,6 +6719,7 @@
 			isa = PBXGroup;
 			children = (
 				0CA745983D05AE69E82E5310 /* PluginManagerController.swift */,
+				51C81E9E119EA023BA6302A5 /* PluginCatalogPane.swift */,
 				736565C3F0D3A0F989E60325 /* PluginManager+CAPI.m */,
 				9C99F11394C4A9C3C84E7CFB /* PluginManager.swift */,
 				A510CA110000000000000101 /* SandboxFileAccess.swift */,
@@ -7348,6 +7378,9 @@
 				5F9A0C000000000000001010 /* AutoCleanupPreview.swift */,
 				5F9A0C000000000000001020 /* ApplicationMenuLookup.swift */,
 				24200105551B5A3B9BA97357 /* RetrieveListenerRequirement.swift */,
+				0932DF8F9B4A44069058793F /* PlanePictureOrigin.swift */,
+				5FE04B61666B4E59BBA9F568 /* MPRSourcePoint.swift */,
+				9D7DA7D3C9E3468EA4973514 /* IncomingLinkEntry.swift */,
 				ED1E8CB129B942069D503DD0 /* NSImage+DisplayedPixels.swift */,
 				40C112A0AD67438BB8F4C28A /* WindowNibCatalog.swift */,
 				E0446BBE134A41AC9E2C0F5B /* WebPortalMailPassword.swift */,
@@ -7530,6 +7563,7 @@
 				291BC6A9B48649AC88B3ADB0 /* IsiXDatabaseAdapter.swift */,
 				64BECECBDAD3471CB7ED2FE3 /* IsiXPluginCommandGuard.swift */,
 				891C2227CC934139815A27B3 /* IsiXPluginHost+ViewerInteraction.swift */,
+				61C81E9E119EA023BA6302A5 /* IsiXPluginHost+MPR.swift */,
 				A699E12FFEE947EE9FBABD93 /* VRView+Subclasses.swift */,
 				49B8DB94CDF146F6849461C0 /* VRView.swift */,
 				C98B5FCF1E5F42BDAFFEDE09 /* VRView+Mouse.swift */,
@@ -7627,6 +7661,7 @@
 				3B22D831A77C42929F880D25 /* DicomImage+KeyObjects.swift */,
 				7B62070450EBAB3ED7901ECA /* KeyObjectSelectionIndexing.swift */,
 				ED7485319DC74D10ABA86F1F /* AppController+DCMTKCodecs.swift */,
+				FC539CA809C4B063E856F9D4 /* JPEGXLCodecBridge.swift */,
 				9657375FB495A1A2A22FC474 /* ViewerStudyCommands.swift */,
 				3B1A0EB641B9DB72C65A24B5 /* NetworkWorklistCommands.swift */,
 				E17AD6B3C35F0ABF2E58EA74 /* ModalityWorklistWindowController.swift */,
@@ -7823,6 +7858,7 @@
 				1E57CB552E084BE8AD198E7A /* ViewerController+ROIVolume.swift */,
 				5A187D6A727C44FA82F74F86 /* ViewerController+KeyImages.swift */,
 				449AB7AA4B064B6A9B4FAF86 /* DCMView+Capture.swift */,
+				B7D1CF118B302CA5995E8DFF /* ViewSecondaryCapture.swift */,
 				39A8D8E477F446AE9771BFC3 /* BrowserController+PatientListAlbum.swift */,
 				5975A6090C6245E0AC8D710C /* BrowserController+DatabaseMaintenance.swift */,
 				2FC9D3CCF1494D048F0958E7 /* BrowserController+DatabaseSwitching.swift */,
@@ -8674,6 +8710,7 @@
 				CC4ECAB90C954F759EDEEB07 /* IsiXNetwork.swift */,
 				8EC285FBF7814F43B03A541B /* IsiXEvents.swift */,
 				835ADA7060D04716B85FC1B6 /* IsiXViewerInteraction.swift */,
+				61C81E9E119EA023BA6302A3 /* IsiXMPR.swift */,
 				96BC82AC381841C2A942F2A1 /* IsiXHostInterface.swift */,
 				327E13ACE9AC44D2A7BBB1C5 /* IsiXImage.swift */,
 				3955A6618CB149CC9008FF6D /* IsiXPlugin.swift */,
@@ -9147,6 +9184,8 @@
 				C1BC79D776573E4812F12CC4 /* DicomWebOIDC */,
 				5E6A0D1C9B3F4E21A7C80002 /* DicomSEG */,
 				A8D6840B655949B1B0D33550 /* IsiXPluginLoading */,
+				51C81E9E119EA023BA6302A3 /* IsiXPluginCatalog */,
+				6A04E8C7DFF51BD060CDC1F5 /* DicomJPEGXLCodec */,
 			);
 			productName = Deployment;
 			productReference = ABA71D3F06726B1800335A62 /* IsiX DICOM Viewer.app */;
@@ -9208,6 +9247,7 @@
 				8F214546B0145F7FC05EFF07 /* IsiXDICOMFile */,
 				D4A7A5E1C3B24F0E9A1D0004 /* IsiXDICOMDataset */,
 				63F1E9900D3D48D7ACA12813 /* IsiXDatabase */,
+				BFBE67CCD06334CDBAF12BA6 /* DicomJPEGXLCodec */,
 			);
 			productName = Decompress;
 			productReference = AB724FF60ADE6ECB00A212A0 /* Decompress.xpc */;
@@ -10142,6 +10182,7 @@
 				2743AB6FD9B647BF5A26564F /* DicomStudy+CAPI.m in Sources */,
 				A8C3CF6BE1AA5E03DBF87F4E /* DicomStudy.swift in Sources */,
 				541B101E7D50CA963D12A658 /* PluginManagerController.swift in Sources */,
+				51C81E9E119EA023BA6302A4 /* PluginCatalogPane.swift in Sources */,
 				229289254283D139C4693A34 /* pluginSDKAdditions.swift in Sources */,
 				A29EB2E4FFCD5AF979AB49AA /* PluginManager+CAPI.m in Sources */,
 				15D4D1C5AF2124A3B646DB1A /* PluginManager.swift in Sources */,
@@ -10433,6 +10474,7 @@
 				BE35DA66381C5A060C02DDD3 /* HorosDICOMServices.mm in Sources */,
 				A07CA54EF4C58AE3B0CFF0CF /* HorosDCMTKObject.mm in Sources */,
 				DC02BFE533A074EEF3DEC85B /* HorosJPEG2000Codec.cpp in Sources */,
+				FBC15540099ABAA4E426E827 /* IsiXJPEGXLCodec.cpp in Sources */,
 				4D042F74BBE56D9C8101D318 /* DICOMTriageMetadata.swift in Sources */,
 				6870A1B2C3D4E5F601687002 /* DICOMTrailingDataRepair.swift in Sources */,
 				6870A1B2C3D4E5F601687004 /* WrappedImageFragments.swift in Sources */,
@@ -10448,6 +10490,9 @@
 				5F9A0C000000000000002010 /* AutoCleanupPreview.swift in Sources */,
 				5F9A0C000000000000002020 /* ApplicationMenuLookup.swift in Sources */,
 				99E3A59DBF64555CAB4F65B6 /* RetrieveListenerRequirement.swift in Sources */,
+				97289CC1423D41EA8FE0C2C6 /* PlanePictureOrigin.swift in Sources */,
+				AA064A1DAEAD42F383AB533A /* MPRSourcePoint.swift in Sources */,
+				3A194E7A5FDF4E72B544B2C1 /* IncomingLinkEntry.swift in Sources */,
 				A855D0BFA09E47D2AF74407C /* NSImage+DisplayedPixels.swift in Sources */,
 				CE0E6E1B23B3461F90A04085 /* WindowNibCatalog.swift in Sources */,
 				F65A999AAD214A6E85FC1D73 /* WebPortalMailPassword.swift in Sources */,
@@ -10630,6 +10675,7 @@
 				E897F85C31A44FB7A1410F01 /* IsiXDatabaseAdapter.swift in Sources */,
 				59E6A8F0A958434BAFB52008 /* IsiXPluginCommandGuard.swift in Sources */,
 				B0D6104DE3404F7A952D0DE4 /* IsiXPluginHost+ViewerInteraction.swift in Sources */,
+				61C81E9E119EA023BA6302A4 /* IsiXPluginHost+MPR.swift in Sources */,
 				A9EEA77C558A455594A8CF57 /* VRView+Subclasses.swift in Sources */,
 				134F764412094A208CA18615 /* VRView.swift in Sources */,
 				E13CD6881551475E9686F69A /* VRView+Mouse.swift in Sources */,
@@ -10923,6 +10969,7 @@
 				581DC3E6C18F4360829D5430 /* ViewerController+ROIVolume.swift in Sources */,
 				7B63CEDFB3CE48F882490C56 /* ViewerController+KeyImages.swift in Sources */,
 				6C8956DB16734536B989DD3B /* DCMView+Capture.swift in Sources */,
+				5F84B0F1C5A286C2947C6BA7 /* ViewSecondaryCapture.swift in Sources */,
 				09068CF7C6AF4BBA93BF8191 /* BrowserController+PatientListAlbum.swift in Sources */,
 				9A32E42EDEC9492ABCF989A0 /* BrowserController+DatabaseMaintenance.swift in Sources */,
 				8357303E33A848288D9D7AB8 /* BrowserController+DatabaseSwitching.swift in Sources */,
@@ -11421,6 +11468,7 @@
 								59C447C214516F1000D71580 /* DataNodeIdentifier.m in Sources */,
 																								4FCBBD7E162C685A00C9CBE3 /* OSIMaskROI.swift in Sources */,
 				4FCBBD80162C685A00C9CBE3 /* OSIPathExtrusionROI.swift in Sources */,
+				F535C68D4DC577BDCAA5683C /* JPEGXLCodecBridge.swift in Sources */,
 					);
 		};
 		AB724F310ADE6ECB00A212A0 /* Sources */ = {
@@ -11440,7 +11488,9 @@
 				D58D64D4F5AB1220801CC5D5 /* HorosDICOMServices.mm in Sources */,
 				D9D2F9D224331C97C2AB1B32 /* HorosDCMTKObject.mm in Sources */,
 				49F1EEF51BDFC546F2F27389 /* HorosJPEG2000Codec.cpp in Sources */,
+				91C8F91ED6B8DFA70B93620F /* IsiXJPEGXLCodec.cpp in Sources */,
 				D4A7A5E1C3B24F0E9A1D0005 /* HorosObjCException.m in Sources */,
+				BD1213FDAAE97BBC013F8C31 /* JPEGXLCodecBridge.swift in Sources */,
 			);
 		};
 		F1142FC19306488AA4EE7CDF /* Sources */ = {
@@ -11454,6 +11504,7 @@
 				BDA1D4311D6D458690285FD8 /* IsiXNetwork.swift in Sources */,
 				0F05D7493CAD4015BDC141A0 /* IsiXEvents.swift in Sources */,
 				6FC567C616024E8798D31EE6 /* IsiXViewerInteraction.swift in Sources */,
+				61C81E9E119EA023BA6302A2 /* IsiXMPR.swift in Sources */,
 				BA26F67A023E4B00BF615943 /* IsiXHostInterface.swift in Sources */,
 				FBCC4BE089E54E91B35AE5E6 /* IsiXImage.swift in Sources */,
 				A39F393E74014D29B97742D4 /* IsiXPlugin.swift in Sources */,
@@ -12656,7 +12707,7 @@
 			repositoryURL = "https://github.com/ThalesMMS/DICOM-Swift.git";
 			requirement = {
 				kind = exactVersion;
-				version = "4.1.1";
+				version = "4.2.0";
 			};
 		};
 		C81C36F62C064729A4B67E7C /* XCRemoteSwiftPackageReference "swift-nio" */ = {
@@ -12731,6 +12782,16 @@
 			package = 767674E44A0580448CFF161B /* DICOM-Swift */;
 			productName = DicomSEG;
 		};
+		6A04E8C7DFF51BD060CDC1F5 /* DicomJPEGXLCodec */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 767674E44A0580448CFF161B /* DICOM-Swift */;
+			productName = DicomJPEGXLCodec;
+		};
+		BFBE67CCD06334CDBAF12BA6 /* DicomJPEGXLCodec */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 767674E44A0580448CFF161B /* DICOM-Swift */;
+			productName = DicomJPEGXLCodec;
+		};
 		08DC8BE12BE6474989BE7FDB /* IsiXStorage */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 65A9D0F1EA5A4698A7834020 /* XCLocalSwiftPackageReference "Modules" */;
@@ -12760,6 +12821,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 65A9D0F1EA5A4698A7834020 /* XCLocalSwiftPackageReference "Modules" */;
 			productName = IsiXPluginLoading;
+		};
+		51C81E9E119EA023BA6302A3 /* IsiXPluginCatalog */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 65A9D0F1EA5A4698A7834020 /* XCLocalSwiftPackageReference "Modules" */;
+			productName = IsiXPluginCatalog;
 		};
 		3C7B2A940943A56A08463EB6 /* IsiXImaging */ = {
 			isa = XCSwiftPackageProductDependency;

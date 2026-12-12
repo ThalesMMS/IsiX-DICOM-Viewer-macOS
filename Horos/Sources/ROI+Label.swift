@@ -207,11 +207,20 @@ extension ROI {
         return placed
     }
 
-    /// Whether the label is shown: not for a hidden ROI nor a calcium score,
-    /// and, as the preferences say, only for a selected ROI or the one under
-    /// the pointer; never for a polygon, pencil or brush being drawn.
+    /// An angle that does not have its three points yet: it has no value to
+    /// write, and no label. The ROI's own choice (`displayTextualData`) is
+    /// left as it is, and holds again once the angle is complete.
+    var isAngleIncomplete: Bool {
+        _type == .tAngle && _points.count != 3
+    }
+
+    /// Whether the label is shown: not for a ROI whose label was switched off
+    /// (`displayTextualData`), a hidden ROI, a calcium score or an angle
+    /// without its three points, and, as the preferences say, only for a
+    /// selected ROI or the one under the pointer; never for a polygon, pencil
+    /// or brush being drawn.
     @objc public var isTextualDataDisplayed: Bool {
-        if !_displayTextualData { return false }
+        if !_displayTextualData || isAngleIncomplete { return false }
         if _hidden { return false }
         // No text for a calcium score.
         if _displayCalciumScoring { return false }
@@ -263,7 +272,7 @@ extension ROI {
             drawRect = .zero
             return
         }
-        if !_displayTextualData {
+        if !_displayTextualData || isAngleIncomplete {
             drawRect = .zero
             return
         }
@@ -727,7 +736,10 @@ extension ROI {
             }
 
             var location: [Float] = [0, 0, 0]
-            viewImage?.convertX(Float(_rect.origin.x), pixY: Float(_rect.origin.y), toDICOMCoords: &location, pixelCenter: true)
+            if let image = viewImage {
+                image.convertX(Float(_rect.origin.x), pixY: Float(_rect.origin.y), toDICOMCoords: &location,
+                               pixelCenter: image.originIsFirstPixelCentre)
+            }
             _textualBoxLine5 = String(format: NSLocalizedString("3D Pos: X:%0.3f mm Y:%0.3f mm Z:%0.3f mm", comment: ""),
                                       Double(location[0]), Double(location[1]), Double(location[2])) as NSString
         }

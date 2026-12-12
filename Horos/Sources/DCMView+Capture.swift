@@ -44,7 +44,8 @@ import IsiXPreferences
 // The capture, export and print block of DCMView is implemented in Swift: an
 // extension of DCMView, with the same selectors. The view gathers what only it
 // knows (what it draws, its geometry, its pixels, the windows of the other
-// viewers, the database objects) and writes the DICOM file; the rules of a
+// viewers, the database objects); ViewSecondaryCapture writes the DICOM file
+// of a capture through the view's exporter; the rules of a
 // capture (its tiles, its cropping, the form of its samples, its square pixels,
 // its thumbnail, the placing of several viewers) are ViewCaptureRequest's and
 // the buffer arithmetic CaptureRaster's, in IsiXImaging. Every buffer returned
@@ -63,6 +64,18 @@ public class DCMExportPlugin: NSObject {
     @objc(seriesName)
     public func seriesName() -> String? {
         return nil
+    }
+}
+
+/// A capture is positioned at the centre of its first pixel, including
+/// when the renderer specifies the origin at the corner of that pixel.
+private func writeCaptureOrigin(of dcm: DCMPix, to origin: UnsafeMutablePointer<Float>) {
+    if dcm.originIsFirstPixelCentre {
+        origin[0] = Float(dcm.originX)
+        origin[1] = Float(dcm.originY)
+        origin[2] = Float(dcm.originZ)
+    } else {
+        dcm.convertX(0.5, pixY: 0.5, toDICOMCoords: origin, pixelCenter: false)
     }
 }
 
@@ -300,8 +313,8 @@ extension DCMView {
                 }
 
                 if let imOrigin {
-                    let tempPt = self.convert(fromUpLeftView2GL: smartCroppedRect.origin)
-                    self.curDCM?.convertX(Float(tempPt.x), pixY: Float(tempPt.y), toDICOMCoords: imOrigin, pixelCenter: true)
+                    // The position of a picture is the centre of its first pixel.
+                    PlanePictureOrigin.firstPixelCentre(of: self, corner: smartCroppedRect.origin, into: imOrigin)
                 }
 
                 if let imSpacing {
@@ -415,11 +428,7 @@ extension DCMView {
             }
 
             if let dcm {
-                if let imOrigin {
-                    imOrigin[0] = Float(dcm.originX)
-                    imOrigin[1] = Float(dcm.originY)
-                    imOrigin[2] = Float(dcm.originZ)
-                }
+                if let imOrigin { writeCaptureOrigin(of: dcm, to: imOrigin) }
                 if let imSpacing {
                     imSpacing[0] = Float(dcm.pixelSpacingX)
                     imSpacing[1] = Float(dcm.pixelSpacingY)
@@ -569,7 +578,7 @@ extension DCMView {
         case .notResized:
             NSLog("********* spp != 3 I'll NOT resize")
         case .square(let side):
-            if let thumbnail = self.captureThumbnail(data, width: width, height: height, size: side, zeroed: false) {
+            if let thumbnail = ViewSecondaryCapture.thumbnail(data, width: width, height: height, size: side, zeroed: false) {
                 free(data)
                 data = thumbnail
                 width = side
@@ -590,19 +599,6 @@ extension DCMView {
         return image
     }
 
-    /// The `size` × `size` thumbnail of the centre of an RGB capture, in a
-    /// new buffer, or nil when it cannot be allocated.
-    private func captureThumbnail(_ data: UnsafeMutablePointer<UInt8>, width: Int, height: Int, size: Int,
-                                  zeroed: Bool) -> UnsafeMutablePointer<UInt8>? {
-        let spp = 3
-        let square = CaptureRaster.centredSquare(width: width, height: height)
-        let crop = data + spp * square.x + spp * square.y * width
-        guard let dest = zeroed ? calloc(size * size * spp, 1) : malloc(size * size * spp) else { return nil }
-        CaptureRaster.scaleRGB(crop, width: square.side, height: square.side, sourceRowBytes: width * spp,
-                               into: dest, destinationWidth: size, destinationHeight: size)
-        return dest.assumingMemoryBound(to: UInt8.self)
-    }
-
     @objc(exportDCMCurrentImage:size:)
     public dynamic func exportDCMCurrentImage(_ exportDCM: DICOMExport!, size: Int32) -> [AnyHashable: Any]! {
         return self.exportDCMCurrentImage(exportDCM, size: size, views: nil, viewsRect: nil)
@@ -617,103 +613,13 @@ extension DCMView {
 
     /// Writes what the view shows (or the views of several viewers, placed
     /// as their windows are) as a DICOM secondary capture through
-    /// `exportDCM`, with the bars and annotations the capture preferences
-    /// keep. Returns ["file": path], or an empty dictionary when no file was
-    /// written.
+    /// `exportDCM` (ViewSecondaryCapture). Returns ["file": path], or an
+    /// empty dictionary when no file was written.
     @objc(exportDCMCurrentImage:size:views:viewsRect:exportSpacingAndOrigin:)
     public dynamic func exportDCMCurrentImage(_ exportDCM: DICOMExport!, size: Int32, views: [Any]!, viewsRect: [Any]!,
                                               exportSpacingAndOrigin: Bool) -> [AnyHashable: Any]! {
-        var f: String?
-        var o = [Float](repeating: 0, count: 9)
-        var imOrigin = [Float](repeating: 0, count: 3), imSpacing = [Float](repeating: 0, count: 2)
-        var width = 0, height = 0, spp = 0, bpp = 0
-
-        let preferences = PreferencesSource.process.preferences
-        let annotCopy = preferences[ViewerPreferences.annotations]
-        let clutBarsCopy = preferences[ViewerPreferences.clutBars]
-        let bars = ViewCaptureRequest.secondaryCaptureBars(
-            keepsCLUTBars: preferences.bool(forKey: "keepCLUTBarsForSecondaryCapture"),
-            current: clutBarsCopy, hidden: Int(barHide))
-        DCMView.setCLUTBARS(Int32(truncatingIfNeeded: bars), annotations: Int32(annotGraphics))
-
-        let request = ViewCaptureRequest.secondaryCapture
-        let viewCount = views?.count ?? 0
-        let assembled = ViewCaptureRequest.assemblesViews(viewCount: viewCount, rectCount: viewsRect?.count ?? 0)
-        var data: UnsafeMutablePointer<UInt8>?
-        if assembled {
-            data = self.getRawPixelsWidth(&width, height: &height, spp: &spp, bpp: &bpp,
-                                          screenCapture: request.screenCapture, force8bits: request.force8bits,
-                                          removeGraphical: request.removeGraphical, squarePixels: request.squarePixels,
-                                          allTiles: request.allTiles, allowSmartCropping: request.allowSmartCropping,
-                                          origin: &imOrigin, spacing: &imSpacing, offset: nil, isSigned: nil,
-                                          views: views, viewsRect: viewsRect)
-        } else {
-            data = self.getRawPixelsViewWidth(&width, height: &height, spp: &spp, bpp: &bpp,
-                                              screenCapture: request.screenCapture, force8bits: request.force8bits,
-                                              removeGraphical: request.removeGraphical,
-                                              squarePixels: request.squarePixels,
-                                              allowSmartCropping: request.allowSmartCropping,
-                                              origin: &imOrigin, spacing: &imSpacing, offset: nil, isSigned: nil)
-        }
-
-        if var pixels = data {
-            switch ViewCaptureRequest.thumbnail(size: size, samplesPerPixel: spp) {
-            case .asCaptured:
-                break
-            case .notResized:
-                NSLog("********* spp != 3 I'll NOT resize")
-            case .square(let side):
-                let geometry = ViewCaptureRequest.thumbnailGeometry(width: width, height: height, size: size)
-                if let thumbnail = self.captureThumbnail(pixels, width: width, height: height, size: side, zeroed: true) {
-                    free(pixels)
-                    pixels = thumbnail
-                    width = side
-                    height = side
-
-                    // The spacing and origin of the thumbnail.
-                    let tempPt = self.convert(fromUpLeftView2GL: geometry.origin)
-                    self.curDCM?.convertX(Float(tempPt.x), pixY: Float(tempPt.y), toDICOMCoords: &imOrigin, pixelCenter: true)
-                    imSpacing[0] /= geometry.rescale
-                    imSpacing[1] /= geometry.rescale
-                }
-            }
-
-            exportDCM?.setSourceFile(self.imageObj()?.completePath())
-
-            var thickness: Float = 0, location: Float = 0
-            self.getThickSlabThickness(&thickness, location: &location)
-            exportDCM?.setSliceThickness(Double(thickness))
-            exportDCM?.setSlicePosition(location)
-
-            if viewCount <= 1 {
-                self.orientationCorrected(toView: &o)
-                exportDCM?.setOrientation(&o)
-            }
-
-            if ViewCaptureRequest.writesSpacingAndOrigin(asked: exportSpacingAndOrigin) {
-                SyncedSlab(shownIn: self).moveToCentre(&imOrigin, from: self.curDCM)
-                exportDCM?.setPosition(&imOrigin)
-                exportDCM?.setPixelSpacing(imSpacing[0], imSpacing[1])
-            }
-            exportDCM?.setPixelData(pixels, samplesPerPixel: Int32(truncatingIfNeeded: spp),
-                                    bitsPerSample: Int32(truncatingIfNeeded: bpp), width: width, height: height)
-            exportDCM?.setModalityAsSource(false)
-
-            f = exportDCM?.writeDCMFile(nil, withExportDCM: self.dcmExportPlugin)
-            if f == nil {
-                HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
-                                            message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""),
-                                            defaultButton: NSLocalizedString("OK", comment: ""),
-                                            alternateButton: nil, otherButton: nil)
-            }
-
-            free(pixels)
-        }
-
-        DCMView.setCLUTBARS(Int32(truncatingIfNeeded: clutBarsCopy), annotations: Int32(truncatingIfNeeded: annotCopy))
-
-        guard let f else { return [:] }
-        return ["file": f]
+        ViewSecondaryCapture(view: self).write(through: exportDCM, size: size, views: views, viewsRect: viewsRect,
+                                               exportSpacingAndOrigin: exportSpacingAndOrigin)
     }
 
     @objc(nsimage)

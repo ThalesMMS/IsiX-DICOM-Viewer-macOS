@@ -405,6 +405,19 @@ import ObjectiveC
         return (plan, nil)
     }
 
+    /// What a Length's payload says of the image of `pixes` nearest the
+    /// patient point `point`, the one its end is placed on.
+    private static func nearestReference(to point: [Double], in pixes: [Any]) -> [AnyHashable: Any] {
+        let numbers = point.map { NSNumber(value: $0) }
+        var nearest: (pix: DCMPix, depth: Double)?
+        for case let pix as DCMPix in pixes {
+            var depth = 0.0
+            _ = HorosVolumeLengthROI.projectPoint(numbers, pix: pix, depth: &depth)
+            if depth.isFinite, abs(depth) < (nearest?.depth ?? .infinity) { nearest = (pix, abs(depth)) }
+        }
+        return HorosVolumeLengthROI.reference(for: nearest?.pix) ?? [:]
+    }
+
     /// The ROIs of a slice the interchange export would write, in its order:
     /// record j of a plan's source slice is ROI j here.
     private func interchangeableROIs(movie: Int, slice: Int) -> [ROI] {
@@ -412,7 +425,7 @@ import ObjectiveC
               slice >= 0, slice < pixes.count, let pix = pixes[slice] as? DCMPix else { return [] }
         let slices = viewer.roiList(movie) as? [Any] ?? []
         let rois = slice < slices.count ? (slices[slice] as? [Any] ?? []) : []
-        return rois.compactMap { $0 as? ROI }.filter { viewer.interchangeROI(for: $0, pix: pix) != nil }
+        return rois.compactMap { $0 as? ROI }.filter { ViewerROIInterchange.takesRecord($0, image: slice) && viewer.interchangeROI(for: $0, pix: pix) != nil }
     }
 
     /// Creates the placed ROIs (new objects, with their provenance in the
@@ -454,6 +467,18 @@ import ObjectiveC
                 record.comments = comments + "\n" + placement.provenance
             } else {
                 record.comments = placement.provenance
+            }
+            if record.volumeLength != nil || record.volumePath != nil {
+                // A measurement in the patient is registered on its time
+                // point, which shows it on every image, as a drawn one is.
+                guard let series = targetPix.imageObj()?.series?.seriesDICOMUID, let frame = targetPix.frameofReferenceUID,
+                      let payload = GuidedROICopy.copiedPayload(of: record, placement: placement, series: series, frameOfReference: frame,
+                                                               references: placement.patientPoints.map { Self.nearestReference(to: $0, in: targetPixes) }) else { continue }
+                if record.volumePath != nil { record.volumePath = payload } else { record.volumeLength = payload }
+                guard let roi = viewer.roi(fromInterchangeROI: record, pix: targetPix) as? HorosVolumeLengthROI else { continue }
+                viewer.add(roi, movieIndex: placement.targetTemporalIndex)
+                added += 1
+                continue
             }
             guard let roi = viewer.roi(fromInterchangeROI: record, pix: targetPix),
                   place(roi, placement.targetTemporalIndex, placement.targetImageIndex) else { continue }

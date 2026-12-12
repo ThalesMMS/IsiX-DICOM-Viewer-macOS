@@ -178,11 +178,12 @@ func makePix(_ axis: Int, _ angle: Float, _ position: Float) -> DCMPix {
 }
 /// What -[DCMView computeSliceIntersection:...] does: the module, with the
 /// image's conversions.
-func intersection(_ source: DCMPix, shown: DCMPix, vector: UnsafeMutablePointer<Float>, origin: UnsafeMutablePointer<Float>) -> [Float] {
+func intersection(_ source: DCMPix, shown: DCMPix, vector: UnsafeMutablePointer<Float>, origin: UnsafeMutablePointer<Float>,
+                  sourceCentre: Bool = true, shownCentre: Bool = true) -> [Float] {
     var sft = [Float](repeating: 0, count: 6)
     PlaneGeometry.sliceIntersection(width: Float(source.pwidth), height: Float(source.pheight), normal: vector + 6, point: origin,
-                                    toDICOM: { x, y, d in source.convertPix(x: x, y: y, to: d, pixelCenter: true) },
-                                    toSlice: { d, s in shown.convertDICOM(d, toSlice: s, pixelCenter: true) },
+                                    toDICOM: { x, y, d in source.convertPix(x: x, y: y, to: d, pixelCenter: sourceCentre) },
+                                    toSlice: { d, s in shown.convertDICOM(d, toSlice: s, pixelCenter: shownCentre) },
                                     into: &sft)
     return sft
 }
@@ -218,6 +219,15 @@ dst.setPlane(o, origin: [0, 0, 0], spacingX: 1, spacingY: 1)
 var vector = o, origin: [Float] = [0, 0, 0]
 let line = intersection(src, shown: dst, vector: &vector, origin: &origin)
 check(abs(line[0] - 8.5) < 1e-5 && abs(line[3] - 8.5) < 1e-5, "the sagittal plane at x = 8 crosses the axial image at 8.5 mm")
+// Through the interior of the sagittal image, so the intersection has two distinct ends.
+origin[2] = 8
+for a in [true, false] { for b in [true, false] {
+    let cut = intersection(src, shown: dst, vector: &vector, origin: &origin, sourceCentre: a, shownCentre: b)
+    let x: Float = b ? 8.5 : 8
+    let y: Float = (b ? 0.5 : 0) - (a ? 0.5 : 0)
+    check(abs(cut[0] - x) < 1e-5 && abs(cut[3] - x) < 1e-5, "the destination places the line")
+    check(abs(min(cut[1], cut[4]) - y) < 1e-5, "the source places the edge")
+}}
 print("PASS: orthogonal/oblique planes, anisotropic spacing, repeat stability and pixel-center convention")
 '''
 

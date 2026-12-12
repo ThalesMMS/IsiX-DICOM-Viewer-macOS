@@ -161,24 +161,27 @@ private func registeredPreferences() -> MemoryPreferences {
         #expect(!store[key])
     }
 
-    @Test func aPreviousExamIsComparedWithTheDatabaseAndALoneWindowKeepsItsColoursUnlessAsked() {
+    @Test func aPreviousExamIsComparedWithTheDatabaseAndALoneWindowHasItsColoursUnlessTurnedOff() {
         // Registered: the newest study of the patient in the database is the reference (0).
         let reference = ViewerPreferences.previousExamReference
         // An integer, as the pop-up bound to it writes it, and not the text of one.
         let registered = reference.registration?.value(in: testEnvironment)
         #expect(reference.name == "PreviousExamReference" && !(registered is String) && (registered as? NSNumber)?.intValue == 0)
         #expect(registered.map { CFGetTypeID($0 as CFTypeRef) } == CFNumberGetTypeID())
-        // Registered off: a window alone on screen has only "Previous" on its image.
+        // Registered on: a window alone on screen that shows a previous exam has its colours, as "Previous" on
+        // its image says. A Boolean, as the check bound to it writes it.
         let colours = ViewerPreferences.previousExamColoursLoneWindow
-        #expect(colours.name == "PreviousExamColoursLoneWindow" && colours.registration?.value(in: testEnvironment) as? Bool == false)
+        let lone = colours.registration?.value(in: testEnvironment)
+        #expect(colours.name == "PreviousExamColoursLoneWindow" && lone as? Bool == true)
+        #expect(lone.map { CFGetTypeID($0 as CFTypeRef) } == CFBooleanGetTypeID())
         for name in [reference.name, colours.name] {
             #expect(DefaultPreferences.catalog.contains { $0.name == name })
         }
         let store = registeredPreferences()
-        #expect(store[reference] == 0 && !store[colours])
+        #expect(store[reference] == 0 && store[colours])
         store.set(1, for: reference)
-        store.set(true, for: colours)
-        #expect(store[reference] == 1 && store[colours])
+        store.set(false, for: colours)
+        #expect(store[reference] == 1 && !store[colours])
         // A choice stored as text, as it was registered before, is the same choice.
         store.set("0", forKey: reference.name)
         #expect(store[reference] == 0)
@@ -186,5 +189,63 @@ private func registeredPreferences() -> MemoryPreferences {
         #expect(store[reference] == 1)
         #expect(MemoryPreferences(["PreviousExamReference": "1"], registered: ["PreviousExamReference": 0])[reference] == 1)
         #expect(MemoryPreferences(registered: ["PreviousExamReference": "0"])[reference] == 0)
+    }
+
+    /// The colours of a window alone on screen were off as registered before they were on. A user who never
+    /// touched the check stored nothing, and has them now; one who turned it on and off again stored false, and
+    /// keeps that choice: in UserDefaults the user's own domain is read before the registered values, which the
+    /// application registers again beneath it at every launch.
+    @Test func aLoneWindowTurnedOffStaysOffBeneathTheRegisteredValue() throws {
+        let domain = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("IsiXPreferencesTests.lone.\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))").path
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(atPath: domain + ".plist")
+        }
+        let colours = ViewerPreferences.previousExamColoursLoneWindow
+        // Only this key is registered: the registered values may be shared by every UserDefaults of the process,
+        // and no other test reads this one from them.
+        let registered = try #require(colours.registration?.value(in: testEnvironment))
+        defaults.register(defaults: [colours.name: registered])
+        #expect(defaults[colours], "nothing stored: on, as registered")
+        // Unchecked in the Viewers pane: its binding stores false in the user's domain.
+        defaults.set(false, forKey: colours.name)
+        // The next launch registers the same value again, beneath the user's.
+        defaults.register(defaults: [colours.name: registered])
+        #expect(!defaults[colours])
+        #expect(defaults.persistentDomain(forName: domain)?[colours.name] as? Bool == false)
+        // Checked again: on, stored as the user's.
+        defaults.set(true, forKey: colours.name)
+        #expect(defaults[colours])
+    }
+
+    /// The mouse's sensitivity is reduced for measuring and for zoom apart: a preference each, both off as
+    /// registered, and one factor for the two. The preference that reduced both at once is no longer in the
+    /// catalog, and what it stored turns neither on.
+    @Test func theSensitivityIsReducedForMeasuringAndForZoomApart() {
+        let measuring = ViewerPreferences.preciseMouseForMeasuring, zoom = ViewerPreferences.preciseMouseForZoom
+        #expect(measuring.name == "PreciseMouseForMeasuring" && zoom.name == "PreciseMouseForZoom")
+        for key in [measuring, zoom] {
+            // A Boolean, as the check bound to it writes it.
+            let registered = key.registration?.value(in: testEnvironment)
+            #expect(registered as? Bool == false)
+            #expect(registered.map { CFGetTypeID($0 as CFTypeRef) } == CFBooleanGetTypeID())
+            #expect(DefaultPreferences.catalog.contains { $0.name == key.name })
+        }
+        let former = PreferenceKey<Bool>("PreciseMouseForMeasuringAndZoom", registered: false)
+        #expect(!DefaultPreferences.catalog.contains { $0.name == former.name })
+        #expect(DefaultPreferences.catalog.contains { $0.name == ViewerPreferences.preciseMouseFactor.name })
+
+        let store = registeredPreferences()
+        #expect(!store[measuring] && !store[zoom])
+        #expect(store[ViewerPreferences.preciseMouseFactor.reading(as: Double.self)] == 0.5)
+        store.set(true, for: former)
+        #expect(!store[measuring] && !store[zoom])
+        store.set(true, for: measuring)
+        #expect(store[measuring] && !store[zoom])
+        store.set(false, for: measuring)
+        store.set(true, for: zoom)
+        #expect(!store[measuring] && store[zoom])
     }
 }

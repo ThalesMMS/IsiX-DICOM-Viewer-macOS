@@ -126,6 +126,12 @@ import IsiXPreferences
 
     let metaDataDict: NSMutableDictionary?
     var rotateRawDataBy90degrees = false
+    /// How the caller's pixels stand to the source's: mirrored and turned (a
+    /// view flipped or turned), other values on its grid (a thick slab, a
+    /// fusion), or a plane of their own. For the next write alone: each write
+    /// goes back to the source's own pixels, so that an exporter shared by
+    /// several views does not lend one view's flip to another's pixels.
+    final var pixelTransform = SecondaryCaptureExport.PixelTransform.identity
     /// Where the choice of the DCMTK writer is read: the preferences of the process.
     private final let preferences: any PreferenceStore = PreferencesSource.process.preferences
 
@@ -219,6 +225,37 @@ import IsiXPreferences
 
     @objc(setModalityAsSource:)
     func setModalityAsSource(_ v: Bool) { horos_modalityAsSource = v }
+
+    /// The next writes place their image nowhere until told again: no
+    /// orientation, position, slice location, thickness or pixel spacing.
+    /// Each of these is kept from one write to the next once set, for the
+    /// images of a series that share it; a caller whose image has none of
+    /// its own (a picture of several viewers side by side) clears them, or
+    /// its image carried those of the image an earlier write had.
+    final func clearGeometry() {
+        horos_orientation = [0, 0, 0, 0, 0, 0]
+        horos_positionSet = false
+        horos_slicePositionSet = false
+        horos_sliceThickness = 0
+        horos_spacingX = 0
+        horos_spacingY = 0
+    }
+
+    /// The next write is of pixels on a plane of their own
+    /// (`PixelTransform.reformatted`): a rendering of the volume, a plane cut
+    /// through it or a curved one, written over the file of one of the slices
+    /// it was made from. Said by the exports of the 3D windows, whose picture
+    /// is never that slice, even when it has its matrix and its orientation.
+    final func writeNextAsPlaneOfItsOwn() { pixelTransform = .reformatted }
+
+    /// The next write is of other values than the source image's on its own
+    /// rows and columns (`PixelTransform.derived()`): an image computed from
+    /// several images of a series, or one a plugin computed, written over the
+    /// file of an image it shares its matrix and orientation with. Said by
+    /// the callers that write such values: the shutter, the collimator and
+    /// the overlay planes of that one image are not theirs, while the sides
+    /// of the patient its rows and columns name still are.
+    final func writeNextAsDerivedValues() { pixelTransform = SecondaryCaptureExport.PixelTransform.identity.derived() }
 
     // MARK: - Pixels
 
@@ -323,6 +360,7 @@ import IsiXPreferences
 
     @objc(writeDCMFile:withExportDCM:)
     func writeDCMFile(_ dstPath: String!, withExportDCM dcmExport: DCMExportPlugin!) -> String! {
+        defer { pixelTransform = .identity }
         if let refusal = SecondaryCaptureExport.refusal(samplesPerPixel: horos_samplesPerPixel,
                                                         bitsPerSample: horos_bitsPerSample) {
             NSLog("%@", refusal)
@@ -342,7 +380,10 @@ import IsiXPreferences
         }
     }
 
-    /// The write itself, once the pixels are known to be writable.
+    /// The write itself, once the pixels are known to be writable. The
+    /// pixels are squared and turned once a write: when the source's pixel
+    /// data cannot be written uncompressed here, the same pixels, numbered
+    /// the same, are written again over a decompressed copy of the source.
     final func writeSecondaryCapture(_ requestedPath: String?) throws -> String? {
         guard preferences[ApplicationPreferences.useDCMTKForDicomExport] else { return nil }
         if horos_spacingX != 0 && horos_spacingY != 0 && horos_spacingX != horos_spacingY && horos_bitsPerSample == 16 {
@@ -350,19 +391,53 @@ import IsiXPreferences
         }
         if rotateRawDataBy90degrees { turnQuarter() }
 
-        guard let layout = SecondaryCaptureExport.bitLayout(bitsPerSample: horos_bitsPerSample) else {
+        guard SecondaryCaptureExport.bitLayout(bitsPerSample: horos_bitsPerSample) != nil else {
             NSLog("Unsupported bps: %ld", horos_bitsPerSample)
             return nil
         }
-        _ = layout
+        let instanceNumber = horos_instanceNumber
+        guard let file = try assembledFile(instanceNumber: instanceNumber) else { return nil }
+        horos_instanceNumber = instanceNumber + 1
+        if case .written(let path) = write(file, to: requestedPath) { return path }
+
+        // The source's pixel data cannot become explicit little endian through
+        // the codecs of the process: once, over a copy of the source that the
+        // database's decompression rewrote.
+        guard !horos_triedToDecompress, let source = horos_sourcePath else { return nil }
+        NSLog("------ dcmtkFileFormat->canWriteXfer( EXS_LittleEndianExplicit) failed: try to decompress the file")
+        let manager = FileManager.default
+        let tmpFile = (manager.tmpDirPath() as NSString).appendingPathComponent((source as NSString).lastPathComponent)
+        try? manager.removeItem(atPath: tmpFile)
+        try? manager.copyItem(atPath: source, toPath: tmpFile)
+        _ = DatabaseIngest.process.fileConverting(of: nil).convertNow([tmpFile], mode: .decompress, into: nil)
+        guard manager.fileExists(atPath: tmpFile) else { return nil }
+        // The copy stands for the source during this write only: the next
+        // write of the exporter reads its own source, and may decompress it.
+        horos_triedToDecompress = true
+        horos_sourcePath = tmpFile
+        defer {
+            try? manager.removeItem(atPath: tmpFile)
+            horos_sourcePath = source
+            horos_triedToDecompress = false
+        }
+        guard let decompressed = try assembledFile(instanceNumber: instanceNumber),
+              case .written(let path) = write(decompressed, to: requestedPath) else { return nil }
+        return path
+    }
+
+    /// The dataset of a write numbered `instanceNumber`: the source file read
+    /// whole, or the header of an image without a DICOM source, with the
+    /// image written over it. Nil when no header could be made.
+    final func assembledFile(instanceNumber: Int32) throws -> IsiXDCMTKFile? {
         horos_file = nil
         let file = IsiXDCMTKFile()
         horos_file = file
 
-        var succeed = false
+        var succeed = false, readSource = false
         if let source = horos_sourcePath {
             if DicomFile.isDICOMFile(source) {
                 succeed = (try? file.read(fileAtPath: source)) != nil
+                readSource = succeed
             } else if let dicomFile = DicomFile(source) {
                 succeed = try SecondaryCaptureDataset.writeHeader(into: file.dataset,
                                                                   values: SecondaryCaptureDataset.headerValues(of: dicomFile))
@@ -377,42 +452,29 @@ import IsiXPreferences
 
         SecondaryCaptureDataset.writeImage(into: file, image: currentImage(), pixels: horos_data!,
                                            seriesUID: horos_seriesUID, seriesDescription: horos_seriesDescription,
-                                           seriesNumber: horos_seriesNumber, instanceNumber: horos_instanceNumber,
-                                           modalityAsSource: horos_modalityAsSource)
-        horos_instanceNumber += 1
-
-        var destination = requestedPath
-        let explicitLittleEndian = "1.2.840.10008.1.2.1"
-        _ = file.changeRepresentation(toTransferSyntax: explicitLittleEndian)
-        if file.canWriteTransferSyntax(explicitLittleEndian) {
-            // Into the current database when no path is given.
-            if destination == nil {
-                destination = DatabaseIngest.process.browserDatabase?.uniquePathForNewDataFile(withExtension: "dcm")
-            }
-            if (try? file.write(toPath: destination ?? "", transferSyntax: explicitLittleEndian,
-                                removingPadding: true)) == nil {
-                NSLog("******* dcmtkFileFormat->saveFile failed")
-            }
-        } else if !horos_triedToDecompress, let source = horos_sourcePath {
-            NSLog("------ dcmtkFileFormat->canWriteXfer( EXS_LittleEndianExplicit) failed: try to decompress the file")
-            let manager = FileManager.default
-            let tmpFile = (manager.tmpDirPath() as NSString).appendingPathComponent((source as NSString).lastPathComponent)
-            try? manager.removeItem(atPath: tmpFile)
-            try? manager.copyItem(atPath: source, toPath: tmpFile)
-            _ = DatabaseIngest.process.fileConverting(of: nil).convertNow([tmpFile], mode: .decompress, into: nil)
-            if manager.fileExists(atPath: tmpFile) {
-                horos_triedToDecompress = true
-                horos_sourcePath = tmpFile
-                let f = writeDCMFile(requestedPath)
-                try? manager.removeItem(atPath: tmpFile)
-                horos_triedToDecompress = true
-                return f
-            }
-        }
-        return destination
+                                           seriesNumber: horos_seriesNumber, instanceNumber: instanceNumber,
+                                           modalityAsSource: horos_modalityAsSource, overDICOMSource: readSource)
+        return file
     }
 
-    /// The image as SecondaryCaptureExport describes it.
+    /// `file` written in explicit little endian at `path`, or as a new file
+    /// of the database the browser shows without one: the path, nil when the
+    /// save failed and nothing is there.
+    final func write(_ file: IsiXDCMTKFile, to path: String?) -> SecondaryCaptureWrite {
+        let explicitLittleEndian = "1.2.840.10008.1.2.1"
+        _ = file.changeRepresentation(toTransferSyntax: explicitLittleEndian)
+        guard file.canWriteTransferSyntax(explicitLittleEndian) else { return .notInExplicitLittleEndian }
+        // Into the current database when no path is given.
+        let destination = path ?? DatabaseIngest.process.browserDatabase?.uniquePathForNewDataFile(withExtension: "dcm")
+        if (try? file.write(toPath: destination ?? "", transferSyntax: explicitLittleEndian, removingPadding: true)) == nil {
+            NSLog("******* dcmtkFileFormat->saveFile failed")
+            return .written(nil)
+        }
+        return .written(destination)
+    }
+
+    /// The image as SecondaryCaptureExport describes it. Raw data turned by
+    /// the export is turned once more from the source's place.
     final func currentImage() -> SecondaryCaptureExport.Image {
         SecondaryCaptureExport.Image(width: horos_width, height: horos_height, samplesPerPixel: horos_samplesPerPixel,
                                      bitsPerSample: horos_bitsPerSample, isSigned: horos_isSigned, offset: horos_offset,
@@ -420,7 +482,8 @@ import IsiXPreferences
                                      spacingX: horos_spacingX, spacingY: horos_spacingY,
                                      sliceThickness: horos_sliceThickness, orientation: horos_orientation,
                                      position: horos_positionSet ? horos_position : nil,
-                                     slicePosition: horos_slicePositionSet ? horos_slicePosition : nil)
+                                     slicePosition: horos_slicePositionSet ? horos_slicePosition : nil,
+                                     transform: rotateRawDataBy90degrees ? pixelTransform.turnedClockwise() : pixelTransform)
     }
 
     /// 16-bit pixels resampled to square pixels, the height in the X
@@ -489,4 +552,12 @@ import IsiXPreferences
             NSLog("**** unknown bps during rotate90 DICOMExport")
         }
     }
+}
+
+/// What became of a DICOMExport write: written (at the path, nil when the
+/// save failed), or not writable in explicit little endian as it is, its
+/// source's pixel data in a syntax the codecs of the process cannot decode.
+enum SecondaryCaptureWrite {
+    case written(String?)
+    case notInExplicitLittleEndian
 }

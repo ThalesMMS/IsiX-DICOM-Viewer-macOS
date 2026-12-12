@@ -29,6 +29,12 @@ public enum ROIAssociationStatus: Int {
 /// .rois_series archive stores no SOP Instance UID, Image Position or
 /// orientation, only a 2D origin that every image of a parallel stack shares,
 /// so the archive's own layout is what places its ROIs.
+///
+/// The pixel spacing a JSON document records must be the image's: another
+/// spacing means another image, and the document is refused. An archive is
+/// placed by its layout whatever the spacing it was saved with: a ROI drawn on
+/// a calibrated image, or on an image read with another magnification factor,
+/// still goes on the image at its place, and the viewer says so.
 @objc(HorosROIAssociationPlacement)
 public enum ROIAssociationPlacement: Int {
     /// SOP/frame, Image Position, a unique 2D origin or reorientation.
@@ -96,6 +102,41 @@ public enum ROIAssociationPlacement: Int {
     public var reason: String = ""
     public var points: [[Double]] = []
     public var reoriented: Bool = false
+    /// An archived ROI placed on an image whose pixel spacing is not the one
+    /// it was saved with (beyond `ROIAssociation.spacingTolerance`). The
+    /// spacings are the file's and the open image's, for the warning the
+    /// viewer shows after the import.
+    public var spacingChanged: Bool = false
+    public var savedPixelSpacingX: Double = 0
+    public var savedPixelSpacingY: Double = 0
+    public var openPixelSpacingX: Double = 0
+    public var openPixelSpacingY: Double = 0
+}
+
+/// A ROI the viewer placed on an image of another pixel spacing than the one
+/// it was saved or copied with, and how: what the warning after the import or
+/// the paste says of it.
+public struct ROISpacingChange: Equatable {
+    /// The file the ROI came from; empty for a pasted ROI.
+    public var fileName: String
+    public var savedPixelSpacingX: Double
+    public var savedPixelSpacingY: Double
+    public var openPixelSpacingX: Double
+    public var openPixelSpacingY: Double
+    /// The image has no position in the patient, and the ROI stayed on the
+    /// pixels it was drawn on; otherwise it kept its size and place in
+    /// millimetres.
+    public var keptPixels: Bool
+
+    public init(fileName: String, savedPixelSpacingX: Double, savedPixelSpacingY: Double,
+                openPixelSpacingX: Double, openPixelSpacingY: Double, keptPixels: Bool) {
+        self.fileName = fileName
+        self.savedPixelSpacingX = savedPixelSpacingX
+        self.savedPixelSpacingY = savedPixelSpacingY
+        self.openPixelSpacingX = openPixelSpacingX
+        self.openPixelSpacingY = openPixelSpacingY
+        self.keptPixels = keptPixels
+    }
 }
 
 @objc(HorosROIAssociationPlan)
@@ -161,7 +202,9 @@ public final class ROIAssociation: NSObject {
                 item.image = copyImage(identity)
                 item.points = roi.points.map { [Double($0.pointValue.x), Double($0.pointValue.y)] }
                 item.patientPoints = roi.patientPoints
-                item.volumeLength = roi.volumeLength
+                // A path is matched as a Length is: by its series, frame of
+                // reference and phase.
+                item.volumeLength = roi.volumeLength ?? roi.volumePath
                 item.red = roi.red
                 item.green = roi.green
                 item.blue = roi.blue
@@ -221,11 +264,11 @@ public final class ROIAssociation: NSObject {
                   let index = targets.firstIndex(where: {
                       $0.seriesInstanceUID == series && $0.frameOfReferenceUID == frame && $0.temporalIndex == phase
                   }) else {
-                return fail(binding, .missingReference, "The physical Length belongs to a different series, Frame of Reference, or temporal phase.")
+                return fail(binding, .missingReference, "The measurement in patient coordinates belongs to a different series, Frame of Reference, or temporal phase.")
             }
             binding.status = .mapped
             binding.targetIndex = index
-            binding.reason = "Patient-space Length matched to its series and phase."
+            binding.reason = "Patient-space measurement matched to its series and phase."
             return binding
         }
 
@@ -233,8 +276,8 @@ public final class ROIAssociation: NSObject {
         case .identity:
             break
         case .displayedImage:
-            // The ROI keeps its place in millimetres from the image origin: the
-            // viewer rescales it to the spacing of the image that receives it.
+            // The viewer fits the ROI to the spacing of the image that
+            // receives it, and says so when that spacing is another.
             guard targets.indices.contains(displayedIndex) else {
                 return fail(binding, .insufficient,
                             "ROI \"\(source.name)\" comes from a .roi file, which goes on the displayed image, and no image is displayed.")
@@ -242,6 +285,7 @@ public final class ROIAssociation: NSObject {
             binding.status = .mapped
             binding.targetIndex = displayedIndex
             binding.reason = "Placed on the displayed image."
+            noteSpacing(binding, source.image, targets[displayedIndex])
             return binding
         case .seriesSlot:
             return bindSeriesSlot(source, targets: targets, binding: binding)
@@ -333,13 +377,14 @@ public final class ROIAssociation: NSObject {
                                binding: ROIAssociationBinding) -> ROIAssociationBinding {
         let target = targets[index]
         if orientationsAlign(source.image, target) {
-            if let geometry = geometryProblem(source.image, target) {
+            if let geometry = geometryProblem(source, target) {
                 return fail(binding, .geometryMismatch, geometry)
             }
             binding.status = .mapped
             binding.targetIndex = index
             binding.points = source.points
             binding.reason = "Matched by image identity."
+            noteSpacing(binding, source.image, target)
             return binding
         }
         if cannotReorient(source) {
@@ -413,7 +458,56 @@ public final class ROIAssociation: NSObject {
         binding.status = status
         binding.targetIndex = -1
         binding.reason = reason
+        binding.spacingChanged = false
         return binding
+    }
+
+    /// Marks a placed ROI whose image has another pixel spacing than the one
+    /// it was saved with, with both spacings.
+    private static func noteSpacing(_ binding: ROIAssociationBinding, _ source: ROIAssociationImage,
+                                    _ target: ROIAssociationImage) {
+        guard spacingDiffers(source.pixelSpacingX, source.pixelSpacingY,
+                             target.pixelSpacingX, target.pixelSpacingY) else { return }
+        binding.spacingChanged = true
+        binding.savedPixelSpacingX = source.pixelSpacingX
+        binding.savedPixelSpacingY = source.pixelSpacingY
+        binding.openPixelSpacingX = target.pixelSpacingX
+        binding.openPixelSpacingY = target.pixelSpacingY
+    }
+
+    /// Whether two pixel spacings differ by more than `spacingTolerance`, in
+    /// proportion, on either axis. A spacing of 0 is unknown and differs from none.
+    @objc public static func spacingDiffers(_ savedX: Double, _ savedY: Double,
+                                            _ openX: Double, _ openY: Double) -> Bool {
+        guard savedX > 0, savedY > 0, openX > 0, openY > 0 else { return false }
+        return relativeDifference(savedX, openX) > spacingTolerance
+            || relativeDifference(savedY, openY) > spacingTolerance
+    }
+
+    /// The lines of the warning that follows an archive import or a paste
+    /// whose ROIs were saved or copied on images of another pixel spacing: one
+    /// per file, pair of spacings and way of placing, in the order the ROIs
+    /// were met. A change without a file name is a pasted ROI. `locale` writes
+    /// the decimals.
+    public static func spacingNotes(_ changes: [ROISpacingChange], locale: Locale = .current) -> [String] {
+        var distinct: [ROISpacingChange] = []
+        for change in changes where !distinct.contains(change) {
+            distinct.append(change)
+        }
+        return distinct.map { change in
+            let saved = String(format: "%.4f x %.4f", locale: locale, change.savedPixelSpacingX, change.savedPixelSpacingY)
+            let open = String(format: "%.4f x %.4f", locale: locale, change.openPixelSpacingX, change.openPixelSpacingY)
+            if change.fileName.isEmpty {
+                let format = change.keptPixels
+                    ? NSLocalizedString("Copied at %@ mm, pasted on an image of %@ mm. The ROIs stay on the same pixels, as the image has no position in the patient.", comment: "")
+                    : NSLocalizedString("Copied at %@ mm, pasted on an image of %@ mm. The ROIs keep their size and position in millimetres.", comment: "")
+                return String(format: format, saved, open)
+            }
+            let format = change.keptPixels
+                ? NSLocalizedString("%@: %@ mm in the file, %@ mm in the open image. The ROIs stay on the same pixels, as the image has no position in the patient.", comment: "")
+                : NSLocalizedString("%@: %@ mm in the file, %@ mm in the open image. The ROIs keep their size and position in millimetres.", comment: "")
+            return String(format: format, change.fileName, saved, open)
+        }
     }
 
     private static func sopKey(_ image: ROIAssociationImage) -> String? {
@@ -456,19 +550,20 @@ public final class ROIAssociation: NSObject {
         return abs(simd_dot(sn, tn)) >= orientationDotTolerance
     }
 
-    private static func geometryProblem(_ source: ROIAssociationImage, _ target: ROIAssociationImage) -> String? {
-        if source.rows > 0, source.columns > 0,
-           (source.rows != target.rows || source.columns != target.columns) {
-            return "The document expects \(source.columns)x\(source.rows) pixels but the open image is \(target.columns)x\(target.rows)."
+    /// Why the image matched by identity is not the one `source` was saved on.
+    /// The spacing refuses only a ROI placed by identity: an archive's ROI is
+    /// placed by the archive's layout, and its binding is marked instead
+    /// (`noteSpacing`).
+    private static func geometryProblem(_ source: ROIAssociationItem, _ target: ROIAssociationImage) -> String? {
+        let image = source.image
+        if image.rows > 0, image.columns > 0,
+           (image.rows != target.rows || image.columns != target.columns) {
+            return "The document expects \(image.columns)x\(image.rows) pixels but the open image is \(target.columns)x\(target.rows)."
         }
-        if source.pixelSpacingX > 0, source.pixelSpacingY > 0,
-           target.pixelSpacingX > 0, target.pixelSpacingY > 0 {
-            let sx = relativeDifference(source.pixelSpacingX, target.pixelSpacingX)
-            let sy = relativeDifference(source.pixelSpacingY, target.pixelSpacingY)
-            if sx > spacingTolerance || sy > spacingTolerance {
-                return String(format: "The document expects a pixel spacing of %.4f x %.4f mm but the open image has %.4f x %.4f mm.",
-                              source.pixelSpacingX, source.pixelSpacingY, target.pixelSpacingX, target.pixelSpacingY)
-            }
+        if source.placement == .identity,
+           spacingDiffers(image.pixelSpacingX, image.pixelSpacingY, target.pixelSpacingX, target.pixelSpacingY) {
+            return String(format: "The document expects a pixel spacing of %.4f x %.4f mm but the open image has %.4f x %.4f mm.",
+                          image.pixelSpacingX, image.pixelSpacingY, target.pixelSpacingX, target.pixelSpacingY)
         }
         return nil
     }

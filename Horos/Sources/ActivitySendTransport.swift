@@ -17,9 +17,17 @@ import IsiXDICOMNetwork
 /// node through `DICOMwebSendActivity`, and the direct transfer of a Horos
 /// peer through `DirectTransferService`. Each is blocking work, which the
 /// queue awaits without holding a thread of its own; Cancel in the window
-/// stops it, and cancelling the queue's task cancels the thread.
+/// stops it, and cancelling the queue's task cancels the thread. A send
+/// waiting to try again shows on a thread of its own as well, whose Cancel
+/// ends the send.
 struct ActivitySendTransport: DICOMSendTransport {
     func store(_ part: DICOMStorePart) async -> DICOMSendOutcome {
+        let single = await tryStore(part)
+        single.report?()
+        return single.outcome
+    }
+
+    func tryStore(_ part: DICOMStorePart) async -> DICOMSendTry {
         let name = String(format: "%@ %@", NSLocalizedString("Sending...", comment: ""), part.patientName ?? "(null)")
         return await ActivityThread.run(name: name) {
             let thread = Thread.current
@@ -31,24 +39,69 @@ struct ActivitySendTransport: DICOMSendTransport {
                                          hostname: destination.address, port: part.port, filesToSend: part.files,
                                          transferSyntax: Int32(truncatingIfNeeded: part.transferSyntax),
                                          compression: part.compression, extraParameters: destination.propertyList)
-            let failure = storeSCU.sendReportingFailure()
-            if let failure {
+            guard let failure = storeSCU.sendReportingFailure(holdsErrorNotice: true) else {
+                return DICOMSendTry(outcome: thread.isCancelled ? .cancelled : .sent)
+            }
+            let notice = storeSCU.errorNotice()
+            let report: @Sendable () -> Void = {
+                notice()
                 Self.report(failure)
             }
-            if thread.isCancelled { return .cancelled }
-            return failure == nil ? .sent : .failed
+            if thread.isCancelled { return DICOMSendTry(outcome: .cancelled, report: report) }
+            return DICOMSendTry(outcome: .failed, unsent: storeSCU.report.filesToTryAgain(of: part.files), report: report)
         }
     }
 
     func sendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendOutcome {
+        let single = await trySendByDICOMweb(request)
+        single.report?()
+        return single.outcome
+    }
+
+    func trySendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendTry {
         await ActivityThread.run(name: NSLocalizedString("Sending...", comment: "")) {
             let thread = Thread.current
             thread.progress = 0
             thread.status = Self.count(request.fileCount)
-            DICOMwebSendActivity.send(files: request.allFiles, patientName: request.batches.first?.patientName,
-                                      to: request.destination.propertyList, thread: thread)
-            return thread.isCancelled ? .cancelled : .sent
+            let sent = DICOMwebSendActivity.sendHoldingNotice(files: request.allFiles, patientName: request.batches.first?.patientName,
+                                                              to: request.destination.propertyList, thread: thread)
+            if thread.isCancelled { return DICOMSendTry(outcome: .cancelled, report: sent.notice) }
+            return DICOMSendTry(outcome: sent.failed ? .failed : .sent, unsent: sent.unsent, report: sent.notice)
         }
+    }
+
+    /// A thread of the Activity window that counts down to the next try, with
+    /// the files it will send; its Cancel ends the send.
+    func waitBeforeTry(_ number: Int, of request: DICOMSendRequest, seconds: TimeInterval) async -> Bool {
+        let name = String(format: "%@ %@", NSLocalizedString("Sending...", comment: ""), request.batches.first?.patientName ?? "(null)")
+        let tries = request.options.retry.mostRetries.map { $0 + 1 }
+        let files = request.fileCount
+        return await ActivityThread.run(name: name) {
+            let thread = Thread.current
+            let end = Date(timeIntervalSinceNow: seconds)
+            while !thread.isCancelled {
+                let left = end.timeIntervalSinceNow
+                if left <= 0 { return true }
+                thread.status = Self.waitStatus(seconds: Int(left.rounded(.up)), try: number, of: tries, files: files)
+                thread.progress = CGFloat(1 - left / seconds)
+                Thread.sleep(forTimeInterval: min(0.5, left))
+            }
+            return false
+        }
+    }
+
+    /// What the Activity window says of a send waiting to try again: in how
+    /// many seconds, with how many files, which try of how many.
+    static func waitStatus(seconds: Int, try number: Int, of tries: Int?, files: Int) -> String {
+        let count = Self.count(files)
+        if let tries {
+            return String(format: NSLocalizedString("Sending failed: trying again in %1$d s with %2$@ (try %3$d of %4$d).",
+                                                    comment: "Activity, a send waiting to try again: seconds, files, try, tries"),
+                          seconds, count, number, tries)
+        }
+        return String(format: NSLocalizedString("Sending failed: trying again in %1$d s with %2$@ (try %3$d).",
+                                                comment: "Activity, a send waiting to try again: seconds, files, try"),
+                      seconds, count, number)
     }
 
     func sendByDirectTransfer(_ request: DICOMSendRequest) async -> DICOMSendOutcome {

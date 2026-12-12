@@ -102,6 +102,7 @@ fileprivate func calendarDateComponent(_ component: Calendar.Component) -> Int {
             e.setSeriesNumber(66532 + calendarDateComponent(.minute) + calendarDateComponent(.second))
 
             e.setSourceFile(sourceFile)
+            e.writeNextAsPlaneOfItsOwn() // a pasted picture, even with the matrix of the image it is filed with
             if e.setPixelNSImage(image) == 0, GeneratedSeriesImport.process.add(into: database, writing: { e.writeDCMFile($0) }) != nil {
                 return
             }

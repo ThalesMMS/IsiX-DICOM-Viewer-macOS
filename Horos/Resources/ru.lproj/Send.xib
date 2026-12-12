@@ -20,15 +20,15 @@
         <window title="Отправка DICOM" allowsToolTipsWhenApplicationIsInactive="NO" autorecalculatesKeyViewLoop="NO" releasedWhenClosed="NO" visibleAtLaunch="NO" animationBehavior="default" id="5" userLabel="SelectServer">
             <windowStyleMask key="styleMask" titled="YES"/>
             <windowPositionMask key="initialPositionMask" leftStrut="YES" rightStrut="YES" topStrut="YES" bottomStrut="YES"/>
-            <rect key="contentRect" x="329" y="257" width="534" height="292"/>
+            <rect key="contentRect" x="329" y="257" width="534" height="328"/>
             <rect key="screenRect" x="0.0" y="0.0" width="2560" height="1417"/>
             <value key="minSize" type="size" width="213" height="107"/>
             <view key="contentView" id="6">
-                <rect key="frame" x="0.0" y="0.0" width="534" height="292"/>
+                <rect key="frame" x="0.0" y="0.0" width="534" height="328"/>
                 <autoresizingMask key="autoresizingMask"/>
                 <subviews>
                     <matrix verticalHuggingPriority="750" misplaced="YES" allowsEmptySelection="NO" autorecalculatesCellSize="YES" translatesAutoresizingMaskIntoConstraints="NO" id="31">
-                        <rect key="frame" x="181" y="85" width="208" height="58"/>
+                        <rect key="frame" x="181" y="121" width="208" height="58"/>
                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                         <size key="cellSize" width="207" height="18"/>
                         <size key="intercellSpacing" width="4" height="2"/>
@@ -95,7 +95,7 @@ Gw
                         </connections>
                     </button>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="35">
-                        <rect key="frame" x="64" y="265" width="106" height="17"/>
+                        <rect key="frame" x="64" y="301" width="106" height="17"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Количество файлов:" id="99">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -103,7 +103,7 @@ Gw
                         </textFieldCell>
                     </textField>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="250" preferredMaxLayoutWidth="335" translatesAutoresizingMaskIntoConstraints="NO" id="36">
-                        <rect key="frame" x="178" y="265" width="339" height="17"/>
+                        <rect key="frame" x="178" y="301" width="339" height="17"/>
                         <constraints>
                             <constraint firstAttribute="width" constant="335" id="l18-XZ-Jmj"/>
                         </constraints>
@@ -121,7 +121,7 @@ Gw
                         </connections>
                     </textField>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="39">
-                        <rect key="frame" x="51" y="235" width="119" height="17"/>
+                        <rect key="frame" x="51" y="271" width="119" height="17"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Выберите пункт назначения:" id="103">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -129,7 +129,7 @@ Gw
                         </textFieldCell>
                     </textField>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="30">
-                        <rect key="frame" x="65" y="185" width="105" height="17"/>
+                        <rect key="frame" x="65" y="221" width="105" height="17"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Синтаксис передачи:" id="98">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -137,7 +137,7 @@ Gw
                         </textFieldCell>
                     </textField>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" translatesAutoresizingMaskIntoConstraints="NO" id="37">
-                        <rect key="frame" x="131" y="126" width="39" height="17"/>
+                        <rect key="frame" x="131" y="162" width="39" height="17"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Отправить:" id="101">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -145,7 +145,7 @@ Gw
                         </textFieldCell>
                     </textField>
                     <popUpButton verticalHuggingPriority="750" tag="6" translatesAutoresizingMaskIntoConstraints="NO" id="11">
-                        <rect key="frame" x="172" y="179" width="252" height="26"/>
+                        <rect key="frame" x="172" y="215" width="252" height="26"/>
                         <popUpButtonCell key="cell" type="push" bezelStyle="rounded" alignment="left" lineBreakMode="truncatingTail" borderStyle="borderAndBezel" inset="2" arrowPosition="arrowAtCenter" preferredEdge="maxY" id="96">
                             <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
                             <font key="font" metaFont="menu"/>
@@ -165,6 +165,8 @@ Gw
                                     <menuItem title="JPEG LS с потерями - низкое" tag="16" id="151"/>
                                     <menuItem isSeparatorItem="YES" tag="-1" id="117"/>
                                     <menuItem title="JPEG без потерь" tag="5" id="16"/>
+                                    <menuItem title="RLE без потерь" tag="10" id="rLe-sN-d10"/>
+                                    <menuItem title="JPEG XL без потерь" tag="17" id="jXl-sN-d17"/>
                                 </items>
                             </menu>
                         </popUpButtonCell>
@@ -173,7 +175,7 @@ Gw
                         </connections>
                     </popUpButton>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="250" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="82">
-                        <rect key="frame" x="178" y="211" width="161" height="17"/>
+                        <rect key="frame" x="178" y="247" width="161" height="17"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="left" title="129.195.163.200 : 4096" id="104">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -181,7 +183,7 @@ Gw
                         </textFieldCell>
                     </textField>
                     <button misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="90">
-                        <rect key="frame" x="181" y="59" width="253" height="18"/>
+                        <rect key="frame" x="181" y="95" width="253" height="18"/>
                         <buttonCell key="cell" type="check" title="Включать ROI, комментарии, отчёты, ..." bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="105">
                             <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                             <font key="font" metaFont="system"/>
@@ -191,7 +193,7 @@ Gw
                         </connections>
                     </button>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" translatesAutoresizingMaskIntoConstraints="NO" id="91">
-                        <rect key="frame" x="133" y="60" width="37" height="17"/>
+                        <rect key="frame" x="133" y="96" width="37" height="17"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="ROI:" id="106">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -199,7 +201,7 @@ Gw
                         </textFieldCell>
                     </textField>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="152">
-                        <rect key="frame" x="14" y="155" width="156" height="17"/>
+                        <rect key="frame" x="14" y="191" width="156" height="17"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Количество ассоциаций:" id="153">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -207,7 +209,7 @@ Gw
                         </textFieldCell>
                     </textField>
                     <popUpButton verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="108">
-                        <rect key="frame" x="172" y="229" width="75" height="26"/>
+                        <rect key="frame" x="172" y="265" width="75" height="26"/>
                         <popUpButtonCell key="cell" type="push" title="Пункт 1" bezelStyle="rounded" alignment="left" lineBreakMode="truncatingTail" state="on" borderStyle="borderAndBezel" imageScaling="proportionallyDown" inset="2" selectedItem="111" id="109">
                             <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
                             <font key="font" metaFont="menu"/>
@@ -224,7 +226,7 @@ Gw
                         </connections>
                     </popUpButton>
                     <popUpButton verticalHuggingPriority="750" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="154">
-                        <rect key="frame" x="173" y="148" width="210" height="26"/>
+                        <rect key="frame" x="173" y="184" width="210" height="26"/>
                         <popUpButtonCell key="cell" type="push" bezelStyle="rounded" alignment="left" lineBreakMode="truncatingTail" borderStyle="borderAndBezel" imageScaling="proportionallyDown" inset="2" id="155">
                             <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
                             <font key="font" metaFont="menu"/>
@@ -242,6 +244,32 @@ Gw
                             <binding destination="92" name="selectedTag" keyPath="values.SendControllerConcurrentThreads" id="160"/>
                         </connections>
                     </popUpButton>
+                    <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="rTy-lB-0aA">
+                        <rect key="frame" x="60" y="59" width="110" height="17"/>
+                        <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Если отправка не удалась:" id="rTy-lC-0aB">
+                            <font key="font" metaFont="system"/>
+                            <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                            <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
+                        </textFieldCell>
+                    </textField>
+                    <popUpButton verticalHuggingPriority="750" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="rTy-pB-0aC">
+                        <rect key="frame" x="173" y="53" width="210" height="26"/>
+                        <popUpButtonCell key="cell" type="push" bezelStyle="rounded" alignment="left" lineBreakMode="truncatingTail" borderStyle="borderAndBezel" imageScaling="proportionallyDown" inset="2" id="rTy-pC-0aD">
+                            <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
+                            <font key="font" metaFont="menu"/>
+                            <menu key="menu" title="Другие виды" id="rTy-mN-0aE">
+                                <items>
+                                    <menuItem title="Не повторять" id="rTy-i0-0aF"/>
+                                    <menuItem title="Повторить 5 раз" tag="1" id="rTy-i1-0aG"/>
+                                    <menuItem title="Повторять в течение 1 часа" tag="2" id="rTy-i2-0aH"/>
+                                    <menuItem title="Повторять в течение 12 часов" tag="3" id="rTy-i3-0aI"/>
+                                </items>
+                            </menu>
+                        </popUpButtonCell>
+                        <connections>
+                            <binding destination="92" name="selectedTag" keyPath="values.SendRetryOnFailure" id="rTy-bD-0aJ"/>
+                        </connections>
+                    </popUpButton>
                 </subviews>
                 <constraints>
                     <constraint firstItem="154" firstAttribute="top" secondItem="11" secondAttribute="bottom" constant="10" symbolic="YES" id="05Q-qA-HT5"/>
@@ -249,7 +277,7 @@ Gw
                     <constraint firstItem="37" firstAttribute="top" secondItem="31" secondAttribute="top" id="2gT-IN-0jw"/>
                     <constraint firstItem="11" firstAttribute="top" secondItem="82" secondAttribute="bottom" constant="8" symbolic="YES" id="5ud-aT-OGD"/>
                     <constraint firstItem="30" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="6" secondAttribute="leading" constant="16" id="7sV-Iz-KaV"/>
-                    <constraint firstItem="7" firstAttribute="top" secondItem="90" secondAttribute="bottom" constant="20" symbolic="YES" id="7us-n3-12B"/>
+                    <constraint firstItem="7" firstAttribute="top" secondItem="rTy-pB-0aC" secondAttribute="bottom" constant="20" symbolic="YES" id="7us-n3-12B"/>
                     <constraint firstItem="38" firstAttribute="leading" secondItem="7" secondAttribute="trailing" constant="23" id="COI-JL-sVh"/>
                     <constraint firstItem="37" firstAttribute="trailing" secondItem="91" secondAttribute="trailing" id="FjO-ZQ-Bsa"/>
                     <constraint firstItem="11" firstAttribute="leading" secondItem="108" secondAttribute="leading" id="Gdu-PM-4OO"/>
@@ -285,6 +313,12 @@ Gw
                     <constraint firstItem="36" firstAttribute="leading" secondItem="35" secondAttribute="trailing" constant="12" id="vdN-cn-B1B"/>
                     <constraint firstItem="35" firstAttribute="baseline" secondItem="36" secondAttribute="baseline" id="w5J-SL-2tL"/>
                     <constraint firstItem="7" firstAttribute="baseline" secondItem="38" secondAttribute="baseline" id="zvf-xx-mEn"/>
+                    <constraint firstItem="rTy-pB-0aC" firstAttribute="top" secondItem="90" secondAttribute="bottom" constant="10" id="rTy-c1-0aK"/>
+                    <constraint firstItem="rTy-pB-0aC" firstAttribute="leading" secondItem="154" secondAttribute="leading" id="rTy-c2-0aL"/>
+                    <constraint firstAttribute="trailing" relation="greaterThanOrEqual" secondItem="rTy-pB-0aC" secondAttribute="trailing" constant="10" id="rTy-c3-0aM"/>
+                    <constraint firstItem="rTy-lB-0aA" firstAttribute="baseline" secondItem="rTy-pB-0aC" secondAttribute="baseline" id="rTy-c4-0aN"/>
+                    <constraint firstItem="rTy-lB-0aA" firstAttribute="trailing" secondItem="152" secondAttribute="trailing" id="rTy-c5-0aO"/>
+                    <constraint firstItem="rTy-lB-0aA" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="6" secondAttribute="leading" constant="16" id="rTy-c6-0aP"/>
                 </constraints>
             </view>
         </window>

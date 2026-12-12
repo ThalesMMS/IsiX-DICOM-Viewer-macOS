@@ -1280,7 +1280,8 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
                 exportDCM.setSeriesDescription(exportDCMSeriesName?.stringValue)
                 exportDCM.setSeriesNumber(5500)
                 _ = exportDCM.setPixelData(dataPtr, samplesPerPixel: Int32(truncatingIfNeeded: spp), bitsPerSample: Int32(truncatingIfNeeded: bpp), width: width, height: height)
-
+                // The four views side by side lie in no plane of the slice whose file they are written over.
+                exportDCM.writeNextAsPlaneOfItsOwn()
                 let f = exportDCM.writeDCMFile(nil)
                 if f == nil {
                     HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""), message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)

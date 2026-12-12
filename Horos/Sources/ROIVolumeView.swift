@@ -204,6 +204,8 @@ final class ROIVolumeView: HorosSceneView {
             exporter.setSeriesDescription(controller?.seriesName?.stringValue)
             exporter.setSeriesNumber(8856)
             exporter.setPixelData(data, samplesPerPixel: Int32(spp), bitsPerSample: Int32(bpp), width: width, height: height)
+            // A picture of the volume of the ROI, not the slice whose file it is written over.
+            exporter.writeNextAsPlaneOfItsOwn()
 
             if let file = exporter.writeDCMFile(nil) {
                 produced.append(file)

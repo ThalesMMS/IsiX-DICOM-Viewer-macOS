@@ -1190,26 +1190,27 @@
     {
       &quot;id&quot;: &quot;dicom-swift&quot;,
       &quot;origin&quot;: &quot;https://github.com/ThalesMMS/DICOM-Swift.git&quot;,
-      &quot;license&quot;: &quot;Apache-2.0 package with pertinent MIT/BSD notices for generated dictionary data; full public package notices preserve separate original terms&quot;,
+      &quot;license&quot;: &quot;Apache-2.0 package with pertinent MIT/BSD notices for generated dictionary data, and BSD-3-Clause with its PATENTS text (libjxl), MIT (Brotli) and MIT (JXLSwift) notices for the vendored JPEG XL core; full public package notices preserve separate original terms&quot;,
       &quot;roles&quot;: [
         &quot;source&quot;,
         &quot;build&quot;,
         &quot;runtime&quot;,
         &quot;resource&quot;
       ],
-      &quot;consumer&quot;: &quot;Horos DICOMweb adapter selects DicomWebClient and DicomWebOIDC, and the mask layers select DicomSEG, with transitive DicomData, DicomCodecs and DicomObjects; embedded client source removed&quot;,
+      &quot;consumer&quot;: &quot;Horos DICOMweb adapter selects DicomWebClient and DicomWebOIDC, the mask layers select DicomSEG, with transitive DicomData, DicomCodecs and DicomObjects, and the DCMTK JPEG XL codec of the app and of its Decompress service selects DicomJPEGXLCodec, which compiles the vendored DicomJPEGXL target; embedded client source removed&quot;,
       &quot;source_manifest&quot;: &quot;Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved&quot;,
       &quot;selected_pin&quot;: {
         &quot;identity&quot;: &quot;dicom-swift&quot;,
         &quot;kind&quot;: &quot;remoteSourceControl&quot;,
         &quot;location&quot;: &quot;https://github.com/ThalesMMS/DICOM-Swift.git&quot;,
         &quot;state&quot;: {
-          &quot;revision&quot;: &quot;795b9e0998b0583ecc26a6dde10011a051621374&quot;,
-          &quot;version&quot;: &quot;4.1.1&quot;
+          &quot;revision&quot;: &quot;e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e&quot;,
+          &quot;version&quot;: &quot;4.2.0&quot;
         }
       },
-      &quot;public_tree&quot;: &quot;43b0f00cdee2e59aaeabb45e5dde55908588669b&quot;,
+      &quot;public_tree&quot;: &quot;603c3176fb2e1c3fed12b571fa4377db92043f90&quot;,
       &quot;direct_products&quot;: [
+        &quot;DicomJPEGXLCodec&quot;,
         &quot;DicomSEG&quot;,
         &quot;DicomWebClient&quot;,
         &quot;DicomWebOIDC&quot;
@@ -1240,7 +1241,7 @@
         }
       ],
       &quot;resolved_only_scope&quot;: &quot;swift-argument-parser and ZIPFoundation resolve in the consumer lock, but their products are not selected by the Horos target; resolution/download is distinct from runtime linkage&quot;,
-      &quot;unselected_product_scope&quot;: &quot;Optional public-package image codec (DicomJPEG, DicomJPEGLS, DicomJPEG2000, DicomJPEGXL), UI, server and ZIP products are not selected by this dependency; DicomCodecs, reached through DicomSEG, is the package&#x27;s own Swift frame code (RLE and frame inspection) without native libraries; native host libraries are separate selections&quot;,
+      &quot;unselected_product_scope&quot;: &quot;Optional public-package image codec targets other than DicomJPEGXL (DicomJPEG, DicomJPEGLS, DicomJPEG2000), DicomCore, UI, server and ZIP products are not selected by this dependency; DicomCodecs, reached through DicomSEG, is the package&#x27;s own Swift frame code (RLE and frame inspection) without native libraries; DicomJPEGXLCodec compiles only the vendored DicomJPEGXL target, without DicomCore or native libraries; native host libraries are separate selections&quot;,
       &quot;package_notice_files&quot;: {
         &quot;Binaries/Splash/DICOM-Swift-LICENSE.txt&quot;: &quot;LICENSE&quot;,
         &quot;Binaries/Splash/ThirdParty/DICOMSwift/ThirdPartyNotices.txt&quot;: &quot;ThirdPartyNotices.txt&quot;,
@@ -1248,7 +1249,13 @@
         &quot;Binaries/Splash/ThirdParty/DICOMSwift/pydicom/LICENSE&quot;: &quot;ThirdPartyLicenses/pydicom/LICENSE&quot;,
         &quot;Binaries/Splash/ThirdParty/DICOMSwift/DCMTK/COPYRIGHT&quot;: &quot;ThirdPartyLicenses/DCMTK/COPYRIGHT&quot;,
         &quot;Binaries/Splash/ThirdParty/DICOMSwift/GDCM/Copyright.txt&quot;: &quot;ThirdPartyLicenses/GDCM/Copyright.txt&quot;,
-        &quot;Binaries/Splash/ThirdParty/DICOMSwift/GDCM/COPYRIGHT.dicom3tools&quot;: &quot;ThirdPartyLicenses/GDCM/Source/DataDictionary/COPYRIGHT.dicom3tools&quot;
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/GDCM/COPYRIGHT.dicom3tools&quot;: &quot;ThirdPartyLicenses/GDCM/Source/DataDictionary/COPYRIGHT.dicom3tools&quot;,
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/libjxl/LICENSE&quot;: &quot;ThirdPartyLicenses/libjxl/LICENSE&quot;,
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/libjxl/PATENTS&quot;: &quot;ThirdPartyLicenses/libjxl/PATENTS&quot;,
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/libjxl/AUTHORS&quot;: &quot;ThirdPartyLicenses/libjxl/AUTHORS&quot;,
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/brotli/LICENSE&quot;: &quot;ThirdPartyLicenses/brotli/LICENSE&quot;,
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/brotli/SourceCopyright.txt&quot;: &quot;ThirdPartyLicenses/brotli/SourceCopyright.txt&quot;,
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE&quot;: &quot;ThirdPartyLicenses/JXLSwift/LICENSE&quot;
       },
       &quot;package_provenance&quot;: &quot;Binaries/Splash/ThirdParty/DICOMSwift/DistributionProvenance.json&quot;,
       &quot;package_provenance_scope&quot;: &quot;Original snapshot for the entire public package, including unselected products and its historical packagePins; does not replace the effective host lock or establish linkage&quot;,
@@ -1256,6 +1263,11 @@
         &quot;pydicom-standard-dictionary&quot;,
         &quot;dcmtk-private-dictionary&quot;,
         &quot;gdcm-private-dictionary&quot;
+      ],
+      &quot;codec_origin_ids&quot;: [
+        &quot;libjxl-ports&quot;,
+        &quot;brotli-port&quot;,
+        &quot;jxlswift-core&quot;
       ],
       &quot;verification&quot;: &quot;Existing release metadata checks Exact Version, approved lock, effective clean public checkout/tag and notice hashes; product binary/link/app acceptance belongs to the integrated build&quot;,
       &quot;files&quot;: {
@@ -1287,9 +1299,33 @@
           &quot;size&quot;: 1730,
           &quot;sha256&quot;: &quot;456d41e399bf2c7c54ac46b5fd59abd33a6552a66e9eb365e66c430660b52a65&quot;
         },
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/libjxl/LICENSE&quot;: {
+          &quot;size&quot;: 1508,
+          &quot;sha256&quot;: &quot;8405932022a556380c2d8c272eff154a923feb197233f348ce5f7334fb0a5ede&quot;
+        },
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/libjxl/PATENTS&quot;: {
+          &quot;size&quot;: 1333,
+          &quot;sha256&quot;: &quot;91915f8ae056a68a3c5bdf05d9f6f78bb6903e27a8ca3a8434c9e4ac87300575&quot;
+        },
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/libjxl/AUTHORS&quot;: {
+          &quot;size&quot;: 3381,
+          &quot;sha256&quot;: &quot;00be88a8e3275f8f52a147ecede84c11900fd3180f88478d7cc9f55acabf3a35&quot;
+        },
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/brotli/LICENSE&quot;: {
+          &quot;size&quot;: 1084,
+          &quot;sha256&quot;: &quot;3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94&quot;
+        },
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/brotli/SourceCopyright.txt&quot;: {
+          &quot;size&quot;: 167,
+          &quot;sha256&quot;: &quot;218edc6cf665c88492f2673e71bdd376a2fb612b9f61bd19c9b7a515e86b24b2&quot;
+        },
+        &quot;Binaries/Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE&quot;: {
+          &quot;size&quot;: 1067,
+          &quot;sha256&quot;: &quot;5a4885c460e4b7638ce71ecd97d2d98a399c68b8a3b4e190a5b24371d2253277&quot;
+        },
         &quot;Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved&quot;: {
           &quot;size&quot;: 2337,
-          &quot;sha256&quot;: &quot;19c135f66d85d092d01fa7c0fc1dbd97a7b38ce408abfaf482571666b006cdb3&quot;
+          &quot;sha256&quot;: &quot;649cd7d35f2fec84a6dc4859cd5d3b2b7a880c256fa5b2f0e4598a8e39741bf8&quot;
         }
       }
     },

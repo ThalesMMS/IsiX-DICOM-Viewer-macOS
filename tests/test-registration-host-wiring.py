@@ -49,8 +49,11 @@ assert 'add(toUndoQueue: "roi")' in host and 'roi(fromInterchangeROI: record, pi
     'ROIs are host objects under one undo entry'
 assert 'placement.provenance' in host and 'record.comments' in host, 'provenance travels in the ROI comments'
 assert '.OsirixAddROI' in host
-assert 'sourceSession.interchangeableROIs(movie:' in host and '.filter { viewer.interchangeROI(for: $0, pix: pix) != nil }' in host, \
-    'record index j must be ROI j'
+assert 'sourceSession.interchangeableROIs(movie:' in host \
+    and '.filter { ViewerROIInterchange.takesRecord($0, image: slice) && viewer.interchangeROI(for: $0, pix: pix) != nil }' in host, \
+    'record index j must be ROI j: the ROIs the export takes, by the same rule'
+interchange = (root / 'Horos/Sources/ViewerROIInterchange.swift').read_text()
+assert 'guard takesRecord(roi, image: x) else {' in interchange, 'the export builds its records by the rule the guided copy indexes them with'
 assert 'patientComparisonPending(with: source)' in dialog and 'confirmPatientComparison(with: source)' in dialog
 assert 'requiresExplicitChoice(patientA:' in host and 'store(in: preferences)' in host \
     and 'PatientComparisonSelection.find(in: preferences,' in host, 'the choice is kept in the preferences of the graph'

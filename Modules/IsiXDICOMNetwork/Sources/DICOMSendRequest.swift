@@ -63,6 +63,18 @@ public struct DICOMSendRequest: Sendable, Hashable {
         DICOMSendSelection.unique(batches.flatMap(\.files))
     }
 
+    /// The same send of `files` only: each batch keeps those of its files
+    /// that are among them, in its order, and a batch left with none goes.
+    public func keeping(_ files: [String]) -> DICOMSendRequest {
+        let kept = Set(files)
+        var copy = self
+        copy.batches = batches.compactMap { batch in
+            let remaining = batch.files.filter { kept.contains($0) }
+            return remaining.isEmpty ? nil : Batch(patientName: batch.patientName, files: remaining)
+        }
+        return copy
+    }
+
     /// The associations a batch is sent over, each with a part of its files
     /// in order: as many parts as `options.associationsPerBatch`, the first
     /// ones of the same length (the count divided by the parts, rounded up)
@@ -112,11 +124,15 @@ public struct DICOMSendOptions: Sendable, Hashable {
     /// How many sends may run at once in the process: a send starts when none
     /// runs, or when it makes fewer than this many.
     public var mostConcurrentSends: Int
+    /// What the send does with the files that did not arrive.
+    public var retry: DICOMSendRetry
 
-    public init(callingAETitle: String? = nil, associationsPerBatch: UInt32 = 1, mostConcurrentSends: Int = 4) {
+    public init(callingAETitle: String? = nil, associationsPerBatch: UInt32 = 1, mostConcurrentSends: Int = 4,
+                retry: DICOMSendRetry = .never) {
         self.callingAETitle = callingAETitle
         self.associationsPerBatch = max(associationsPerBatch, 1)
         self.mostConcurrentSends = mostConcurrentSends
+        self.retry = retry
     }
 
     /// The associations per batch the send settings ask for: the requested

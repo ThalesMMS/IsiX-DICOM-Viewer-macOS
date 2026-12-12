@@ -333,8 +333,8 @@ static NSMutableArray *HorosValues(DcmElement *element, NSString *vr, DCMCharact
         if (data)
         {
             // The colour model the codec decoded into, which the attribute
-            // compares with the stated one; JPEG, JPEG-LS and JPEG 2000
-            // decode interleaved, RLE follows Planar Configuration.
+            // compares with the stated one; JPEG, JPEG-LS, JPEG 2000 and
+            // JPEG XL decode interleaved, RLE follows Planar Configuration.
             if (model.length())
                 *colourModel = [NSString stringWithUTF8String: model.c_str()];
             *interleaved = DcmXfer(_file->getDataset()->getOriginalXfer()).getXfer() != EXS_RLELossless;

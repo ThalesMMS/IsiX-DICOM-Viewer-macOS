@@ -209,8 +209,11 @@ print('PASS: the incoming scan inflates deflated files instead of refusing them'
 # through its parallel queue, and the incoming scan decompresses it when the
 # listener is set to. High-Throughput JPEG 2000 (decoded), RLE and
 # JPEG .51/.57 were missing: an HTJ2K series loaded one image at a time and
-# stayed compressed. JPEG XL and video have no decoder: never here.
+# stayed compressed. JPEG XL (.110 Lossless, .111 JPEG Recompression, .112)
+# is decoded by the JPEG XL codec both register; video has no decoder: never
+# here.
 htj2k = {'1.2.840.10008.1.2.4.201', '1.2.840.10008.1.2.4.202', '1.2.840.10008.1.2.4.203'}
+jpeg_xl = {'1.2.840.10008.1.2.4.110', '1.2.840.10008.1.2.4.111', '1.2.840.10008.1.2.4.112'}
 jpeg = {'1.2.840.10008.1.2.4.50', '1.2.840.10008.1.2.4.51', '1.2.840.10008.1.2.4.57', '1.2.840.10008.1.2.4.70'}
 jpeg_ls = {'1.2.840.10008.1.2.4.80', '1.2.840.10008.1.2.4.81'}
 jpeg_2000 = {'1.2.840.10008.1.2.4.90', '1.2.840.10008.1.2.4.91'}
@@ -280,8 +283,8 @@ with tempfile.TemporaryDirectory(prefix='horos-dcmdata-probe-') as directory:
     pixels = (element((0x7fe0, 0x10), 'OB', b'')[:-4] + struct.pack('<I', 0xffffffff)
               + fragment(0) + fragment(4) + b'abcd' + fragment(4) + b'efgh'
               + struct.pack('<HHI', 0xfffe, 0xe0dd, 0))
-    supported = jpeg | jpeg_ls | jpeg_2000 | htj2k | rle
-    unsupported = {'1.2.840.10008.1.2.4.' + str(n) for n in [92, 93, 100, 101, 102, 103, 104, 105, 106, 107, 108, 110, 111, 112]}
+    supported = jpeg | jpeg_ls | jpeg_2000 | htj2k | rle | jpeg_xl
+    unsupported = {'1.2.840.10008.1.2.4.' + str(n) for n in [92, 93, 100, 101, 102, 103, 104, 105, 106, 107, 108]}
     unsupported |= {'1.2.840.10008.1.2.4.' + str(n) + '.1' for n in range(100, 107)}
     unsupported |= {'1.2.276.0.19.1.2.55.3', '9.8.7.6.5'}
     for syntax in sorted(supported | unsupported):
@@ -358,11 +361,16 @@ codec = (root/'Horos/Sources/Adapters/DCMTK/HorosJPEG2000Codec.cpp').read_text()
 for syntax in ['EXS_JPEG2000LosslessOnly', 'EXS_JPEG2000', 'EXS_HighThroughputJPEG2000LosslessOnly',
                'EXS_HighThroughputJPEG2000withRPCLOptionsLosslessOnly', 'EXS_HighThroughputJPEG2000']:
     assert f'new Decoder({syntax})' in codec, f'no JPEG 2000 decoder for {syntax}'
-assert 'try IsiXDCMTKCodecs.registerCodecs()' in (root/'Decompress/CodecService.swift').read_text(encoding='utf-8')
+codec = (root/'Horos/Sources/Adapters/DCMTK/IsiXJPEGXLCodec.cpp').read_text()
+for syntax in ['EXS_JPEGXLLossless', 'EXS_JPEGXLJPEGRecompression', 'EXS_JPEGXL']:
+    assert f'new Decoder({syntax}, functions)' in codec, f'no JPEG XL decoder for {syntax}'
+assert 'CodecRegistration.registerAll(' in (root/'Decompress/CodecService.swift').read_text(encoding='utf-8')
+assert 'try IsiXDCMTKCodecs.registerCodecs()' in (root/'Horos/Sources/JPEGXLCodecBridge.swift').read_text(encoding='utf-8')
 for path in ['Horos/Sources/Adapters/DCMTK/IsiXDCMTKCodecs.mm']:
     source = (root/path).read_bytes().decode('latin1')
     for registration in ['DJDecoderRegistration::registerCodecs(', 'DJLSDecoderRegistration::registerCodecs(',
-                         'DcmRLEDecoderRegistration::registerCodecs(', 'HorosJPEG2000Registration::registerCodecs(']:
+                         'DcmRLEDecoderRegistration::registerCodecs(', 'HorosJPEG2000Registration::registerCodecs(',
+                         'IsiXJPEGXLRegistration::registerCodecs(']:
         assert registration in source, f'{path} does not register {registration}'
 # Both consumers take their decision from it.
 viewer = (((root / 'Horos/Sources/ViewerController.m').read_bytes()) if (root / 'Horos/Sources/ViewerController.m').exists() else b'').decode('latin1')
@@ -375,7 +383,7 @@ assert ('[DicomFile isDICOMFile: [firstPix srcFile] compressed: &compressed];' i
 # a compressed file when the listener is set to decompress.
 assert 'isCompressed: isJPEGCompressed.boolValue' in database
 assert '(isCompressed && listenerCompressionSettings == 1)' in rules
-print('PASS: HTJ2K, RLE and every JPEG family with a decoder count as compressed; JPEG XL and video do not')
+print('PASS: HTJ2K, RLE, JPEG XL and every JPEG family with a decoder count as compressed; video does not')
 
 # Neither consumer depends on the retired backend: inspect the project graph.
 import plistlib
@@ -383,6 +391,10 @@ project = plistlib.loads(subprocess.check_output(['plutil', '-convert', 'xml1', 
                                                  str(root/'Horos.xcodeproj/project.pbxproj')]))['objects']
 for name in ['Horos', 'Decompress']:
     target = next(v for v in project.values() if v.get('isa') == 'PBXNativeTarget' and v.get('name') == name)
+    # Both decode JPEG XL, so both compile its codec.
+    compiled = {project.get(project[f].get('fileRef'), {}).get('path') for phase in target['buildPhases']
+                if project[phase]['isa'] == 'PBXSourcesBuildPhase' for f in project[phase]['files']}
+    assert 'IsiXJPEGXLCodec.cpp' in compiled, (name, 'does not compile the JPEG XL codec')
     dependencies = [project[project[d]['target']].get('name') for d in target['dependencies'] if 'target' in project[d]]
     assert 'GDCM' not in dependencies, (name, dependencies)
     configs = project[target['buildConfigurationList']]['buildConfigurations']

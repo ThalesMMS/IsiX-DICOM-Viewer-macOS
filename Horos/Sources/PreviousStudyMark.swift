@@ -28,8 +28,8 @@ import IsiXPreferences
 /// goes by WindowFrameRule (IsiXImaging) over that mark: the label
 /// (`SeriesListPresenter.showsPreviousStudy(in:)`), and the colours of the
 /// study the window stands for (`SeriesListPresenter.windowStudy(of:)`), which
-/// a window alone on screen has for a previous exam only when the Viewers pane
-/// asks for them.
+/// a window alone on screen has for a previous exam unless the user turned
+/// that off in the Viewers pane.
 @MainActor
 @objc(HorosPreviousStudyMark)
 public final class PreviousStudyMark: NSObject {
@@ -47,7 +47,9 @@ public final class PreviousStudyMark: NSObject {
     }
 
     /// Whether a window alone on screen that shows a previous exam has that
-    /// study's frame and fill: the Viewers pane's check, off by default.
+    /// study's frame and fill: the Viewers pane's check, on by default, so
+    /// that the label and the colours of such a window say the same. Off,
+    /// the label alone says it.
     static var coloursLoneWindow: Bool {
         PreferencesSource.process.preferences[ViewerPreferences.previousExamColoursLoneWindow]
     }

@@ -54,15 +54,15 @@ public final class VolumePathROI: HorosVolumeLengthROI {
     /// `temporalIndex`: nil when the image has no series or frame of reference
     /// to tie the path to.
     static func payload(of path: ROIPatientSpacePath, pix: DCMPix, temporalIndex: Int) -> [AnyHashable: Any]? {
-        let image = pix.imageObj() as NSObject?
-        guard let series = image?.value(forKeyPath: "series.seriesDICOMUID") as? NSString, series.length > 0,
+        guard let series = pix.imageObj()?.series?.seriesDICOMUID, !series.isEmpty,
               let frameOfReference = pix.frameofReferenceUID, !frameOfReference.isEmpty else { return nil }
         let payload: [AnyHashable: Any] = [
             "version": NSNumber(value: 1), "id": NSUUID().uuidString, "points": path.payloadPoints,
             "smoothed": NSNumber(value: path.smoothed), "series": series, "frameOfReference": frameOfReference,
             "temporalIndex": NSNumber(value: temporalIndex),
+            ROIPatientPositionRevision.key: NSNumber(value: ROIPatientPositionRevision.current),
         ]
-        return ROIPatientSpacePath.isValid(payload: payload as NSDictionary) ? payload : nil
+        return ROIPatientSpacePath.isValid(payload: payload) ? payload : nil
     }
 
     /// Keeps `path` in place of the one held; false when it is no path.

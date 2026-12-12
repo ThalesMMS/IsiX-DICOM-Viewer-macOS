@@ -131,6 +131,91 @@ struct ROIInterchangeDocumentTests {
         #expect(length.defect?.reason == "Invalid Length endpoint reference geometry.")
     }
 
+    /// A path as a ROI archive restores it: NSNumbers, the smoothing a BOOL
+    /// read back as the number 1.
+    func pathPayload() -> [AnyHashable: Any] {
+        ["version": NSNumber(value: 1), "id": "P1", "series": "1.2.3", "frameOfReference": "1.2.3.4",
+         "temporalIndex": NSNumber(value: 0), "smoothed": NSNumber(value: 1),
+         "points": [[NSNumber(value: 1.5), NSNumber(value: 2), NSNumber(value: 3)], [NSNumber(value: 4), NSNumber(value: 6), NSNumber(value: 15)],
+                    [NSNumber(value: 8), NSNumber(value: 1), NSNumber(value: 25)]]]
+    }
+
+    @Test func aPathMakesTheDocumentVersionThreeAndReadsBackWithItsVertices() throws {
+        let path = try #require(ROIInterchangeDocument.VolumePath.from(payload: pathPayload()))
+        #expect(path.points == [[1.5, 2, 3], [4, 6, 15], [8, 1, 25]])
+        #expect(path.smoothed)
+        #expect(path.isValid)
+        var region = polygon
+        region.type = "openPolygon"
+        region.typeCode = 10
+        region.volumePath = path
+        var length = polygon
+        length.volumeLength = try ROIInterchangeDocument.VolumeLength.from(payload: lengthPayload())
+        let written = document(rois: [region, length])
+        #expect(written.version == 3)
+        let read = try ROIInterchangeDocument.decoded(from: written.encoded())
+        #expect(read == written)
+        #expect(read.images[0].rois[0].volumePath == path)
+        let text = String(decoding: try written.encoded(), as: UTF8.self)
+        #expect(text.contains("\"smoothed\" : true"))
+        // What a ROI keeps reads back as the same path.
+        #expect(ROIInterchangeDocument.VolumePath.from(payload: path.payload) == path)
+        #expect(ROIPatientSpacePath(payload: path.payload)?.vertices.count == 3)
+    }
+
+    @Test func aPathWithoutItsIdentityOrWithOneVertexIsNoPath() {
+        for key in ["id", "series", "frameOfReference", "temporalIndex", "version"] {
+            var payload = pathPayload()
+            payload[key] = nil
+            #expect(ROIInterchangeDocument.VolumePath.from(payload: payload) == nil, "without \(key)")
+        }
+        var payload = pathPayload()
+        payload["points"] = [[NSNumber(value: 1), NSNumber(value: 2), NSNumber(value: 3)]]
+        #expect(ROIInterchangeDocument.VolumePath.from(payload: payload) == nil)
+        payload["points"] = [[NSNumber(value: 1), NSNumber(value: 2), NSNumber(value: 3)], [NSNumber(value: 1), NSNumber(value: 2), NSNumber(value: 3)]]
+        #expect(ROIInterchangeDocument.VolumePath.from(payload: payload) == nil)
+        var path = ROIInterchangeDocument.VolumePath(id: "P", series: "S", frameOfReference: "F", temporalIndex: -1,
+                                                     points: [[0, 0, 0], [1, 1, 1]], smoothed: false)
+        #expect(!path.isValid)
+        path.temporalIndex = 0
+        #expect(path.isValid)
+        path.points[1] = [1, .nan, 1]
+        #expect(!path.isValid)
+    }
+
+    @Test func theRevisionOfThePositionsGoesWithALengthAndAPath() throws {
+        // A file written before says nothing of it, and is read as it was.
+        #expect(try ROIInterchangeDocument.VolumeLength.from(payload: lengthPayload()).positionRevision == nil)
+        #expect(try ROIInterchangeDocument.VolumeLength.from(payload: lengthPayload()).validatedPayload()[ROIPatientPositionRevision.key] == nil)
+        #expect(ROIInterchangeDocument.VolumePath.from(payload: pathPayload())?.positionRevision == nil)
+        #expect(ROIInterchangeDocument.VolumePath.from(payload: pathPayload())?.payload[ROIPatientPositionRevision.key] == nil)
+
+        var marked = lengthPayload()
+        marked[ROIPatientPositionRevision.key] = ROIPatientPositionRevision.current
+        let length = try ROIInterchangeDocument.VolumeLength.from(payload: marked)
+        #expect(length.positionRevision == ROIPatientPositionRevision.current)
+        #expect(try length.validatedPayload()[ROIPatientPositionRevision.key] as? Int == ROIPatientPositionRevision.current)
+
+        var markedPath = pathPayload()
+        markedPath[ROIPatientPositionRevision.key] = NSNumber(value: ROIPatientPositionRevision.current)
+        let path = try #require(ROIInterchangeDocument.VolumePath.from(payload: markedPath))
+        #expect(path.isValid && path.payload[ROIPatientPositionRevision.key] as? Int == ROIPatientPositionRevision.current)
+
+        var region = polygon
+        region.volumeLength = length
+        region.volumePath = path
+        let written = document(rois: [region])
+        let read = try ROIInterchangeDocument.decoded(from: written.encoded())
+        #expect(read == written)
+        #expect(read.images[0].rois[0].volumeLength?.positionRevision == ROIPatientPositionRevision.current)
+        #expect(read.images[0].rois[0].volumePath?.positionRevision == ROIPatientPositionRevision.current)
+    }
+
+    @Test func aDocumentWithoutAPathIsWrittenAsBefore() throws {
+        #expect(document(rois: [polygon]).version == 1)
+        #expect(!String(decoding: try document(rois: [polygon]).encoded(), as: UTF8.self).contains("volumePath"))
+    }
+
     @Test func aDocumentThatIsNotOneSaysWhere() {
         do {
             _ = try ROIInterchangeDocument.decoded(from: Data(#"{"format": "x", "version": 1}"#.utf8))

@@ -179,9 +179,9 @@ move = shared[shared.find('func moveToCentre('):]
 if '(horosPlaneOrigin(nearEnd) + horosPlaneOrigin(farEnd)) / 2 - horosPlaneOrigin(shown)' not in move \
         or 'guard let nearEnd, let farEnd, let shown' not in move:
     failures.append('SyncedSlab does not move an origin from the image shown to the plane midway between the ends of the slab')
-capture = (root / 'Horos/Sources/DCMView+Capture.swift').read_text()
-written = capture[capture.find('self.getThickSlabThickness(&thickness, location: &location)'):]
-moved, set_position = written.find('SyncedSlab(shownIn: self).moveToCentre(&imOrigin, from: self.curDCM)'), written.find('exportDCM?.setPosition(&imOrigin)')
+capture = (root / 'Horos/Sources/ViewSecondaryCapture.swift').read_text()
+written = capture[capture.find('view.getThickSlabThickness(&thickness, location: &location)'):]
+moved, set_position = written.find('SyncedSlab(shownIn: view).moveToCentre(&imOrigin, from: view.curDCM)'), written.find('exportDCM?.setPosition(&imOrigin)')
 if not 0 < written.find('exportDCM?.setSlicePosition(location)') < moved < set_position:
     failures.append('the exported picture of a slab says the location of the slab and the position of the image shown')
 slices = swift_method(windowLevel, '@objc(computeSlice::)')

@@ -995,3 +995,44 @@ public final class VolumeProbePlugin: IsiXPlugin, CustomStringConvertible {
         }
     }
 }
+
+public final class MPRPlugin: IsiXPlugin, CustomStringConvertible {
+    private var tokens = [IsiXObservation]()
+    private let events = Mutex([String]())
+    public nonisolated var description: String { events.withLock { $0.joined(separator: ",") } }
+    private func record(_ text: String) { events.withLock { $0.append(text) } }
+    public init() {}
+
+    public func activate(with context: IsiXPluginContext) throws {
+        guard let window = try context.mprWindows().first,
+              let plane = try window.snapshot().planes.first else { throw ProbeFailure() }
+        let a = plane.geometry.imagePosition
+        let b = a + plane.geometry.rowDirection
+        let c = a + plane.geometry.columnDirection
+        do {
+            try window.moveCross(to: a)
+            try window.align(0, through: a, b, c)
+            do { try window.align(0, through: a, b, b) }
+            catch IsiXPluginError.invalidValue { record("collinear") }
+        } catch IsiXPluginError.capabilityNotDeclared(let missing) where missing == .viewerMPRDrive {
+            record("read")
+        }
+        tokens.append(try context.observeMPR { [weak self] event in
+            switch event {
+            case .opened: self?.record("open")
+            case .planesChanged: self?.record("change")
+            case .willClose:
+                do { _ = try window.snapshot() }
+                catch IsiXPluginError.viewerClosed { self?.record("closed") }
+                catch { self?.record("error") }
+            @unknown default: break
+            }
+        })
+        tokens.append(try context.interceptMPRInput { [weak self] input in
+            guard input.windowID == window.id, input.patientPoint == a else { return false }
+            self?.record("input")
+            return true
+        })
+        tokens.append(try window.addOverlay(on: plane.index) { [weak self] _, _ in self?.record("draw") })
+    }
+}

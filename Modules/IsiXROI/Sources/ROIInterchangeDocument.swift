@@ -21,8 +21,10 @@ public struct ROIInterchangeDocument: Codable, Sendable, Equatable {
     public static let formatIdentifier = "org.horosproject.roi-interchange"
     /// The newest version written and read. Version 2 identifies physical
     /// Lengths, so that older readers reject the document instead of
-    /// flattening their endpoints into a single image plane.
-    public static let formatVersion = 2
+    /// flattening their endpoints into a single image plane; version 3 does
+    /// the same for paths through the volume, which an older reader would
+    /// take for an open polygon on one image.
+    public static let formatVersion = 3
     public static let fileExtension = "json"
     public static let pixelCoordinateSystem = "image pixels: x right, y down, origin at the top-left corner of pixel (0,0), one unit per pixel"
     public static let patientCoordinateSystem = "DICOM patient coordinates (LPS), millimetres"
@@ -144,10 +146,12 @@ public struct ROIInterchangeDocument: Codable, Sendable, Equatable {
         public var isSpline: Bool?
         public var groupID: Double?
         public var brush: Brush?
+        public var volumePath: VolumePath?
 
         public init(name: String, type: String?, typeCode: Int?, comments: String?, points: [[Double]],
                     pointsPatient: [[Double]]?, volumeLength: VolumeLength?, rect: [Double]?, thickness: Double?,
-                    opacity: Double?, color: [Double]?, isSpline: Bool?, groupID: Double?, brush: Brush?) {
+                    opacity: Double?, color: [Double]?, isSpline: Bool?, groupID: Double?, brush: Brush?,
+                    volumePath: VolumePath? = nil) {
             self.name = name
             self.type = type
             self.typeCode = typeCode
@@ -162,6 +166,7 @@ public struct ROIInterchangeDocument: Codable, Sendable, Equatable {
             self.isSpline = isSpline
             self.groupID = groupID
             self.brush = brush
+            self.volumePath = volumePath
         }
     }
 
@@ -189,6 +194,9 @@ public struct ROIInterchangeDocument: Codable, Sendable, Equatable {
         public var referenceB: EndpointReference
         public var storageSOPInstanceUID: String?
         public var storageFrame: Int?
+        /// How the endpoints were worked out from the points clicked
+        /// (ROIPatientPositionRevision); absent in the files written before.
+        public var positionRevision: Int?
 
         /// Why a Length cannot be kept.
         public enum Defect: Error, Sendable, Equatable {
@@ -250,10 +258,78 @@ public struct ROIInterchangeDocument: Codable, Sendable, Equatable {
         }
     }
 
-    /// The version a document of these images is written with: 2 when one of
-    /// them holds a physical Length, 1 otherwise.
+    /// A path through the volume: an open polygon whose vertices were placed
+    /// on several images, kept as their positions in patient coordinates and
+    /// whether the path is the smooth curve through them (version 3). The
+    /// points of its region are where the vertices project on the image the
+    /// region is listed under, a preview; these are the path.
+    public struct VolumePath: Codable, Sendable, Equatable {
+        public var version: Int
+        public var id: String
+        public var series: String
+        public var frameOfReference: String
+        public var temporalIndex: Int
+        public var points: [[Double]]
+        public var smoothed: Bool
+        /// How the vertices were worked out from the points clicked
+        /// (ROIPatientPositionRevision); absent in the files written before.
+        public var positionRevision: Int?
+
+        public init(version: Int = 1, id: String, series: String, frameOfReference: String, temporalIndex: Int,
+                    points: [[Double]], smoothed: Bool, positionRevision: Int? = nil) {
+            self.positionRevision = positionRevision
+            self.version = version
+            self.id = id
+            self.series = series
+            self.frameOfReference = frameOfReference
+            self.temporalIndex = temporalIndex
+            self.points = points
+            self.smoothed = smoothed
+        }
+
+        /// Why a path cannot be kept.
+        public static let invalidReason = "Invalid patient-space path vertices or identity."
+
+        /// Whether the path can be kept: version 1, its identity, a phase,
+        /// and two finite vertices or more, not all at one place, as a ROI
+        /// keeps a path.
+        public var isValid: Bool {
+            guard version == 1, !id.isEmpty, !series.isEmpty, !frameOfReference.isEmpty, temporalIndex >= 0 else { return false }
+            return ROIPatientSpacePath(payload: payload) != nil
+        }
+
+        /// The path as the payload a ROI keeps.
+        public var payload: [String: Any] {
+            var payload: [String: Any] = ["version": version, "id": id, "series": series, "frameOfReference": frameOfReference,
+                                          "temporalIndex": temporalIndex, "points": points, "smoothed": smoothed]
+            payload[ROIPatientPositionRevision.key] = positionRevision
+            return payload
+        }
+
+        /// The path a ROI's payload holds, nil when it holds none. Archives
+        /// restore a BOOL as the number 0 or 1, and the vertices as numbers
+        /// of any kind: both are read as the values they are.
+        public static func from(payload: [AnyHashable: Any]) -> VolumePath? {
+            guard let path = ROIPatientSpacePath(payload: payload),
+                  let version = (payload["version"] as? NSNumber)?.intValue,
+                  let id = payload["id"] as? String, let series = payload["series"] as? String,
+                  let frameOfReference = payload["frameOfReference"] as? String,
+                  let temporalIndex = (payload["temporalIndex"] as? NSNumber)?.intValue else { return nil }
+            let record = VolumePath(version: version, id: id, series: series, frameOfReference: frameOfReference,
+                                    temporalIndex: temporalIndex, points: path.vertices.map { [$0.x, $0.y, $0.z] },
+                                    smoothed: path.smoothed,
+                                    positionRevision: (payload[ROIPatientPositionRevision.key] as? NSNumber)?.intValue)
+            return record.isValid ? record : nil
+        }
+    }
+
+    /// The version a document of these images is written with: 3 when one of
+    /// them holds a path through the volume, 2 when one holds a physical
+    /// Length, 1 otherwise.
     public static func version(for images: [Image]) -> Int {
-        images.contains(where: { $0.rois.contains(where: { $0.volumeLength != nil }) }) ? 2 : 1
+        let regions = images.flatMap(\.rois)
+        if regions.contains(where: { $0.volumePath != nil }) { return 3 }
+        return regions.contains(where: { $0.volumeLength != nil }) ? 2 : 1
     }
 
     /// The date and time a document is written at, as it records it.

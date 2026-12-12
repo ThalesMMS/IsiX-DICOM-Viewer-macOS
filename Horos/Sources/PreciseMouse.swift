@@ -14,28 +14,58 @@ import AppKit
 import IsiXPreferences
 
 /// Sensitivity applies to movement, never to hit testing or the image's coordinates.
+///
+/// Two kinds of movement can be reduced, each by its own preference: the drag
+/// of a measurement's point, and a zoom (a zoom drag, the horizontal wheel, the
+/// dolly of a 3D view). They share one factor.
 @objc(HorosPreciseMouse)
 public final class PreciseMouse: NSObject {
-    public static let enabledKey = ViewerPreferences.preciseMouseForMeasuringAndZoom.name
+    public enum Movement: CaseIterable {
+        case measuring, zoom
+
+        var preference: PreferenceKey<Bool> {
+            switch self {
+            case .measuring: return ViewerPreferences.preciseMouseForMeasuring
+            case .zoom: return ViewerPreferences.preciseMouseForZoom
+            }
+        }
+    }
+
+    public static let measuringKey = ViewerPreferences.preciseMouseForMeasuring.name
+    public static let zoomKey = ViewerPreferences.preciseMouseForZoom.name
     public static let factorKey = ViewerPreferences.preciseMouseFactor.name
 
-    @objc public static var effectiveFactor: Double {
+    /// What a movement of this kind is multiplied by: 1 while its preference is off.
+    public static func factor(for movement: Movement) -> Double {
         let preferences = PreferencesSource.process.preferences
-        guard preferences[ViewerPreferences.preciseMouseForMeasuringAndZoom] else { return 1 }
+        guard preferences[movement.preference] else { return 1 }
         // Read as a double, as the pane's choices 0.25, 0.5 and 0.75 are compared.
         let factor = preferences[ViewerPreferences.preciseMouseFactor.reading(as: Double.self)]
         return [0.25, 0.5, 0.75].contains(factor) ? factor : 0.5
     }
 
-    @objc(appliedDelta:)
-    public static func appliedDelta(_ delta: Double) -> Double {
-        let factor = effectiveFactor
+    public static func appliedDelta(_ delta: Double, for movement: Movement) -> Double {
+        let factor = factor(for: movement)
         return factor == 1 ? delta : delta * factor
     }
 
-    /// Use the original mouse-down anchor on every event to avoid compounding.
+    /// The factor of the movements that are reduced: 1 when none is. Objective-C
+    /// has this and `appliedDelta:` from when one preference reduced both kinds.
+    @objc public static var effectiveFactor: Double {
+        Movement.allCases.map { factor(for: $0) }.min() ?? 1
+    }
+
+    /// A zoom's delta: what the 3D views' interactors, which take a function
+    /// without a context, scale their dolly by.
+    @objc(appliedDelta:)
+    public static func appliedDelta(_ delta: Double) -> Double {
+        appliedDelta(delta, for: .zoom)
+    }
+
+    /// A measurement's point. Use the original mouse-down anchor on every event
+    /// to avoid compounding.
     public static func point(_ point: NSPoint, from anchor: NSPoint) -> NSPoint {
-        let factor = effectiveFactor
+        let factor = factor(for: .measuring)
         guard factor != 1 else { return point }
         return NSPoint(x: anchor.x + (point.x - anchor.x) * factor,
                        y: anchor.y + (point.y - anchor.y) * factor)
@@ -61,7 +91,8 @@ struct SystemPreciseDragCursor: PreciseDragCursor {
     func attach() { CGAssociateMouseAndMouseCursorPosition(1) }
 }
 
-/// A precise drag keeps the system cursor on the point it moves. Scaling the
+/// A precise drag, of a measurement's point while measuring is reduced, keeps
+/// the system cursor on the point it moves. Scaling the
 /// cursor's own position left the point further behind the cursor the longer the
 /// drag. Here the cursor is detached from the mouse for the drag: the point
 /// advances by the mouse's movement times the factor, and the cursor is put back
@@ -99,8 +130,8 @@ enum PreciseDrag {
     /// `delta` is the mouse's movement in window orientation, y upwards.
     static func step(in window: NSWindow?, location: NSPoint, delta: CGVector, dragged: Bool,
                      anchor: NSPoint, precise: Bool) -> NSPoint {
-        guard precise, PreciseMouse.effectiveFactor != 1, let window else { end(); return location }
-        let factor = PreciseMouse.effectiveFactor
+        let factor = PreciseMouse.factor(for: .measuring)
+        guard precise, factor != 1, let window else { end(); return location }
         if active && window === self.window {
             guard dragged else { return point }
             point.x += delta.dx * factor

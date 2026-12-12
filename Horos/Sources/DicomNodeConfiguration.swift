@@ -66,6 +66,13 @@ public final class DicomNodeConfiguration: NSObject {
         case 8: return NSLocalizedString("JPEG low quality", comment: comment)
         case 9: return NSLocalizedString("implicit little endian", comment: comment)
         case 10: return "RLE"
+        case 11: return NSLocalizedString("explicit big endian", comment: comment)
+        case 12: return NSLocalizedString("deflated explicit little endian", comment: comment)
+        case 13: return NSLocalizedString("JPEG-LS lossless", comment: comment)
+        case 14: return NSLocalizedString("JPEG-LS high quality", comment: comment)
+        case 15: return NSLocalizedString("JPEG-LS medium quality", comment: comment)
+        case 16: return NSLocalizedString("JPEG-LS low quality", comment: comment)
+        case 17: return NSLocalizedString("JPEG XL lossless", comment: comment)
         default: return String(format: NSLocalizedString("transfer syntax choice %ld", value: "choice %ld", comment: comment), value)
         }
     }

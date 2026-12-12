@@ -73,6 +73,57 @@ struct ImagePlaneCoordinatesTests {
         #expect(ImagePlaneCoordinates.scaledSize(width: 10, height: 4, scale: 1.5, pixelRatio: 2) == (15, 12))
     }
 
+    /// The first pixel of a rendering as the rendering computes it: the turn
+    /// reversed by each flip, the output cut to whole pixels.
+    private func firstRenderedPixel(width: Int = 96, height: Int = 60, rotation: Float, xFlipped: Bool = false, yFlipped: Bool = false,
+                                    scale: Float = 1, pixelRatio: Double = 1) -> (index: CGPoint, width: Int32, height: Int32) {
+        let bounds = ImagePlaneCoordinates.usefulRect(width: width, height: height, scale: scale, pixelRatio: pixelRatio, rotation: rotation)
+        let scaled = ImagePlaneCoordinates.scaledSize(width: width, height: height, scale: scale, pixelRatio: pixelRatio)
+        let w = ImagePlaneCoordinates.cInt(Double(bounds.width)), h = ImagePlaneCoordinates.cInt(Double(bounds.height))
+        var angle = rotation * ImagePlaneCoordinates.degreesToRadians
+        if xFlipped { angle = -angle }
+        if yFlipped { angle = -angle }
+        let index = ImagePlaneCoordinates.sourceIndexOfFirstRenderedPixel(
+            bounds: bounds, outputWidth: w, outputHeight: h, width: width, height: height, scaledWidth: scaled.width,
+            scaledHeight: scaled.height, angle: angle, xFlipped: xFlipped, yFlipped: yFlipped)
+        return (index, w, h)
+    }
+
+    private func isNear(_ p: CGPoint, _ x: Double, _ y: Double) -> Bool {
+        abs(p.x - x) < 1e-3 && abs(p.y - y) < 1e-3
+    }
+
+    @Test func theFirstPixelOfAMirroredOrQuarterTurnedImageIsACornerOfTheSource() {
+        #expect(isNear(firstRenderedPixel(rotation: 0).index, 0, 0))
+        #expect(isNear(firstRenderedPixel(rotation: 0, xFlipped: true).index, 95, 0))
+        #expect(isNear(firstRenderedPixel(rotation: 0, yFlipped: true).index, 0, 59))
+        #expect(isNear(firstRenderedPixel(rotation: 0, xFlipped: true, yFlipped: true).index, 95, 59))
+        // Clockwise: the first row of the turned image is the first column of the source, read upwards.
+        let quarter = firstRenderedPixel(rotation: 90)
+        #expect(quarter.width == 60 && quarter.height == 96)
+        #expect(isNear(quarter.index, 0, 59))
+        #expect(isNear(firstRenderedPixel(rotation: 180).index, 95, 59))
+        #expect(isNear(firstRenderedPixel(rotation: 270).index, 95, 0))
+    }
+
+    @Test func theFirstPixelOfAScaledImageLiesInsideAPixelOfTheSource() {
+        // Twice as large and turned half a turn: the last quarter of the last pixel.
+        #expect(isNear(firstRenderedPixel(width: 10, height: 4, rotation: 180, scale: 2).index, 9.25, 3.25))
+        // Rows twice as tall as the columns are wide, mirrored: the last half of the last row.
+        #expect(isNear(firstRenderedPixel(width: 10, height: 4, rotation: 0, yFlipped: true, pixelRatio: 2).index, 0, 3.25))
+    }
+
+    @Test func theCentreOfATurnedImageIsTheCentreOfTheSource() {
+        for rotation: Float in [12.5, 30, 45, -30, 200] {
+            let first = firstRenderedPixel(rotation: rotation)
+            // From the centre of the turned image back to its first pixel, turned back into the source.
+            let angle = Double(-rotation) * .pi / 180
+            let dx = -Double(first.width - 1) / 2, dy = -Double(first.height - 1) / 2
+            let x = 47.5 + cos(angle) * dx - sin(angle) * dy, y = 29.5 + sin(angle) * dx + cos(angle) * dy
+            #expect(isNear(first.index, x, y), "turned by \(rotation)")
+        }
+    }
+
     @Test func aFlippedViewMirrorsTheOrientation() {
         let identity: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
         #expect(ImagePlaneCoordinates.correctedOrientation(identity, rotation: 0, xFlipped: false, yFlipped: false) == identity)

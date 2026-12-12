@@ -244,6 +244,13 @@ static DCMPix *configured( void)
 
 static void copying( void)
 {
+    DCMPix *plane = [[[DCMPix alloc] init] autorelease];
+    [plane setValue: nil forKey: @"modalityString"];
+    DCMPix *generated = [[plane copy] autorelease];
+    if (!generated || [generated valueForKey: @"modalityString"] != nil) {
+        fprintf(stderr, "A generated plane must copy without a modality\n");
+        exit(1);
+    }
     DCMPix *p = configured();
     DCMPix *copy = [[p copy] autorelease];
     record( @"copy-class", NSStringFromClass( [copy class]));

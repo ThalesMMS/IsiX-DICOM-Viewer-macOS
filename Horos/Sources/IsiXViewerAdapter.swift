@@ -430,9 +430,9 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         if let opacity { roi.setOpacity(Float(opacity), globally: false) }
     }
 
-    private func snapshot(_ roi: ROI, slice: Int, phase: Int, pix: DCMPix, geometry known: IsiXImageGeometry? = nil) -> IsiXROI {
+    func snapshot(_ roi: ROI, slice: Int, phase: Int, pix: DCMPix, geometry known: IsiXImageGeometry? = nil) -> IsiXROI {
         let kind = Self.kind(of: roi.type)
-        let points: [IsiXPixelPoint]
+        var points: [IsiXPixelPoint]
         switch kind {
         case .point, .text:
             // A text's rect has its middle for origin.
@@ -445,10 +445,20 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
             points = ((roi.points as NSArray?) ?? []).compactMap { ($0 as? MyPoint).map { Self.pixelPoint($0.point) } }
         }
         let geometry = known ?? Self.geometry(of: pix)
+        var patientPoints = points.map { geometry.patientPoint(of: $0) }
+        if let vertices = ViewerROIInterchange.patientVertices(of: roi) {
+            // A Length between slices and a path through the volume are
+            // their points in the patient. Their points on an image are
+            // redone as it is drawn, for the image shown then: the plugin
+            // is given the patient's, and where each falls on this image.
+            patientPoints = vertices.map { IsiXVector3(x: $0[0], y: $0[1], z: $0[2]) }
+            let shown = patientPoints.map { geometry.pixelPoint(of: $0) }
+            if shown.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) { points = shown }
+        }
         let selected = roi.roImode == Int(ROI_selected) || roi.roImode == Int(ROI_selectedModify)
         let id = identities.id(of: roi, in: viewerID, at: Place(phase: phase, slice: slice))
         return IsiXROI(id: id, kind: kind, name: roi.name ?? "", comment: roi.comments ?? "",
-                       slice: slice, phase: phase, points: points, patientPoints: points.map { geometry.patientPoint(of: $0) },
+                       slice: slice, phase: phase, points: points, patientPoints: patientPoints,
                        isSelected: selected, showsTextBox: roi.displayTextualData,
                        color: Self.pluginColor(roi.rgbcolor), opacity: Double(roi.opacity),
                        group: Self.isGrouped(roi) ? IsiXROIGroup(rawValue: roi.groupID) : nil, isLocked: roi._locked, isHidden: roi._hidden)

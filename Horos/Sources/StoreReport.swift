@@ -55,6 +55,15 @@ public final class StoreReport: NSObject {
             if case .sent = self { return true }
             return false
         }
+
+        /// Whether the file may arrive on another try: the node refused it,
+        /// which a node short of room or busy does, or the connection lost it.
+        var retriable: Bool {
+            switch self {
+            case .rejected, .transportFailure: return true
+            default: return false
+            }
+        }
     }
 
     private var entries: [(path: String, outcome: Outcome)] = []
@@ -117,6 +126,18 @@ public final class StoreReport: NSObject {
     /// The files that did not arrive, in the order they were attempted.
     @objc public var failedPaths: [String] {
         return entries.filter { !$0.outcome.succeeded }.map { $0.path }
+    }
+
+    /// The files of `files` a new try of the send may deliver, in their
+    /// order: those not reached, and those the node refused or lost on the
+    /// way. A file that could not be read, has no identity, is no storage
+    /// object or found no presentation context would fail the same way again.
+    func filesToTryAgain(of files: [String]) -> [String] {
+        var settled = Set<String>()
+        for entry in entries where entry.outcome.succeeded || !entry.outcome.retriable {
+            settled.insert(entry.path)
+        }
+        return files.filter { !settled.contains($0) }
     }
 
     /// One line naming how many failed and of what kind, so a user who reads

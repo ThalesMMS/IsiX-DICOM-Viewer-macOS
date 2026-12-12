@@ -480,9 +480,6 @@ import IsiXStorage
         processGraph.userNotifications.requestAuthorization()
 
         let serverMode = preferences[NetworkPreferences.hidesListenerErrors]
-        if serverMode {
-            preferences.set(false, for: ApplicationPreferences.checkForUpdatesPlugins)
-        }
 
         preferences.set(true, for: ViewerPreferences.alwaysUsesToolbarPanel)
         preferences.set(true, for: DatabasePreferences.syncPreviewList)
@@ -492,6 +489,9 @@ import IsiXStorage
         if ProtectedMode.isActive {
             ProtectedMode.skip("automatic update checks for the application and its plugins")
         } else {
+            if !serverMode && preferences[ApplicationPreferences.checkForUpdatesPlugins] {
+                Once.pluginManager?.checkForUpdates(nil)
+            }
             let updateCheckScheduler = controller.updateCheckScheduler
             Task { await updateCheckScheduler.startAtLaunch() }
         }

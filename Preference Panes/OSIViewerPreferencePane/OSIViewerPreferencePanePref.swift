@@ -40,7 +40,7 @@
 import Cocoa
 import PreferencePanes
 
-/// The context of the three user defaults observations, a stable address as
+/// The context of the user defaults observations, a stable address as
 /// the former static NSString was.
 private let UserDefaultsObservingContext = IdentityToken()
 
@@ -81,7 +81,7 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         }
     }
 
-    /// The pop-up of the precise mouse's movement: its items are tagged 25,
+    /// The pop-up of the reduced mouse movement: its items are tagged 25,
     /// 50 and 75, and the preference keeps the factor, 0.5 when it holds
     /// anything else.
     @objc dynamic var preciseMouseFactorTag: Int {
@@ -94,7 +94,17 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         }
     }
 
+    /// The movement pop-up is enabled while the sensitivity is reduced for
+    /// measuring or for zoom: either check, which two bindings cannot say.
+    @objc dynamic var preciseMouseFactorEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "PreciseMouseForMeasuring") || UserDefaults.standard.bool(forKey: "PreciseMouseForZoom")
+    }
+
     private var _tlos: NSArray?
+
+    /// Whether the pane observes the user defaults: only one made with its
+    /// nib does, and only that one has observations to remove.
+    private var observesDefaults = false
 
     /// -init, which the former class inherited from NSObject: a pane without
     /// its nib, as before.
@@ -133,6 +143,9 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         controller.addObserver(self, forKeyPath: "values.ReserveScreenForDB", options: [], context: UserDefaultsObservingContext.pointer)
         controller.addObserver(self, forKeyPath: "values.AUTOTILING", options: [], context: UserDefaultsObservingContext.pointer)
         controller.addObserver(self, forKeyPath: "values.UseFloatingThumbnailsList", options: [], context: UserDefaultsObservingContext.pointer)
+        controller.addObserver(self, forKeyPath: "values.PreciseMouseForMeasuring", options: [], context: UserDefaultsObservingContext.pointer)
+        controller.addObserver(self, forKeyPath: "values.PreciseMouseForZoom", options: [], context: UserDefaultsObservingContext.pointer)
+        observesDefaults = true
 
         // Left empty, the field shows the name a capture gets.
         captureSeriesNameField?.placeholderString = ScreenCaptureSeriesName.defaultName()
@@ -228,10 +241,15 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
 
     isolated deinit {
         NSLog("dealloc OSIViewerPreferencePanePref")
-        let controller = NSUserDefaultsController.shared
-        controller.removeObserver(self, forKeyPath: "values.ReserveScreenForDB")
-        controller.removeObserver(self, forKeyPath: "values.AUTOTILING")
-        controller.removeObserver(self, forKeyPath: "values.UseFloatingThumbnailsList")
+        // Removing an observation that was never added raises.
+        if observesDefaults {
+            let controller = NSUserDefaultsController.shared
+            controller.removeObserver(self, forKeyPath: "values.ReserveScreenForDB")
+            controller.removeObserver(self, forKeyPath: "values.AUTOTILING")
+            controller.removeObserver(self, forKeyPath: "values.UseFloatingThumbnailsList")
+            controller.removeObserver(self, forKeyPath: "values.PreciseMouseForMeasuring")
+            controller.removeObserver(self, forKeyPath: "values.PreciseMouseForZoom")
+        }
 
         _tlos = nil
     }
@@ -244,6 +262,11 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         if keyPath == "values.ReserveScreenForDB" {
             self.willChangeValue(forKey: "screensThumbnail")
             self.didChangeValue(forKey: "screensThumbnail")
+        }
+
+        if keyPath == "values.PreciseMouseForMeasuring" || keyPath == "values.PreciseMouseForZoom" {
+            self.willChangeValue(forKey: "preciseMouseFactorEnabled")
+            self.didChangeValue(forKey: "preciseMouseFactorEnabled")
         }
 
         if keyPath == "values.AUTOTILING" {

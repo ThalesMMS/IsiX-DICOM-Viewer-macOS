@@ -75,6 +75,10 @@ public final class ROIWindow: NSWindowController, NSComboBoxDataSource {
     /// -allWithSameName method, so the nib sets it through -setAllWithSameName:.
     private var allWithSameNameButton: NSButton?
 
+    /// The "Show label" check box: whether the ROI's label, its name and
+    /// measurements, is written beside it on the image.
+    @IBOutlet var showLabelButton: NSButton!
+
     @IBOutlet var name: NSComboBox!
     /// A MyNSTextView in the nib.
     @IBOutlet var comments: NSTextView!
@@ -312,6 +316,7 @@ public final class ROIWindow: NSWindowController, NSComboBoxDataSource {
 
         thicknessSlider?.floatValue = roi?.thickness ?? 0
         opacitySlider?.floatValue = roi?.opacity ?? 0
+        showLabelButton?.state = (roi?.displayTextualData ?? true) ? .on : .off
 
         name?.stringValue = roi?.name ?? ""
         name?.selectText(self)
@@ -469,6 +474,27 @@ public final class ROIWindow: NSWindowController, NSComboBoxDataSource {
         NotificationCenter.default.post(name: NSNotification.Name.OsirixROIChange, object: roi, userInfo: nil)
 
         if allWithSameName() { setAllMatchingROIsToSameParams(as: roi, withNewName: roi?.name) }
+    }
+
+    /// Shows or hides the label of the ROI on the image, and with "All with
+    /// same name" checked the labels of the ROIs of its name. The ROI itself
+    /// stays drawn and selectable. The choice is the ROI's own
+    /// `displayTextualData`, saved and copied with it.
+    @IBAction @objc(setLabelShown:)
+    public func setLabelShown(_ sender: NSButton!) {
+        guard let edited = roi else { return }
+        let shown = sender.state == .on
+        edited.displayTextualData = shown
+        ROIEventEmitter.changed(edited)
+
+        if allWithSameName() {
+            for slice in (curController?.roiList() as? [Any]) ?? [] {
+                for case let other as ROI in (slice as? [Any]) ?? [] where other !== edited && objcEqualStrings(other.name, edited.name) {
+                    other.displayTextualData = shown
+                    ROIEventEmitter.changed(other)
+                }
+            }
+        }
     }
 
     @IBAction @objc(setColor:)

@@ -251,15 +251,33 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
 
     /// The send of -run:, with what ended it returned instead of raised, for
     /// a caller that tells the user itself. Without an operation, the thread
-    /// it runs on is cancelled to stop it.
-    func sendReportingFailure(_ operation: Operation? = nil) -> StoreSendFailure? {
+    /// it runs on is cancelled to stop it. With `holdsErrorNotice`, a send
+    /// that did not deliver every file leaves its notification to the caller
+    /// (`errorNotice()`), which posts it once no try follows.
+    func sendReportingFailure(_ operation: Operation? = nil, holdsErrorNotice: Bool = false) -> StoreSendFailure? {
         var failure: StoreSendFailure?
         let files = StoreTemporaryFiles()
         autoreleasepool {
-            failure = send(operation, temporaryFiles: files)
+            failure = send(operation, temporaryFiles: files, holdsErrorNotice: holdsErrorNotice)
         }
         files.remove()
         return failure
+    }
+
+    /// Posts the notification of the last send's files that did not arrive.
+    func errorNotice() -> @Sendable () -> Void {
+        let errors = numberOfFiles - numberSent
+        let files = numberOfFiles
+        return { Self.postErrorNotice(errors: errors, of: files) }
+    }
+
+    private static func postErrorNotice(errors: Int, of files: Int) {
+        PreferencesSource.process.processGraph.userNotifications.post(
+            title: NSLocalizedString("DICOM Send", comment: ""),
+            description: String(format: NSLocalizedString("Errors ! %@ of %@ generated errors.", comment: ""),
+                                NumberFormatter.localizedString(from: NSNumber(value: errors), number: .decimal),
+                                storeSCUCount(files, NSLocalizedString("file", comment: ""), NSLocalizedString("files", comment: ""))),
+            name: "send")
     }
 
     /// The send of -run: for a caller with no one to show what ended it to,
@@ -273,7 +291,7 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
     }
 
     /// The send itself; the failure -run: raises, if any.
-    private func send(_ operation: Operation?, temporaryFiles: StoreTemporaryFiles) -> StoreSendFailure? {
+    private func send(_ operation: Operation?, temporaryFiles: StoreTemporaryFiles, holdsErrorNotice: Bool) -> StoreSendFailure? {
         let notifications = PreferencesSource.process.processGraph.userNotifications
         notifications.post(
             title: NSLocalizedString("DICOM Send", comment: ""),
@@ -308,12 +326,9 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
         if numberSent != numberOfFiles || recorded != nil {
             message = cancelled(operation) ? "Aborted" : "Incomplete"
             numberErrors = numberOfFiles - numberSent
-            notifications.post(
-                title: NSLocalizedString("DICOM Send", comment: ""),
-                description: String(format: NSLocalizedString("Errors ! %@ of %@ generated errors.", comment: ""),
-                                    NumberFormatter.localizedString(from: NSNumber(value: numberErrors), number: .decimal),
-                                    storeSCUCount(numberOfFiles, NSLocalizedString("file", comment: ""), NSLocalizedString("files", comment: ""))),
-                name: "send")
+            if !holdsErrorNotice {
+                Self.postErrorNotice(errors: numberErrors, of: numberOfFiles)
+            }
             NSLog("DCMTKStoreSCU: _numberSent: %d / _numberOfFiles : %d", numberSent, numberOfFiles)
             // The log tells each file by its place in the send, not by its name.
             NSLog("DCMTKStoreSCU: %@", report.logDetail(limit: 20))

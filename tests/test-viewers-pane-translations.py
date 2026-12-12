@@ -74,6 +74,8 @@ SAME_EVERYWHERE = {
 }
 SAME_IN_LANGUAGE = {
     ('de', 'Interpolation:'): 'German writes the English word',
+    **{(language, 'Zoom'): 'the language writes the English word, as the catalog entry the whole app reads does'
+       for language in ('de', 'es', 'fr', 'it-IT', 'pt-BR')},
 }
 # The views whose texts CatalogTranslation sets, as the XIB names them.
 VIEWS = ('box', 'button', 'textField', 'popUpButton')

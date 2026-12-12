@@ -233,6 +233,7 @@ public extension IsiXViewerBackend {
 @_spi(IsiXHost)
 @MainActor
 public protocol IsiXHostBackend: AnyObject {
+    func mprWindows() -> [any IsiXMPRBackend]
     func frontmostViewer() -> (any IsiXViewerBackend)?
     func openViewers() -> [any IsiXViewerBackend]
     func viewer(withID id: IsiXViewerID) -> (any IsiXViewerBackend)?
@@ -269,6 +270,7 @@ public protocol IsiXHostBackend: AnyObject {
 
 @_spi(IsiXHost)
 public extension IsiXHostBackend {
+    func mprWindows() -> [any IsiXMPRBackend] { [] }
     func writeDerivedSeries(_ request: IsiXDerivedSeriesRequest) async throws -> [URL] {
         throw IsiXPluginError.hostFailure("This application cannot write DICOM files for plugins.")
     }

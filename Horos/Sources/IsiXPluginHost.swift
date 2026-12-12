@@ -30,7 +30,10 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
     @objc static let shared = IsiXPluginHost()
 
     let identities = IsiXObjectIdentities()
+    let mpr = PluginMPRWindows()
     private(set) var runtimes: [IsiXPluginRuntime] = []
+    /// The events the plugins already answered, one of each kind (`takesViewerInput`).
+    var answeredInputs: [IsiXViewerInput.Kind: AnsweredViewerInput] = [:]
     private var observers: [NSObjectProtocol] = []
     private weak var filtersMenu: NSMenu?
     private weak var roisMenu: NSMenu?
@@ -383,7 +386,11 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
         }
         // The window closing, not OsirixCloseViewer: a viewer posts that one
         // too when it replaces its series and stays open.
+        observe(NSWindow.didBecomeKeyNotification) { [weak self] note in
+            self?.mpr.opened((note.object as? NSWindow)?.windowController)
+        }
         observe(NSWindow.willCloseNotification) { [weak self] note in
+            self?.mpr.closed((note.object as? NSWindow)?.windowController)
             guard let self, let viewer = (note.object as? NSWindow)?.windowController as? ViewerController else { return }
             let id = self.identities.id(of: viewer)
             guard !self.identities.isClosed(id) else { return }
@@ -431,6 +438,7 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
         }
         // The plugins' overlays, drawn as a viewer draws its ROIs.
         observe(.HorosDrawObjectsCanvas) { [weak self] note in
+            self?.mpr.draw(note)
             self?.drawOverlays(note)
         }
         // Images added to the database (IsiXNetworkAdapter.swift).

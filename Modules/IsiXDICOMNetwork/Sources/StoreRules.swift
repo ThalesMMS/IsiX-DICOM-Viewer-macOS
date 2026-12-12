@@ -26,12 +26,17 @@ public enum TransferSyntaxUID {
     public static let jpegLSLossy = "1.2.840.10008.1.2.4.81"
     public static let jpeg2000Lossless = "1.2.840.10008.1.2.4.90"
     public static let jpeg2000 = "1.2.840.10008.1.2.4.91"
+    public static let jpegXLLossless = "1.2.840.10008.1.2.4.110"
+    /// JPEG XL JPEG Recompression: a JPEG bitstream kept, losslessly, in JPEG XL.
+    public static let jpegXLJPEGRecompression = "1.2.840.10008.1.2.4.111"
+    public static let jpegXL = "1.2.840.10008.1.2.4.112"
     public static let rleLossless = "1.2.840.10008.1.2.5"
 }
 
 /// The transfer syntax a send proposes, and the image quality its encoder is
 /// given (the DCM_CompressionQuality value for JPEG 2000 and JPEG-LS, 0
-/// lossless; the JPEG quality otherwise).
+/// lossless; 0 for JPEG XL Lossless, whose encoder takes none; the JPEG
+/// quality otherwise).
 public struct StoreNetworkSyntax: Equatable, Sendable {
     public let transferSyntax: String
     public let quality: Int
@@ -43,7 +48,7 @@ public struct StoreNetworkSyntax: Equatable, Sendable {
 }
 
 /// The transfer syntax settings of the Send sheet and of Locations
-/// (TransferSyntaxCodes: SendExplicitLittleEndian = 0 … SendJPEGLSLossy50 = 16).
+/// (TransferSyntaxCodes: SendExplicitLittleEndian = 0 … SendJPEGXLLossless = 17).
 public enum StoreSendSyntax {
     /// What a send with the setting `code` proposes; an unknown code sends
     /// Explicit VR Little Endian.
@@ -68,6 +73,7 @@ public enum StoreSendSyntax {
         case 10: return StoreNetworkSyntax(transferSyntax: UID.rleLossless, quality: standard)
         case 11: return StoreNetworkSyntax(transferSyntax: UID.explicitBigEndian, quality: standard)
         case 12: return StoreNetworkSyntax(transferSyntax: UID.deflatedExplicitLittleEndian, quality: standard)
+        case 17: return StoreNetworkSyntax(transferSyntax: UID.jpegXLLossless, quality: 0)
         default: return StoreNetworkSyntax(transferSyntax: UID.explicitLittleEndian, quality: standard)
         }
     }
@@ -207,8 +213,12 @@ public enum StoreConversion: Equatable, Sendable {
         if file.encapsulated && file.pixelDataCompressed && accepted.native { return .decompress }
         if file.native && accepted.encapsulated && accepted.pixelDataCompressed { return .compress(warns: false) }
         if fileSyntax == networkSyntax { return .none }
-        // A lossless and a lossy syntax of the same family are not worth a word.
-        let sameFamily: Set<Set<String>> = [[UID.jpeg2000Lossless, UID.jpeg2000], [UID.jpegLSLossless, UID.jpegLSLossy]]
+        // A lossless and a lossy syntax of the same family are not worth a
+        // word. JPEG XL JPEG Recompression stays out of JPEG XL's pair: it
+        // keeps a JPEG bitstream, which a send in JPEG XL Lossless decodes and
+        // codes again, as it does a JPEG Baseline file sent in JPEG Lossless.
+        let sameFamily: Set<Set<String>> = [[UID.jpeg2000Lossless, UID.jpeg2000], [UID.jpegLSLossless, UID.jpegLSLossy],
+                                            [UID.jpegXLLossless, UID.jpegXL]]
         return .compress(warns: !sameFamily.contains([fileSyntax, networkSyntax]))
     }
 }

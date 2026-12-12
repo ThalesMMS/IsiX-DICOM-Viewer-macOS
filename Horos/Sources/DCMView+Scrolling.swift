@@ -174,7 +174,7 @@ extension DCMView {
 
             let sScaleValue = self.horos_scaleValue
 
-            deltaX = Float(PreciseMouse.appliedDelta(Double(deltaX)))
+            deltaX = Float(PreciseMouse.appliedDelta(Double(deltaX), for: .zoom))
             self.scaleValue = sScaleValue + deltaX * self.horos_scaleValue / 10
             self.setOriginX(Float((Double(self.horos_origin.x) * Double(self.horos_scaleValue)) / Double(sScaleValue)),
                             y: Float((Double(self.horos_origin.y) * Double(self.horos_scaleValue)) / Double(sScaleValue)))

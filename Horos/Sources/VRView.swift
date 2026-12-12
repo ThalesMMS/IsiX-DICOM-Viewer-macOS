@@ -432,6 +432,8 @@ public class VRView: VTKView, NSDraggingSource, NSMenuItemValidation {
 
     // MARK: - Life
 
+    final var cinematic: CinematicDisplay?
+
     public override init(frame: NSRect) {
         super.init(frame: frame)
 
@@ -443,7 +445,7 @@ public class VRView: VTKView, NSDraggingSource, NSMenuItemValidation {
             NSLog("---- VRView: VTK made no window: %@", error as NSError)
         }
         // How a wheel step or a dolly drag moves the camera: the precise-mouse setting.
-        horos_vtk.setInteractorDeltaTransform { PreciseMouse.appliedDelta($0) }
+        horos_vtk.setInteractorDeltaTransform { PreciseMouse.appliedDelta($0, for: .zoom) }
         // Not retained by the block: the view releases the adapter as it goes.
         horos_vtk.setMetalImageRenderer { [unowned(unsafe) self] _, fused in
             self.horosRenderMetalImageFused(fused)

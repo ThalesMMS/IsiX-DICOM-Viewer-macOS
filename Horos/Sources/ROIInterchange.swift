@@ -111,6 +111,11 @@ public struct ROIInterchangeError: LocalizedError, CustomNSError {
     /// The same vertices in the DICOM patient coordinate system, millimetres, when the image geometry is known.
     public var patientPoints: [[Double]] = []
     public var volumeLength: [String: Any]?
+    /// An open polygon placed on several images: the path through the volume
+    /// it is, as a ROI keeps it. `patientPoints` are then its vertices, and
+    /// `points` where they project on the image the record is listed under, a
+    /// preview: a vertex off that image's plane is not at its preview point.
+    public var volumePath: [String: Any]?
     public var hasRect: Bool = false
     public var rect: NSRect = NSZeroRect
     public var thickness: Double = 1
@@ -161,7 +166,8 @@ public struct ROIInterchangeError: LocalizedError, CustomNSError {
     public var modality: String?
     public var seriesDescription: String?
     public var images: [ROIInterchangeImage] = []
-    /// Why `decode` left an ROI out; the rest of the document still imports.
+    /// Why `decode` left an ROI out, or why the series of a viewer could not
+    /// give one to an export; the rest of the document is kept.
     public var skippedROIs: [String] = []
 }
 
@@ -175,6 +181,7 @@ private typealias ImageRecord = ROIInterchangeDocument.Image
 private typealias BrushRecord = ROIInterchangeDocument.Brush
 private typealias ROIRecord = ROIInterchangeDocument.Region
 private typealias VolumeLengthRecord = ROIInterchangeDocument.VolumeLength
+private typealias VolumePathRecord = ROIInterchangeDocument.VolumePath
 
 private extension ROIInterchangeDocument.VolumeLength {
     /// The Length as a ROI's payload, or the import error that refuses it.
@@ -239,6 +246,15 @@ private extension ROIInterchangeDocument.VolumeLength {
                     }
                     _ = try physical.validatedDictionary()
                     record.volumeLength = physical
+                }
+                if let path = roi.volumePath {
+                    guard type == .openPolygon, roi.volumeLength == nil else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "Only an open polygon can carry a path through the volume.")
+                    }
+                    guard let physical = VolumePathRecord.from(payload: path) else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "ROI \"\(roi.name)\" on image \(image.index + 1): \(VolumePathRecord.invalidReason)")
+                    }
+                    record.volumePath = physical
                 }
                 if type == .brush {
                     guard let mask = roi.brushMask, roi.brushWidth > 0, roi.brushHeight > 0,
@@ -354,13 +370,35 @@ private extension ROIInterchangeDocument.VolumeLength {
                 roi.typeCode = type.rawValue
                 roi.comments = roiRecord.comments
                 if let physical = roiRecord.volumeLength {
-                    guard document.version >= 2, type == .length,
-                          physical.series == series.seriesInstanceUID,
+                    guard document.version >= 2 else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "ROI \"\(roiRecord.name)\" on image \(record.index + 1) is a Length in patient coordinates, which needs format version 2.")
+                    }
+                    guard type == .length else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "ROI \"\(roiRecord.name)\" on image \(record.index + 1): only a Length can carry endpoints in patient coordinates.")
+                    }
+                    guard physical.series == series.seriesInstanceUID,
                           physical.frameOfReference == series.frameOfReferenceUID,
                           physical.temporalIndex == image.temporalIndex else {
                         throw ROIInterchangeError(code: .invalidROI, reason: "Length identity does not match its series or temporal phase.")
                     }
                     roi.volumeLength = try physical.validatedDictionary()
+                }
+                if let path = roiRecord.volumePath {
+                    guard document.version >= 3 else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "ROI \"\(roiRecord.name)\" on image \(record.index + 1) is a path through the volume, which needs format version 3.")
+                    }
+                    guard type == .openPolygon, roiRecord.volumeLength == nil else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "ROI \"\(roiRecord.name)\" on image \(record.index + 1): only an open polygon can carry a path through the volume.")
+                    }
+                    guard path.series == series.seriesInstanceUID,
+                          path.frameOfReference == series.frameOfReferenceUID,
+                          path.temporalIndex == image.temporalIndex else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "Path identity does not match its series or temporal phase.")
+                    }
+                    guard path.isValid else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: VolumePathRecord.invalidReason)
+                    }
+                    roi.volumePath = path.payload
                 }
 
                 for (i, point) in roiRecord.points.enumerated() {

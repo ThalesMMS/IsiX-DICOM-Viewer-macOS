@@ -24202,6 +24202,1998 @@
         "children": [
          {
           "kind": "TypeNominal",
+          "name": "Int",
+          "printedName": "Swift.Int",
+          "usr": "s:Si"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV5indexSivg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV5indexSivg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Int",
+        "printedName": "Swift.Int",
+        "usr": "s:Si"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV5indexSivp",
+      "moduleName": "IsiXPluginKit",
+      "name": "index",
+      "printedName": "index",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV5indexSivp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXImageGeometry",
+          "printedName": "IsiXPluginKit.IsiXImageGeometry",
+          "usr": "s:13IsiXPluginKit0A14XImageGeometryV"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV8geometryAA0A14XImageGeometryVvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV8geometryAA0A14XImageGeometryVvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXImageGeometry",
+        "printedName": "IsiXPluginKit.IsiXImageGeometry",
+        "usr": "s:13IsiXPluginKit0A14XImageGeometryV"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV8geometryAA0A14XImageGeometryVvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "geometry",
+      "printedName": "geometry",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV8geometryAA0A14XImageGeometryVvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Double",
+          "printedName": "Swift.Double",
+          "usr": "s:Sd"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV13slabThicknessSdvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV13slabThicknessSdvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Double",
+        "printedName": "Swift.Double",
+        "usr": "s:Sd"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV13slabThicknessSdvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "slabThickness",
+      "printedName": "slabThickness",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV13slabThicknessSdvp"
+     },
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Projection",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+            "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Projection",
+              "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+              "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRPlane.Projection.Type) -> IsiXPluginKit.IsiXMPRPlane.Projection"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO5sliceyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "slice",
+        "printedName": "slice",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO5sliceyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Projection",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+            "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Projection",
+              "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+              "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRPlane.Projection.Type) -> IsiXPluginKit.IsiXMPRPlane.Projection"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO9compositeyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "composite",
+        "printedName": "composite",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO9compositeyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Projection",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+            "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Projection",
+              "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+              "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRPlane.Projection.Type) -> IsiXPluginKit.IsiXMPRPlane.Projection"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO7maximumyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "maximum",
+        "printedName": "maximum",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO7maximumyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Projection",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+            "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Projection",
+              "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+              "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRPlane.Projection.Type) -> IsiXPluginKit.IsiXMPRPlane.Projection"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO7minimumyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "minimum",
+        "printedName": "minimum",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO7minimumyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Projection",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+            "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Projection",
+              "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+              "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRPlane.Projection.Type) -> IsiXPluginKit.IsiXMPRPlane.Projection"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO4meanyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "mean",
+        "printedName": "mean",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO4meanyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Bool",
+          "printedName": "Swift.Bool",
+          "usr": "s:Sb"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "Projection",
+          "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+          "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "Projection",
+          "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+          "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+         }
+        ],
+        "declKind": "Func",
+        "funcSelfKind": "NonMutating",
+        "kind": "Function",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO2eeoiySbAE_AEtFZ",
+        "moduleName": "IsiXPluginKit",
+        "name": "==",
+        "printedName": "==(_:_:)",
+        "static": true,
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO2eeoiySbAE_AEtFZ"
+       },
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Void",
+          "printedName": "()"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "Hasher",
+          "paramValueOwnership": "InOut",
+          "printedName": "Swift.Hasher",
+          "usr": "s:s6HasherV"
+         }
+        ],
+        "declKind": "Func",
+        "funcSelfKind": "NonMutating",
+        "kind": "Function",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO4hash4intoys6HasherVz_tF",
+        "moduleName": "IsiXPluginKit",
+        "name": "hash",
+        "printedName": "hash(into:)",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO4hash4intoys6HasherVz_tF"
+       },
+       {
+        "accessors": [
+         {
+          "accessorKind": "get",
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Int",
+            "printedName": "Swift.Int",
+            "usr": "s:Si"
+           }
+          ],
+          "declKind": "Accessor",
+          "kind": "Accessor",
+          "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO9hashValueSivg",
+          "moduleName": "IsiXPluginKit",
+          "name": "Get",
+          "printedName": "Get()",
+          "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO9hashValueSivg"
+         }
+        ],
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Int",
+          "printedName": "Swift.Int",
+          "usr": "s:Si"
+         }
+        ],
+        "declKind": "Var",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO9hashValueSivp",
+        "moduleName": "IsiXPluginKit",
+        "name": "hashValue",
+        "printedName": "hashValue",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO9hashValueSivp"
+       }
+      ],
+      "conformances": [
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss8CopyableP",
+        "name": "Copyable",
+        "printedName": "Copyable",
+        "usr": "s:s8CopyableP"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$sSQ",
+        "name": "Equatable",
+        "printedName": "Equatable",
+        "usr": "s:SQ"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss9EscapableP",
+        "name": "Escapable",
+        "printedName": "Escapable",
+        "usr": "s:s9EscapableP"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$sSH",
+        "name": "Hashable",
+        "printedName": "Hashable",
+        "usr": "s:SH"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss8SendableP",
+        "name": "Sendable",
+        "printedName": "Sendable",
+        "usr": "s:s8SendableP"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss16SendableMetatypeP",
+        "name": "SendableMetatype",
+        "printedName": "SendableMetatype",
+        "usr": "s:s16SendableMetatypeP"
+       }
+      ],
+      "declKind": "Enum",
+      "kind": "TypeDecl",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10ProjectionO",
+      "moduleName": "IsiXPluginKit",
+      "name": "Projection",
+      "printedName": "Projection",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Projection",
+          "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+          "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10projectionAC10ProjectionOvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10projectionAC10ProjectionOvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Projection",
+        "printedName": "IsiXPluginKit.IsiXMPRPlane.Projection",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10ProjectionO"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV10projectionAC10ProjectionOvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "projection",
+      "printedName": "projection",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV10projectionAC10ProjectionOvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Bool",
+          "printedName": "Swift.Bool",
+          "usr": "s:Sb"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV13isInteractiveSbvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV13isInteractiveSbvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Bool",
+        "printedName": "Swift.Bool",
+        "usr": "s:Sb"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV13isInteractiveSbvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "isInteractive",
+      "printedName": "isInteractive",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV13isInteractiveSbvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXROI",
+            "printedName": "IsiXPluginKit.IsiXROI",
+            "usr": "s:13IsiXPluginKit0A4XROIV"
+           }
+          ],
+          "kind": "TypeNominal",
+          "name": "Array",
+          "printedName": "[IsiXPluginKit.IsiXROI]",
+          "usr": "s:Sa"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV12measurementsSayAA0A4XROIVGvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV12measurementsSayAA0A4XROIVGvg"
+       }
+      ],
+      "children": [
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXROI",
+          "printedName": "IsiXPluginKit.IsiXROI",
+          "usr": "s:13IsiXPluginKit0A4XROIV"
+         }
+        ],
+        "kind": "TypeNominal",
+        "name": "Array",
+        "printedName": "[IsiXPluginKit.IsiXROI]",
+        "usr": "s:Sa"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV12measurementsSayAA0A4XROIVGvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "measurements",
+      "printedName": "measurements",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV12measurementsSayAA0A4XROIVGvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXVector3",
+          "printedName": "IsiXPluginKit.IsiXVector3",
+          "usr": "s:13IsiXPluginKit0A8XVector3V"
+         }
+        ],
+        "declKind": "Accessor",
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV6normalAA0A8XVector3Vvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV6normalAA0A8XVector3Vvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXVector3",
+        "printedName": "IsiXPluginKit.IsiXVector3",
+        "usr": "s:13IsiXPluginKit0A8XVector3V"
+       }
+      ],
+      "declKind": "Var",
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV6normalAA0A8XVector3Vvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "normal",
+      "printedName": "normal",
+      "usr": "s:13IsiXPluginKit0A9XMPRPlaneV6normalAA0A8XVector3Vvp"
+     }
+    ],
+    "conformances": [
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8CopyableP",
+      "name": "Copyable",
+      "printedName": "Copyable",
+      "usr": "s:s8CopyableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss9EscapableP",
+      "name": "Escapable",
+      "printedName": "Escapable",
+      "usr": "s:s9EscapableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8SendableP",
+      "name": "Sendable",
+      "printedName": "Sendable",
+      "usr": "s:s8SendableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss16SendableMetatypeP",
+      "name": "SendableMetatype",
+      "printedName": "SendableMetatype",
+      "usr": "s:s16SendableMetatypeP"
+     }
+    ],
+    "declKind": "Struct",
+    "kind": "TypeDecl",
+    "mangledName": "$s13IsiXPluginKit0A9XMPRPlaneV",
+    "moduleName": "IsiXPluginKit",
+    "name": "IsiXMPRPlane",
+    "printedName": "IsiXMPRPlane",
+    "usr": "s:13IsiXPluginKit0A9XMPRPlaneV"
+   },
+   {
+    "children": [
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Kind",
+            "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+            "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Kind",
+              "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+              "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRSnapshot.Kind.Type) -> IsiXPluginKit.IsiXMPRSnapshot.Kind"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO7obliqueyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "oblique",
+        "printedName": "oblique",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO7obliqueyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Kind",
+            "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+            "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Kind",
+              "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+              "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRSnapshot.Kind.Type) -> IsiXPluginKit.IsiXMPRSnapshot.Kind"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO10orthogonalyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "orthogonal",
+        "printedName": "orthogonal",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO10orthogonalyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Kind",
+            "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+            "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+           },
+           {
+            "children": [
+             {
+              "kind": "TypeNominal",
+              "name": "Kind",
+              "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+              "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+             }
+            ],
+            "kind": "TypeNominal",
+            "name": "Metatype",
+            "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind.Type"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(IsiXPluginKit.IsiXMPRSnapshot.Kind.Type) -> IsiXPluginKit.IsiXMPRSnapshot.Kind"
+         }
+        ],
+        "declKind": "EnumElement",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO6curvedyA2EmF",
+        "moduleName": "IsiXPluginKit",
+        "name": "curved",
+        "printedName": "curved",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO6curvedyA2EmF"
+       },
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Bool",
+          "printedName": "Swift.Bool",
+          "usr": "s:Sb"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "Kind",
+          "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+          "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "Kind",
+          "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+          "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+         }
+        ],
+        "declKind": "Func",
+        "funcSelfKind": "NonMutating",
+        "kind": "Function",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO2eeoiySbAE_AEtFZ",
+        "moduleName": "IsiXPluginKit",
+        "name": "==",
+        "printedName": "==(_:_:)",
+        "static": true,
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO2eeoiySbAE_AEtFZ"
+       },
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Void",
+          "printedName": "()"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "Hasher",
+          "paramValueOwnership": "InOut",
+          "printedName": "Swift.Hasher",
+          "usr": "s:s6HasherV"
+         }
+        ],
+        "declKind": "Func",
+        "funcSelfKind": "NonMutating",
+        "kind": "Function",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO4hash4intoys6HasherVz_tF",
+        "moduleName": "IsiXPluginKit",
+        "name": "hash",
+        "printedName": "hash(into:)",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO4hash4intoys6HasherVz_tF"
+       },
+       {
+        "accessors": [
+         {
+          "accessorKind": "get",
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "Int",
+            "printedName": "Swift.Int",
+            "usr": "s:Si"
+           }
+          ],
+          "declKind": "Accessor",
+          "kind": "Accessor",
+          "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO9hashValueSivg",
+          "moduleName": "IsiXPluginKit",
+          "name": "Get",
+          "printedName": "Get()",
+          "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO9hashValueSivg"
+         }
+        ],
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Int",
+          "printedName": "Swift.Int",
+          "usr": "s:Si"
+         }
+        ],
+        "declKind": "Var",
+        "kind": "Var",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO9hashValueSivp",
+        "moduleName": "IsiXPluginKit",
+        "name": "hashValue",
+        "printedName": "hashValue",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO9hashValueSivp"
+       }
+      ],
+      "conformances": [
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss8CopyableP",
+        "name": "Copyable",
+        "printedName": "Copyable",
+        "usr": "s:s8CopyableP"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$sSQ",
+        "name": "Equatable",
+        "printedName": "Equatable",
+        "usr": "s:SQ"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss9EscapableP",
+        "name": "Escapable",
+        "printedName": "Escapable",
+        "usr": "s:s9EscapableP"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$sSH",
+        "name": "Hashable",
+        "printedName": "Hashable",
+        "usr": "s:SH"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss8SendableP",
+        "name": "Sendable",
+        "printedName": "Sendable",
+        "usr": "s:s8SendableP"
+       },
+       {
+        "kind": "Conformance",
+        "mangledName": "$ss16SendableMetatypeP",
+        "name": "SendableMetatype",
+        "printedName": "SendableMetatype",
+        "usr": "s:s16SendableMetatypeP"
+       }
+      ],
+      "declKind": "Enum",
+      "kind": "TypeDecl",
+      "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4KindO",
+      "moduleName": "IsiXPluginKit",
+      "name": "Kind",
+      "printedName": "Kind",
+      "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Kind",
+          "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+          "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4kindAC4KindOvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4kindAC4KindOvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Kind",
+        "printedName": "IsiXPluginKit.IsiXMPRSnapshot.Kind",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4KindO"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV4kindAC4KindOvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "kind",
+      "printedName": "kind",
+      "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV4kindAC4KindOvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXViewerID",
+          "printedName": "IsiXPluginKit.IsiXViewerID",
+          "usr": "s:13IsiXPluginKit0A9XViewerIDV"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV6sourceAA0A9XViewerIDVvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV6sourceAA0A9XViewerIDVvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXViewerID",
+        "printedName": "IsiXPluginKit.IsiXViewerID",
+        "usr": "s:13IsiXPluginKit0A9XViewerIDV"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV6sourceAA0A9XViewerIDVvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "source",
+      "printedName": "source",
+      "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV6sourceAA0A9XViewerIDVvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Int",
+          "printedName": "Swift.Int",
+          "usr": "s:Si"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV5phaseSivg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV5phaseSivg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Int",
+        "printedName": "Swift.Int",
+        "usr": "s:Si"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV5phaseSivp",
+      "moduleName": "IsiXPluginKit",
+      "name": "phase",
+      "printedName": "phase",
+      "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV5phaseSivp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPRPlane",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane",
+            "usr": "s:13IsiXPluginKit0A9XMPRPlaneV"
+           }
+          ],
+          "kind": "TypeNominal",
+          "name": "Array",
+          "printedName": "[IsiXPluginKit.IsiXMPRPlane]",
+          "usr": "s:Sa"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV6planesSayAA0A9XMPRPlaneVGvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV6planesSayAA0A9XMPRPlaneVGvg"
+       }
+      ],
+      "children": [
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXMPRPlane",
+          "printedName": "IsiXPluginKit.IsiXMPRPlane",
+          "usr": "s:13IsiXPluginKit0A9XMPRPlaneV"
+         }
+        ],
+        "kind": "TypeNominal",
+        "name": "Array",
+        "printedName": "[IsiXPluginKit.IsiXMPRPlane]",
+        "usr": "s:Sa"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV6planesSayAA0A9XMPRPlaneVGvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "planes",
+      "printedName": "planes",
+      "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV6planesSayAA0A9XMPRPlaneVGvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXVector3",
+            "printedName": "IsiXPluginKit.IsiXVector3",
+            "usr": "s:13IsiXPluginKit0A8XVector3V"
+           }
+          ],
+          "kind": "TypeNominal",
+          "name": "Optional",
+          "printedName": "IsiXPluginKit.IsiXVector3?",
+          "usr": "s:Sq"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV5crossAA0A8XVector3VSgvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV5crossAA0A8XVector3VSgvg"
+       }
+      ],
+      "children": [
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXVector3",
+          "printedName": "IsiXPluginKit.IsiXVector3",
+          "usr": "s:13IsiXPluginKit0A8XVector3V"
+         }
+        ],
+        "kind": "TypeNominal",
+        "name": "Optional",
+        "printedName": "IsiXPluginKit.IsiXVector3?",
+        "usr": "s:Sq"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV5crossAA0A8XVector3VSgvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "cross",
+      "printedName": "cross",
+      "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV5crossAA0A8XVector3VSgvp"
+     }
+    ],
+    "conformances": [
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8CopyableP",
+      "name": "Copyable",
+      "printedName": "Copyable",
+      "usr": "s:s8CopyableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss9EscapableP",
+      "name": "Escapable",
+      "printedName": "Escapable",
+      "usr": "s:s9EscapableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8SendableP",
+      "name": "Sendable",
+      "printedName": "Sendable",
+      "usr": "s:s8SendableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss16SendableMetatypeP",
+      "name": "SendableMetatype",
+      "printedName": "SendableMetatype",
+      "usr": "s:s16SendableMetatypeP"
+     }
+    ],
+    "declKind": "Struct",
+    "kind": "TypeDecl",
+    "mangledName": "$s13IsiXPluginKit0A12XMPRSnapshotV",
+    "moduleName": "IsiXPluginKit",
+    "name": "IsiXMPRSnapshot",
+    "printedName": "IsiXMPRSnapshot",
+    "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV"
+   },
+   {
+    "children": [
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "UUID",
+          "printedName": "Foundation.UUID",
+          "usr": "s:10Foundation4UUIDV"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRInputV8windowID10Foundation4UUIDVvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRInputV8windowID10Foundation4UUIDVvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "UUID",
+        "printedName": "Foundation.UUID",
+        "usr": "s:10Foundation4UUIDV"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRInputV8windowID10Foundation4UUIDVvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "windowID",
+      "printedName": "windowID",
+      "usr": "s:13IsiXPluginKit0A9XMPRInputV8windowID10Foundation4UUIDVvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXMPRPlane",
+          "printedName": "IsiXPluginKit.IsiXMPRPlane",
+          "usr": "s:13IsiXPluginKit0A9XMPRPlaneV"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRInputV5planeAA0A9XMPRPlaneVvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRInputV5planeAA0A9XMPRPlaneVvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXMPRPlane",
+        "printedName": "IsiXPluginKit.IsiXMPRPlane",
+        "usr": "s:13IsiXPluginKit0A9XMPRPlaneV"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRInputV5planeAA0A9XMPRPlaneVvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "plane",
+      "printedName": "plane",
+      "usr": "s:13IsiXPluginKit0A9XMPRInputV5planeAA0A9XMPRPlaneVvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Kind",
+          "printedName": "IsiXPluginKit.IsiXViewerInput.Kind",
+          "usr": "s:13IsiXPluginKit0A12XViewerInputV4KindO"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRInputV4kindAA0A12XViewerInputV4KindOvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRInputV4kindAA0A12XViewerInputV4KindOvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Kind",
+        "printedName": "IsiXPluginKit.IsiXViewerInput.Kind",
+        "usr": "s:13IsiXPluginKit0A12XViewerInputV4KindO"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRInputV4kindAA0A12XViewerInputV4KindOvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "kind",
+      "printedName": "kind",
+      "usr": "s:13IsiXPluginKit0A9XMPRInputV4kindAA0A12XViewerInputV4KindOvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXPixelPoint",
+          "printedName": "IsiXPluginKit.IsiXPixelPoint",
+          "usr": "s:13IsiXPluginKit0A11XPixelPointV"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRInputV8locationAA0A11XPixelPointVvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRInputV8locationAA0A11XPixelPointVvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXPixelPoint",
+        "printedName": "IsiXPluginKit.IsiXPixelPoint",
+        "usr": "s:13IsiXPluginKit0A11XPixelPointV"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRInputV8locationAA0A11XPixelPointVvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "location",
+      "printedName": "location",
+      "usr": "s:13IsiXPluginKit0A9XMPRInputV8locationAA0A11XPixelPointVvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "ModifierFlags",
+          "printedName": "AppKit.NSEvent.ModifierFlags",
+          "usr": "c:@E@NSEventModifierFlags"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRInputV13modifierFlagsSo015NSEventModifierF0Vvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRInputV13modifierFlagsSo015NSEventModifierF0Vvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "ModifierFlags",
+        "printedName": "AppKit.NSEvent.ModifierFlags",
+        "usr": "c:@E@NSEventModifierFlags"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRInputV13modifierFlagsSo015NSEventModifierF0Vvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "modifierFlags",
+      "printedName": "modifierFlags",
+      "usr": "s:13IsiXPluginKit0A9XMPRInputV13modifierFlagsSo015NSEventModifierF0Vvp"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXVector3",
+          "printedName": "IsiXPluginKit.IsiXVector3",
+          "usr": "s:13IsiXPluginKit0A8XVector3V"
+         }
+        ],
+        "declKind": "Accessor",
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A9XMPRInputV12patientPointAA0A8XVector3Vvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A9XMPRInputV12patientPointAA0A8XVector3Vvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXVector3",
+        "printedName": "IsiXPluginKit.IsiXVector3",
+        "usr": "s:13IsiXPluginKit0A8XVector3V"
+       }
+      ],
+      "declKind": "Var",
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPRInputV12patientPointAA0A8XVector3Vvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "patientPoint",
+      "printedName": "patientPoint",
+      "usr": "s:13IsiXPluginKit0A9XMPRInputV12patientPointAA0A8XVector3Vvp"
+     }
+    ],
+    "conformances": [
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8CopyableP",
+      "name": "Copyable",
+      "printedName": "Copyable",
+      "usr": "s:s8CopyableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss9EscapableP",
+      "name": "Escapable",
+      "printedName": "Escapable",
+      "usr": "s:s9EscapableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8SendableP",
+      "name": "Sendable",
+      "printedName": "Sendable",
+      "usr": "s:s8SendableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss16SendableMetatypeP",
+      "name": "SendableMetatype",
+      "printedName": "SendableMetatype",
+      "usr": "s:s16SendableMetatypeP"
+     }
+    ],
+    "declKind": "Struct",
+    "kind": "TypeDecl",
+    "mangledName": "$s13IsiXPluginKit0A9XMPRInputV",
+    "moduleName": "IsiXPluginKit",
+    "name": "IsiXMPRInput",
+    "printedName": "IsiXMPRInput",
+    "usr": "s:13IsiXPluginKit0A9XMPRInputV"
+   },
+   {
+    "children": [
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPREvent",
+            "printedName": "IsiXPluginKit.IsiXMPREvent",
+            "usr": "s:13IsiXPluginKit0A9XMPREventO"
+           },
+           {
+            "kind": "TypeNominal",
+            "name": "UUID",
+            "printedName": "Foundation.UUID",
+            "usr": "s:10Foundation4UUIDV"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(Foundation.UUID) -> IsiXPluginKit.IsiXMPREvent"
+         },
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPREvent",
+            "printedName": "IsiXPluginKit.IsiXMPREvent",
+            "usr": "s:13IsiXPluginKit0A9XMPREventO"
+           }
+          ],
+          "kind": "TypeNominal",
+          "name": "Metatype",
+          "printedName": "IsiXPluginKit.IsiXMPREvent.Type"
+         }
+        ],
+        "kind": "TypeFunc",
+        "name": "Function",
+        "printedName": "(IsiXPluginKit.IsiXMPREvent.Type) -> (Foundation.UUID) -> IsiXPluginKit.IsiXMPREvent"
+       }
+      ],
+      "declKind": "EnumElement",
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPREventO6openedyAC10Foundation4UUIDVcACmF",
+      "moduleName": "IsiXPluginKit",
+      "name": "opened",
+      "printedName": "opened",
+      "usr": "s:13IsiXPluginKit0A9XMPREventO6openedyAC10Foundation4UUIDVcACmF"
+     },
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPREvent",
+            "printedName": "IsiXPluginKit.IsiXMPREvent",
+            "usr": "s:13IsiXPluginKit0A9XMPREventO"
+           },
+           {
+            "kind": "TypeNominal",
+            "name": "UUID",
+            "printedName": "Foundation.UUID",
+            "usr": "s:10Foundation4UUIDV"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(Foundation.UUID) -> IsiXPluginKit.IsiXMPREvent"
+         },
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPREvent",
+            "printedName": "IsiXPluginKit.IsiXMPREvent",
+            "usr": "s:13IsiXPluginKit0A9XMPREventO"
+           }
+          ],
+          "kind": "TypeNominal",
+          "name": "Metatype",
+          "printedName": "IsiXPluginKit.IsiXMPREvent.Type"
+         }
+        ],
+        "kind": "TypeFunc",
+        "name": "Function",
+        "printedName": "(IsiXPluginKit.IsiXMPREvent.Type) -> (Foundation.UUID) -> IsiXPluginKit.IsiXMPREvent"
+       }
+      ],
+      "declKind": "EnumElement",
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPREventO13planesChangedyAC10Foundation4UUIDVcACmF",
+      "moduleName": "IsiXPluginKit",
+      "name": "planesChanged",
+      "printedName": "planesChanged",
+      "usr": "s:13IsiXPluginKit0A9XMPREventO13planesChangedyAC10Foundation4UUIDVcACmF"
+     },
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPREvent",
+            "printedName": "IsiXPluginKit.IsiXMPREvent",
+            "usr": "s:13IsiXPluginKit0A9XMPREventO"
+           },
+           {
+            "kind": "TypeNominal",
+            "name": "UUID",
+            "printedName": "Foundation.UUID",
+            "usr": "s:10Foundation4UUIDV"
+           }
+          ],
+          "kind": "TypeFunc",
+          "name": "Function",
+          "printedName": "(Foundation.UUID) -> IsiXPluginKit.IsiXMPREvent"
+         },
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPREvent",
+            "printedName": "IsiXPluginKit.IsiXMPREvent",
+            "usr": "s:13IsiXPluginKit0A9XMPREventO"
+           }
+          ],
+          "kind": "TypeNominal",
+          "name": "Metatype",
+          "printedName": "IsiXPluginKit.IsiXMPREvent.Type"
+         }
+        ],
+        "kind": "TypeFunc",
+        "name": "Function",
+        "printedName": "(IsiXPluginKit.IsiXMPREvent.Type) -> (Foundation.UUID) -> IsiXPluginKit.IsiXMPREvent"
+       }
+      ],
+      "declKind": "EnumElement",
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A9XMPREventO9willCloseyAC10Foundation4UUIDVcACmF",
+      "moduleName": "IsiXPluginKit",
+      "name": "willClose",
+      "printedName": "willClose",
+      "usr": "s:13IsiXPluginKit0A9XMPREventO9willCloseyAC10Foundation4UUIDVcACmF"
+     }
+    ],
+    "conformances": [
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8CopyableP",
+      "name": "Copyable",
+      "printedName": "Copyable",
+      "usr": "s:s8CopyableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss9EscapableP",
+      "name": "Escapable",
+      "printedName": "Escapable",
+      "usr": "s:s9EscapableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8SendableP",
+      "name": "Sendable",
+      "printedName": "Sendable",
+      "usr": "s:s8SendableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss16SendableMetatypeP",
+      "name": "SendableMetatype",
+      "printedName": "SendableMetatype",
+      "usr": "s:s16SendableMetatypeP"
+     }
+    ],
+    "declKind": "Enum",
+    "kind": "TypeDecl",
+    "mangledName": "$s13IsiXPluginKit0A9XMPREventO",
+    "moduleName": "IsiXPluginKit",
+    "name": "IsiXMPREvent",
+    "printedName": "IsiXMPREvent",
+    "usr": "s:13IsiXPluginKit0A9XMPREventO"
+   },
+   {
+    "children": [
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "UUID",
+          "printedName": "Foundation.UUID",
+          "usr": "s:10Foundation4UUIDV"
+         }
+        ],
+        "declAttributes": [
+         "Final"
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC2id10Foundation4UUIDVvg",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "usr": "s:13IsiXPluginKit0A10XMPRWindowC2id10Foundation4UUIDVvg"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "UUID",
+        "printedName": "Foundation.UUID",
+        "usr": "s:10Foundation4UUIDV"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "HasStorage",
+       "Custom"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC2id10Foundation4UUIDVvp",
+      "moduleName": "IsiXPluginKit",
+      "name": "id",
+      "printedName": "id",
+      "usr": "s:13IsiXPluginKit0A10XMPRWindowC2id10Foundation4UUIDVvp"
+     },
+     {
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXMPRSnapshot",
+        "printedName": "IsiXPluginKit.IsiXMPRSnapshot",
+        "usr": "s:13IsiXPluginKit0A12XMPRSnapshotV"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC8snapshotAA0A12XMPRSnapshotVyKF",
+      "moduleName": "IsiXPluginKit",
+      "name": "snapshot",
+      "printedName": "snapshot()",
+      "throwing": true,
+      "usr": "s:13IsiXPluginKit0A10XMPRWindowC8snapshotAA0A12XMPRSnapshotVyKF"
+     },
+     {
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Void",
+        "printedName": "()"
+       },
+       {
+        "kind": "TypeNominal",
+        "name": "Int",
+        "printedName": "Swift.Int",
+        "usr": "s:Si"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC15setNeedsDisplay2onySi_tF",
+      "moduleName": "IsiXPluginKit",
+      "name": "setNeedsDisplay",
+      "printedName": "setNeedsDisplay(on:)",
+      "usr": "s:13IsiXPluginKit0A10XMPRWindowC15setNeedsDisplay2onySi_tF"
+     },
+     {
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXObservation",
+        "printedName": "IsiXPluginKit.IsiXObservation",
+        "usr": "s:13IsiXPluginKit0A12XObservationC"
+       },
+       {
+        "kind": "TypeNominal",
+        "name": "Int",
+        "printedName": "Swift.Int",
+        "usr": "s:Si"
+       },
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Void",
+          "printedName": "()"
+         },
+         {
+          "children": [
+           {
+            "kind": "TypeNominal",
+            "name": "IsiXMPRPlane",
+            "printedName": "IsiXPluginKit.IsiXMPRPlane",
+            "usr": "s:13IsiXPluginKit0A9XMPRPlaneV"
+           },
+           {
+            "kind": "TypeNominal",
+            "name": "CGContext",
+            "printedName": "CoreGraphics.CGContext",
+            "usr": "c:@T@CGContextRef"
+           }
+          ],
+          "kind": "TypeNominal",
+          "name": "Tuple",
+          "printedName": "(IsiXPluginKit.IsiXMPRPlane, CoreGraphics.CGContext)"
+         }
+        ],
+        "kind": "TypeFunc",
+        "name": "Function",
+        "printedName": "(IsiXPluginKit.IsiXMPRPlane, CoreGraphics.CGContext) -> ()"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC10addOverlay2on_AA0A12XObservationCSi_yAA0A9XMPRPlaneV_So12CGContextRefatYbScMYcctKF",
+      "moduleName": "IsiXPluginKit",
+      "name": "addOverlay",
+      "printedName": "addOverlay(on:_:)",
+      "throwing": true,
+      "usr": "s:13IsiXPluginKit0A10XMPRWindowC10addOverlay2on_AA0A12XObservationCSi_yAA0A9XMPRPlaneV_So12CGContextRefatYbScMYcctKF"
+     },
+     {
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Void",
+        "printedName": "()"
+       },
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXVector3",
+        "printedName": "IsiXPluginKit.IsiXVector3",
+        "usr": "s:13IsiXPluginKit0A8XVector3V"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC9moveCross2toyAA0A8XVector3V_tKF",
+      "moduleName": "IsiXPluginKit",
+      "name": "moveCross",
+      "printedName": "moveCross(to:)",
+      "throwing": true,
+      "usr": "s:13IsiXPluginKit0A10XMPRWindowC9moveCross2toyAA0A8XVector3V_tKF"
+     },
+     {
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "Void",
+        "printedName": "()"
+       },
+       {
+        "kind": "TypeNominal",
+        "name": "Int",
+        "printedName": "Swift.Int",
+        "usr": "s:Si"
+       },
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXVector3",
+        "printedName": "IsiXPluginKit.IsiXVector3",
+        "usr": "s:13IsiXPluginKit0A8XVector3V"
+       },
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXVector3",
+        "printedName": "IsiXPluginKit.IsiXVector3",
+        "usr": "s:13IsiXPluginKit0A8XVector3V"
+       },
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXVector3",
+        "printedName": "IsiXPluginKit.IsiXVector3",
+        "usr": "s:13IsiXPluginKit0A8XVector3V"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC5align_7through__ySi_AA0A8XVector3VA2GtKF",
+      "moduleName": "IsiXPluginKit",
+      "name": "align",
+      "printedName": "align(_:through:_:_:)",
+      "throwing": true,
+      "usr": "s:13IsiXPluginKit0A10XMPRWindowC5align_7through__ySi_AA0A8XVector3VA2GtKF"
+     }
+    ],
+    "conformances": [
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8CopyableP",
+      "name": "Copyable",
+      "printedName": "Copyable",
+      "usr": "s:s8CopyableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss9EscapableP",
+      "name": "Escapable",
+      "printedName": "Escapable",
+      "usr": "s:s9EscapableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss8SendableP",
+      "name": "Sendable",
+      "printedName": "Sendable",
+      "usr": "s:s8SendableP"
+     },
+     {
+      "kind": "Conformance",
+      "mangledName": "$ss16SendableMetatypeP",
+      "name": "SendableMetatype",
+      "printedName": "SendableMetatype",
+      "usr": "s:s16SendableMetatypeP"
+     }
+    ],
+    "declAttributes": [
+     "Final",
+     "Custom"
+    ],
+    "declKind": "Class",
+    "hasMissingDesignatedInitializers": true,
+    "kind": "TypeDecl",
+    "mangledName": "$s13IsiXPluginKit0A10XMPRWindowC",
+    "moduleName": "IsiXPluginKit",
+    "name": "IsiXMPRWindow",
+    "printedName": "IsiXMPRWindow",
+    "usr": "s:13IsiXPluginKit0A10XMPRWindowC"
+   },
+   {
+    "children": [
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
           "name": "String",
           "printedName": "Swift.String",
           "usr": "s:SS"
@@ -35312,6 +37304,96 @@
         "declKind": "Accessor",
         "implicit": true,
         "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A11XCapabilityV9viewerMPRACvgZ",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "static": true,
+        "usr": "s:13IsiXPluginKit0A11XCapabilityV9viewerMPRACvgZ"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXCapability",
+        "printedName": "IsiXPluginKit.IsiXCapability",
+        "usr": "s:13IsiXPluginKit0A11XCapabilityV"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A11XCapabilityV9viewerMPRACvpZ",
+      "moduleName": "IsiXPluginKit",
+      "name": "viewerMPR",
+      "printedName": "viewerMPR",
+      "static": true,
+      "usr": "s:13IsiXPluginKit0A11XCapabilityV9viewerMPRACvpZ"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXCapability",
+          "printedName": "IsiXPluginKit.IsiXCapability",
+          "usr": "s:13IsiXPluginKit0A11XCapabilityV"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
+        "mangledName": "$s13IsiXPluginKit0A11XCapabilityV14viewerMPRDriveACvgZ",
+        "moduleName": "IsiXPluginKit",
+        "name": "Get",
+        "printedName": "Get()",
+        "static": true,
+        "usr": "s:13IsiXPluginKit0A11XCapabilityV14viewerMPRDriveACvgZ"
+       }
+      ],
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXCapability",
+        "printedName": "IsiXPluginKit.IsiXCapability",
+        "usr": "s:13IsiXPluginKit0A11XCapabilityV"
+       }
+      ],
+      "declAttributes": [
+       "HasStorage"
+      ],
+      "declKind": "Var",
+      "hasStorage": true,
+      "isLet": true,
+      "kind": "Var",
+      "mangledName": "$s13IsiXPluginKit0A11XCapabilityV14viewerMPRDriveACvpZ",
+      "moduleName": "IsiXPluginKit",
+      "name": "viewerMPRDrive",
+      "printedName": "viewerMPRDrive",
+      "static": true,
+      "usr": "s:13IsiXPluginKit0A11XCapabilityV14viewerMPRDriveACvpZ"
+     },
+     {
+      "accessors": [
+       {
+        "accessorKind": "get",
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXCapability",
+          "printedName": "IsiXPluginKit.IsiXCapability",
+          "usr": "s:13IsiXPluginKit0A11XCapabilityV"
+         }
+        ],
+        "declKind": "Accessor",
+        "implicit": true,
+        "kind": "Accessor",
         "mangledName": "$s13IsiXPluginKit0A11XCapabilityV11viewerWriteACvgZ",
         "moduleName": "IsiXPluginKit",
         "name": "Get",
@@ -37939,6 +40021,123 @@
       "printedName": "startTask(named:_:)",
       "throwing": true,
       "usr": "s:13IsiXPluginKit0aB7ContextC9startTask5named_AA0A5XTaskCSS_yAA0aH8ProgressCYaYbKctKF"
+     },
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXMPRWindow",
+          "printedName": "IsiXPluginKit.IsiXMPRWindow",
+          "usr": "s:13IsiXPluginKit0A10XMPRWindowC"
+         }
+        ],
+        "kind": "TypeNominal",
+        "name": "Array",
+        "printedName": "[IsiXPluginKit.IsiXMPRWindow]",
+        "usr": "s:Sa"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "isFromExtension": true,
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0aB7ContextC10mprWindowsSayAA0A10XMPRWindowCGyKF",
+      "moduleName": "IsiXPluginKit",
+      "name": "mprWindows",
+      "printedName": "mprWindows()",
+      "throwing": true,
+      "usr": "s:13IsiXPluginKit0aB7ContextC10mprWindowsSayAA0A10XMPRWindowCGyKF"
+     },
+     {
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXObservation",
+        "printedName": "IsiXPluginKit.IsiXObservation",
+        "usr": "s:13IsiXPluginKit0A12XObservationC"
+       },
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Void",
+          "printedName": "()"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXMPREvent",
+          "printedName": "IsiXPluginKit.IsiXMPREvent",
+          "usr": "s:13IsiXPluginKit0A9XMPREventO"
+         }
+        ],
+        "kind": "TypeFunc",
+        "name": "Function",
+        "printedName": "(IsiXPluginKit.IsiXMPREvent) -> ()"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "isFromExtension": true,
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0aB7ContextC10observeMPRyAA0A12XObservationCyAA0A9XMPREventOYbScMYccKF",
+      "moduleName": "IsiXPluginKit",
+      "name": "observeMPR",
+      "printedName": "observeMPR(_:)",
+      "throwing": true,
+      "usr": "s:13IsiXPluginKit0aB7ContextC10observeMPRyAA0A12XObservationCyAA0A9XMPREventOYbScMYccKF"
+     },
+     {
+      "children": [
+       {
+        "kind": "TypeNominal",
+        "name": "IsiXObservation",
+        "printedName": "IsiXPluginKit.IsiXObservation",
+        "usr": "s:13IsiXPluginKit0A12XObservationC"
+       },
+       {
+        "children": [
+         {
+          "kind": "TypeNominal",
+          "name": "Bool",
+          "printedName": "Swift.Bool",
+          "usr": "s:Sb"
+         },
+         {
+          "kind": "TypeNominal",
+          "name": "IsiXMPRInput",
+          "printedName": "IsiXPluginKit.IsiXMPRInput",
+          "usr": "s:13IsiXPluginKit0A9XMPRInputV"
+         }
+        ],
+        "kind": "TypeFunc",
+        "name": "Function",
+        "printedName": "(IsiXPluginKit.IsiXMPRInput) -> Swift.Bool"
+       }
+      ],
+      "declAttributes": [
+       "Final",
+       "Custom"
+      ],
+      "declKind": "Func",
+      "funcSelfKind": "NonMutating",
+      "isFromExtension": true,
+      "kind": "Function",
+      "mangledName": "$s13IsiXPluginKit0aB7ContextC17interceptMPRInputyAA0A12XObservationCSbAA0A9XMPRInputVYbScMYccKF",
+      "moduleName": "IsiXPluginKit",
+      "name": "interceptMPRInput",
+      "printedName": "interceptMPRInput(_:)",
+      "throwing": true,
+      "usr": "s:13IsiXPluginKit0aB7ContextC17interceptMPRInputyAA0A12XObservationCSbAA0A9XMPRInputVYbScMYccKF"
      },
      {
       "children": [

@@ -138,9 +138,10 @@ extension QueryController {
     }
 
     /// Retrieves `studies` one after the other on the calling thread, which
-    /// shows the progress. With `checkForPreviousAutoRetrieve`, a study is
-    /// retrieved again only when its node reports another number of images
-    /// than the last time.
+    /// shows the progress. With `checkForPreviousAutoRetrieve`, an automatic
+    /// retrieve, a study being retrieved, or brought in the last minutes and
+    /// perhaps not yet indexed (AutoretrieveImportGrace), is asked for again
+    /// only when its node reports another number of images.
     @objc(retrieveStudies:showErrors:checkForPreviousAutoRetrieve:)
     public nonisolated class func retrieveStudies(_ studies: [Any]!, showErrors: Bool, checkForPreviousAutoRetrieve: Bool) {
         let studies = studies ?? []
@@ -162,10 +163,14 @@ extension QueryController {
 
             var proceedToDownload = true
 
+            let key = QueryController.stringID(forStudy: object)
+            let totalFiles = int32(object.value(forKey: "numberImages"))
+            if checkForPreviousAutoRetrieve, !autoretrieveImportGrace.asks(key, count: totalFiles, now: Date.timeIntervalSinceReferenceDate) {
+                continue
+            }
+
             if checkForPreviousAutoRetrieve {
                 RetrieveInTransfer.withLock { inTransfer in
-                    let key = QueryController.stringID(forStudy: object)
-                    let totalFiles = int32(object.value(forKey: "numberImages"))
 
                     // We only want to re-retrieve the study if they are new
                     // files compared to last time... we are maybe currently in
@@ -180,6 +185,7 @@ extension QueryController {
 
             guard proceedToDownload else { continue }
 
+            var arrived = false
             do {
                 try HorosObjCException.perform {
                     object.setShowErrorMessage(showErrors)
@@ -193,6 +199,7 @@ extension QueryController {
 
                     if HorosDICOMGlobalAbortRequested() == 0 {
                         object.move(dictionary as? [AnyHashable: Any], retrieveMode: int32(retrieveMode))
+                        arrived = !object.lastRetrieveIncomplete && !thread.isCancelled
                     }
                 }
             } catch {
@@ -200,7 +207,8 @@ extension QueryController {
             }
 
             if checkForPreviousAutoRetrieve {
-                RetrieveInTransfer.withLock { $0[stringID(forStudy: object)] = nil }
+                RetrieveInTransfer.withLock { $0[key] = nil }
+                if arrived { autoretrieveImportGrace.arrived(key, count: totalFiles, now: Date.timeIntervalSinceReferenceDate) }
             }
         }
     }
@@ -503,6 +511,12 @@ extension QueryController {
         }
         return values.joined(separator: "-")
     }
+}
+
+extension QueryController {
+    /// The studies the automatic retrieves brought, kept while the import
+    /// catches up with them.
+    nonisolated static let autoretrieveImportGrace = AutoretrieveImportGrace()
 }
 
 /// The studies being retrieved, by -stringIDForStudy:, with the number of

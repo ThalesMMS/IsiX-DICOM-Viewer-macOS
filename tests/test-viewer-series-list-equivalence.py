@@ -2571,8 +2571,9 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-list-') as tmp:
                             '@MainActor final class ViewerRegistryStandIn {\n    var severalViewersAreOnScreen: Bool { false }\n}\n'
                             'extension SeriesListIdentification {\n'
                             '    static func study(of viewer: AnyObject?) -> SeriesIdentity.Study { .current }\n}\n')
-        # A window alone on screen has the colours of a previous exam only when
-        # the Viewers pane asks: here it does not, as the application is installed.
+        # A window alone on screen has the colours of a previous exam unless
+        # the Viewers pane turns them off: here it is off, as the code compared
+        # never coloured a lone window.
         if b'PreviousStudyMark.coloursLoneWindow' in list_presenter:
             window_study = (window_study[0], window_study[1]
                             + '@MainActor enum PreviousStudyMark {\n    static var coloursLoneWindow: Bool { false }\n}\n')

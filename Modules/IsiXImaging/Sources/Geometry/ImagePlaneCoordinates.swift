@@ -210,6 +210,30 @@ public enum ImagePlaneCoordinates {
         return CGRect(x: Double(minX), y: Double(minY), width: Double(maxX - minX), height: Double(maxY - minY))
     }
 
+    /// Where in the source image the centre of the first pixel of its
+    /// rendering lies, as a pixel index that may fall between pixels: what the
+    /// origin of the rendering is converted from. `bounds` is the useful
+    /// rectangle of the turn, the output is the turned image, centred in it,
+    /// the scaled size is what the source was drawn into before the turn, and
+    /// `angle` is the turn in radians as the flips reversed it. A pixel index
+    /// counts centres, so the centre of an image is half a pixel before half
+    /// its size: a quarter turn of the corner itself lands one pixel outside
+    /// the image.
+    public static func sourceIndexOfFirstRenderedPixel(bounds: CGRect, outputWidth: Int32, outputHeight: Int32,
+                                                       width: Int, height: Int, scaledWidth: Int32, scaledHeight: Int32,
+                                                       angle: Float, xFlipped: Bool, yFlipped: Bool) -> CGPoint {
+        let centre = CGPoint(x: Double(scaledWidth) / 2, y: Double(scaledHeight) / 2)
+        let first = CGPoint(x: bounds.midX - Double(outputWidth) / 2 + 0.5, y: bounds.midY - Double(outputHeight) / 2 + 0.5)
+        var a = rotate(first, around: centre, angle: -angle)
+        if xFlipped { a.x = Double(scaledWidth) - a.x }
+        if yFlipped { a.y = Double(scaledHeight) - a.y }
+        // The scaled image holds the whole source, its rows stretched by the
+        // pixel aspect as well as by the scale.
+        let across = scaledWidth > 0 ? Double(width) / Double(scaledWidth) : 1
+        let down = scaledHeight > 0 ? Double(height) / Double(scaledHeight) : 1
+        return CGPoint(x: a.x * across - 0.5, y: a.y * down - 0.5)
+    }
+
     /// The orientation of an image flipped and turned in the view by
     /// `rotation` degrees: the row and column cosines turned around the normal
     /// (the turn reversed by one flip, half a turn added by both), in single

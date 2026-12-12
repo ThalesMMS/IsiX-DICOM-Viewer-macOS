@@ -16,6 +16,7 @@
                 <outlet property="recalibrate" destination="756" id="758"/>
                 <outlet property="recalibrateValue" destination="736" id="744"/>
                 <outlet property="recalibrateWindow" destination="735" id="743"/>
+                <outlet property="showLabelButton" destination="802" id="805"/>
                 <outlet property="thicknessSlider" destination="701" id="719"/>
                 <outlet property="window" destination="637" id="710"/>
                 <outlet property="xyPlot" destination="761" id="762"/>
@@ -26,15 +27,15 @@
         <window title="Сведения о ROI" allowsToolTipsWhenApplicationIsInactive="NO" autorecalculatesKeyViewLoop="NO" hidesOnDeactivate="YES" visibleAtLaunch="NO" animationBehavior="default" id="637" userLabel="Panel" customClass="NSPanel">
             <windowStyleMask key="styleMask" titled="YES" closable="YES" miniaturizable="YES" resizable="YES" utility="YES" nonactivatingPanel="YES"/>
             <windowPositionMask key="initialPositionMask" leftStrut="YES" rightStrut="YES" topStrut="YES" bottomStrut="YES"/>
-            <rect key="contentRect" x="138" y="680" width="320" height="279"/>
+            <rect key="contentRect" x="138" y="680" width="320" height="303"/>
             <rect key="screenRect" x="0.0" y="0.0" width="2560" height="1417"/>
-            <value key="minSize" type="size" width="311" height="248"/>
+            <value key="minSize" type="size" width="311" height="272"/>
             <view key="contentView" id="638">
-                <rect key="frame" x="0.0" y="0.0" width="320" height="279"/>
+                <rect key="frame" x="0.0" y="0.0" width="320" height="303"/>
                 <autoresizingMask key="autoresizingMask"/>
                 <subviews>
                     <comboBox verticalHuggingPriority="750" horizontalCompressionResistancePriority="250" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="652">
-                        <rect key="frame" x="78" y="252" width="239" height="22"/>
+                        <rect key="frame" x="78" y="276" width="239" height="22"/>
                         <comboBoxCell key="cell" controlSize="small" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" borderStyle="bezel" alignment="left" title="ROI 1" drawsBackground="YES" completes="NO" usesDataSource="YES" numberOfVisibleItems="30" id="779">
                             <font key="font" metaFont="smallSystem"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -47,7 +48,7 @@
                         </connections>
                     </comboBox>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="653">
-                        <rect key="frame" x="34" y="256" width="39" height="14"/>
+                        <rect key="frame" x="34" y="280" width="39" height="14"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Имя:" id="780">
                             <font key="font" metaFont="smallSystem"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -55,7 +56,7 @@
                         </textFieldCell>
                     </textField>
                     <textField horizontalHuggingPriority="251" verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="695">
-                        <rect key="frame" x="36" y="136" width="37" height="14"/>
+                        <rect key="frame" x="36" y="160" width="37" height="14"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Цвет:" id="781">
                             <font key="font" metaFont="smallSystem"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -83,7 +84,7 @@
                         </connections>
                     </button>
                     <colorWell misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="698">
-                        <rect key="frame" x="78" y="128" width="40" height="26"/>
+                        <rect key="frame" x="78" y="152" width="40" height="26"/>
                         <constraints>
                             <constraint firstAttribute="width" constant="40" id="rJt-S9-hkj"/>
                         </constraints>
@@ -93,7 +94,7 @@
                         </connections>
                     </colorWell>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="699">
-                        <rect key="frame" x="13" y="106" width="60" height="14"/>
+                        <rect key="frame" x="13" y="130" width="60" height="14"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Толщина:" id="784">
                             <font key="font" metaFont="smallSystem"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -101,7 +102,7 @@
                         </textFieldCell>
                     </textField>
                     <slider verticalHuggingPriority="750" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="701">
-                        <rect key="frame" x="78" y="104" width="231" height="17"/>
+                        <rect key="frame" x="78" y="128" width="231" height="17"/>
                         <sliderCell key="cell" controlSize="small" continuous="YES" alignment="left" minValue="1" maxValue="20" doubleValue="6.46028" tickMarkPosition="above" allowsTickMarkValuesOnly="YES" sliderType="linear" id="785">
                             <font key="font" size="12" name="Helvetica"/>
                         </sliderCell>
@@ -110,7 +111,7 @@
                         </connections>
                     </slider>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="702">
-                        <rect key="frame" x="8" y="231" width="65" height="14"/>
+                        <rect key="frame" x="8" y="255" width="65" height="14"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Комментарии:" id="786">
                             <font key="font" metaFont="smallSystem"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -118,7 +119,7 @@
                         </textFieldCell>
                     </textField>
                     <scrollView misplaced="YES" autohidesScrollers="YES" horizontalLineScroll="10" horizontalPageScroll="10" verticalLineScroll="10" verticalPageScroll="10" hasHorizontalScroller="NO" usesPredominantAxisScrolling="NO" verticalScrollElasticity="allowed" translatesAutoresizingMaskIntoConstraints="NO" id="721">
-                        <rect key="frame" x="78" y="161" width="236" height="87"/>
+                        <rect key="frame" x="78" y="185" width="236" height="87"/>
                         <clipView key="contentView" id="T59-hX-yQq">
                             <rect key="frame" x="1" y="1" width="234" height="85"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
@@ -179,14 +180,14 @@
                         </connections>
                     </button>
                     <button misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="764">
-                        <rect key="frame" x="150" y="132" width="126" height="18"/>
+                        <rect key="frame" x="150" y="156" width="126" height="18"/>
                         <buttonCell key="cell" type="check" title="Все с таким же именем" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="790">
                             <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                             <font key="font" metaFont="smallSystem"/>
                         </buttonCell>
                     </button>
                     <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="774">
-                        <rect key="frame" x="18" y="86" width="55" height="14"/>
+                        <rect key="frame" x="18" y="110" width="55" height="14"/>
                         <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Непрозр.:" id="791">
                             <font key="font" metaFont="smallSystem"/>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
@@ -194,7 +195,7 @@
                         </textFieldCell>
                     </textField>
                     <slider verticalHuggingPriority="750" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="775">
-                        <rect key="frame" x="78" y="84" width="231" height="17"/>
+                        <rect key="frame" x="78" y="108" width="231" height="17"/>
                         <sliderCell key="cell" controlSize="small" continuous="YES" alignment="left" minValue="0.050000000000000003" maxValue="1" doubleValue="1" tickMarkPosition="above" allowsTickMarkValuesOnly="YES" sliderType="linear" id="792">
                             <font key="font" size="12" name="Helvetica"/>
                         </sliderCell>
@@ -202,6 +203,16 @@
                             <action selector="setOpacity:" target="-2" id="776"/>
                         </connections>
                     </slider>
+                    <button misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="802">
+                        <rect key="frame" x="75" y="84" width="84" height="18"/>
+                        <buttonCell key="cell" type="check" title="Показывать подпись" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" state="on" inset="2" id="803">
+                            <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
+                            <font key="font" metaFont="smallSystem"/>
+                        </buttonCell>
+                        <connections>
+                            <action selector="setLabelShown:" target="-2" id="804"/>
+                        </connections>
+                    </button>
                 </subviews>
                 <constraints>
                     <constraint firstItem="774" firstAttribute="trailing" secondItem="699" secondAttribute="trailing" id="1gp-Wf-bzj"/>
@@ -233,7 +244,10 @@
                     <constraint firstItem="696" firstAttribute="width" secondItem="761" secondAttribute="width" id="flQ-Xm-6wd"/>
                     <constraint firstItem="697" firstAttribute="leading" secondItem="730" secondAttribute="trailing" constant="35" id="g4b-pZ-tYo"/>
                     <constraint firstItem="775" firstAttribute="trailing" secondItem="701" secondAttribute="trailing" id="hBq-eu-0fz"/>
-                    <constraint firstItem="730" firstAttribute="top" secondItem="775" secondAttribute="bottom" constant="5" id="hhC-zW-AtR"/>
+                    <constraint firstItem="802" firstAttribute="top" secondItem="775" secondAttribute="bottom" constant="6" id="806"/>
+                    <constraint firstItem="802" firstAttribute="leading" secondItem="775" secondAttribute="leading" id="807"/>
+                    <constraint firstAttribute="trailing" relation="greaterThanOrEqual" secondItem="802" secondAttribute="trailing" constant="10" id="808"/>
+                    <constraint firstItem="730" firstAttribute="top" secondItem="802" secondAttribute="bottom" constant="5" id="hhC-zW-AtR"/>
                     <constraint firstItem="701" firstAttribute="top" secondItem="699" secondAttribute="top" id="ia2-Z5-1Kf"/>
                     <constraint firstAttribute="trailing" secondItem="652" secondAttribute="trailing" constant="6" id="kS6-CH-Fmx"/>
                     <constraint firstAttribute="trailing" secondItem="721" secondAttribute="trailing" constant="6" id="mzE-F2-5Pk"/>

@@ -75,6 +75,7 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
     @IBOutlet final var movieView: NSView?
     @IBOutlet final var shadingView: NSView?
     @IBOutlet final var perspectiveView: NSView?
+    final weak var modePopup: NSPopUpButton?
     @IBOutlet final var modeView: NSView?
     @IBOutlet final var scissorStateView: NSView?
     @IBOutlet final var OrientationsView: NSView?

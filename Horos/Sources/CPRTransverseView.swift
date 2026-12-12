@@ -373,7 +373,7 @@ public final class CPRTransverseView: DCMView {
     public override func mouseDraggedZoom(_ event: NSEvent!) {
         let current = self.currentPoint(inView: event)
 
-        self.scaleValue = self.viewport.zoomDragScale(delta: PreciseMouse.appliedDelta(Double(current.y - self.horos_start.y)),
+        self.scaleValue = self.viewport.zoomDragScale(delta: PreciseMouse.appliedDelta(Double(current.y - self.horos_start.y), for: .zoom),
                                                       imageWidth: self.curDCM?.pwidth ?? 0)
 
         let origin = self.viewport.zoomDragOrigin(click: nil, drawingSize: self.horos_drawingFrameRect.size, deg2rad: DCMView.horos_static_deg2rad)

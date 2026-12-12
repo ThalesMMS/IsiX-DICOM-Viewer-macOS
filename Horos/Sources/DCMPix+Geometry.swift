@@ -295,7 +295,6 @@ extension DCMPix {
         let dstRect = usefulRect(withRotation: r, scale: scale, xFlipped: xF, yFlipped: yF)
         var rot = r * ImagePlaneCoordinates.degreesToRadians
         let scaled = ImagePlaneCoordinates.scaledSize(width: pwidth, height: pheight, scale: scale, pixelRatio: horos_pixelRatio)
-        let centerPt = NSPoint(x: Double(scaled.width) / 2, y: Double(scaled.height) / 2)
         let newW = ImagePlaneCoordinates.cInt(Double(dstRect.size.width))
         let newH = ImagePlaneCoordinates.cInt(Double(dstRect.size.height))
 
@@ -344,13 +343,16 @@ extension DCMPix {
         newPix.orientationCorrected(&v, rotation: r, xFlipped: xF, yFlipped: yF)
         newPix.setOrientation(&v)
 
-        // New origin
-        var a = DCMPix.rotatePoint(dstRect.origin, aroundPoint: centerPt, angle: -rot)
-        if xF { a.x = Double(scaled.width) - a.x - 1 }
-        if yF { a.y = Double(scaled.height) - a.y - 1 }
+        // New origin: the centre of the first pixel of the turned image.
+        let a = ImagePlaneCoordinates.sourceIndexOfFirstRenderedPixel(
+            bounds: dstRect, outputWidth: newW, outputHeight: newH, width: pwidth, height: pheight,
+            scaledWidth: scaled.width, scaledHeight: scaled.height, angle: rot, xFlipped: xF, yFlipped: yF)
         var o = [Float](repeating: 0, count: 3)
-        convertX(Float(a.x / Double(scale)), pixY: Float(a.y / Double(scale)), toDICOMCoords: &o, pixelCenter: false)
+        // The inverse transform gives an index relative to the first centre.
+        let inset: Float = originIsFirstPixelCentre ? 0 : 0.5
+        convertX(Float(a.x) + inset, pixY: Float(a.y) + inset, toDICOMCoords: &o, pixelCenter: false)
         newPix.setOrigin(&o)
+        newPix.originIsFirstPixelCentre = true
         return newPix
     }
 

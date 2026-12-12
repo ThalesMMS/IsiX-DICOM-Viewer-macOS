@@ -1190,26 +1190,27 @@
     {
       "id": "dicom-swift",
       "origin": "https://github.com/ThalesMMS/DICOM-Swift.git",
-      "license": "Apache-2.0 package with pertinent MIT/BSD notices for generated dictionary data; full public package notices preserve separate original terms",
+      "license": "Apache-2.0 package with pertinent MIT/BSD notices for generated dictionary data, and BSD-3-Clause with its PATENTS text (libjxl), MIT (Brotli) and MIT (JXLSwift) notices for the vendored JPEG XL core; full public package notices preserve separate original terms",
       "roles": [
         "source",
         "build",
         "runtime",
         "resource"
       ],
-      "consumer": "Horos DICOMweb adapter selects DicomWebClient and DicomWebOIDC, and the mask layers select DicomSEG, with transitive DicomData, DicomCodecs and DicomObjects; embedded client source removed",
+      "consumer": "Horos DICOMweb adapter selects DicomWebClient and DicomWebOIDC, the mask layers select DicomSEG, with transitive DicomData, DicomCodecs and DicomObjects, and the DCMTK JPEG XL codec of the app and of its Decompress service selects DicomJPEGXLCodec, which compiles the vendored DicomJPEGXL target; embedded client source removed",
       "source_manifest": "Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
       "selected_pin": {
         "identity": "dicom-swift",
         "kind": "remoteSourceControl",
         "location": "https://github.com/ThalesMMS/DICOM-Swift.git",
         "state": {
-          "revision": "795b9e0998b0583ecc26a6dde10011a051621374",
-          "version": "4.1.1"
+          "revision": "e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e",
+          "version": "4.2.0"
         }
       },
-      "public_tree": "43b0f00cdee2e59aaeabb45e5dde55908588669b",
+      "public_tree": "603c3176fb2e1c3fed12b571fa4377db92043f90",
       "direct_products": [
+        "DicomJPEGXLCodec",
         "DicomSEG",
         "DicomWebClient",
         "DicomWebOIDC"
@@ -1240,7 +1241,7 @@
         }
       ],
       "resolved_only_scope": "swift-argument-parser and ZIPFoundation resolve in the consumer lock, but their products are not selected by the Horos target; resolution/download is distinct from runtime linkage",
-      "unselected_product_scope": "Optional public-package image codec (DicomJPEG, DicomJPEGLS, DicomJPEG2000, DicomJPEGXL), UI, server and ZIP products are not selected by this dependency; DicomCodecs, reached through DicomSEG, is the package's own Swift frame code (RLE and frame inspection) without native libraries; native host libraries are separate selections",
+      "unselected_product_scope": "Optional public-package image codec targets other than DicomJPEGXL (DicomJPEG, DicomJPEGLS, DicomJPEG2000), DicomCore, UI, server and ZIP products are not selected by this dependency; DicomCodecs, reached through DicomSEG, is the package's own Swift frame code (RLE and frame inspection) without native libraries; DicomJPEGXLCodec compiles only the vendored DicomJPEGXL target, without DicomCore or native libraries; native host libraries are separate selections",
       "package_notice_files": {
         "Binaries/Splash/DICOM-Swift-LICENSE.txt": "LICENSE",
         "Binaries/Splash/ThirdParty/DICOMSwift/ThirdPartyNotices.txt": "ThirdPartyNotices.txt",
@@ -1248,7 +1249,13 @@
         "Binaries/Splash/ThirdParty/DICOMSwift/pydicom/LICENSE": "ThirdPartyLicenses/pydicom/LICENSE",
         "Binaries/Splash/ThirdParty/DICOMSwift/DCMTK/COPYRIGHT": "ThirdPartyLicenses/DCMTK/COPYRIGHT",
         "Binaries/Splash/ThirdParty/DICOMSwift/GDCM/Copyright.txt": "ThirdPartyLicenses/GDCM/Copyright.txt",
-        "Binaries/Splash/ThirdParty/DICOMSwift/GDCM/COPYRIGHT.dicom3tools": "ThirdPartyLicenses/GDCM/Source/DataDictionary/COPYRIGHT.dicom3tools"
+        "Binaries/Splash/ThirdParty/DICOMSwift/GDCM/COPYRIGHT.dicom3tools": "ThirdPartyLicenses/GDCM/Source/DataDictionary/COPYRIGHT.dicom3tools",
+        "Binaries/Splash/ThirdParty/DICOMSwift/libjxl/LICENSE": "ThirdPartyLicenses/libjxl/LICENSE",
+        "Binaries/Splash/ThirdParty/DICOMSwift/libjxl/PATENTS": "ThirdPartyLicenses/libjxl/PATENTS",
+        "Binaries/Splash/ThirdParty/DICOMSwift/libjxl/AUTHORS": "ThirdPartyLicenses/libjxl/AUTHORS",
+        "Binaries/Splash/ThirdParty/DICOMSwift/brotli/LICENSE": "ThirdPartyLicenses/brotli/LICENSE",
+        "Binaries/Splash/ThirdParty/DICOMSwift/brotli/SourceCopyright.txt": "ThirdPartyLicenses/brotli/SourceCopyright.txt",
+        "Binaries/Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE": "ThirdPartyLicenses/JXLSwift/LICENSE"
       },
       "package_provenance": "Binaries/Splash/ThirdParty/DICOMSwift/DistributionProvenance.json",
       "package_provenance_scope": "Original snapshot for the entire public package, including unselected products and its historical packagePins; does not replace the effective host lock or establish linkage",
@@ -1256,6 +1263,11 @@
         "pydicom-standard-dictionary",
         "dcmtk-private-dictionary",
         "gdcm-private-dictionary"
+      ],
+      "codec_origin_ids": [
+        "libjxl-ports",
+        "brotli-port",
+        "jxlswift-core"
       ],
       "verification": "Existing release metadata checks Exact Version, approved lock, effective clean public checkout/tag and notice hashes; product binary/link/app acceptance belongs to the integrated build",
       "files": {
@@ -1287,9 +1299,33 @@
           "size": 1730,
           "sha256": "456d41e399bf2c7c54ac46b5fd59abd33a6552a66e9eb365e66c430660b52a65"
         },
+        "Binaries/Splash/ThirdParty/DICOMSwift/libjxl/LICENSE": {
+          "size": 1508,
+          "sha256": "8405932022a556380c2d8c272eff154a923feb197233f348ce5f7334fb0a5ede"
+        },
+        "Binaries/Splash/ThirdParty/DICOMSwift/libjxl/PATENTS": {
+          "size": 1333,
+          "sha256": "91915f8ae056a68a3c5bdf05d9f6f78bb6903e27a8ca3a8434c9e4ac87300575"
+        },
+        "Binaries/Splash/ThirdParty/DICOMSwift/libjxl/AUTHORS": {
+          "size": 3381,
+          "sha256": "00be88a8e3275f8f52a147ecede84c11900fd3180f88478d7cc9f55acabf3a35"
+        },
+        "Binaries/Splash/ThirdParty/DICOMSwift/brotli/LICENSE": {
+          "size": 1084,
+          "sha256": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94"
+        },
+        "Binaries/Splash/ThirdParty/DICOMSwift/brotli/SourceCopyright.txt": {
+          "size": 167,
+          "sha256": "218edc6cf665c88492f2673e71bdd376a2fb612b9f61bd19c9b7a515e86b24b2"
+        },
+        "Binaries/Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE": {
+          "size": 1067,
+          "sha256": "5a4885c460e4b7638ce71ecd97d2d98a399c68b8a3b4e190a5b24371d2253277"
+        },
         "Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved": {
           "size": 2337,
-          "sha256": "19c135f66d85d092d01fa7c0fc1dbd97a7b38ce408abfaf482571666b006cdb3"
+          "sha256": "649cd7d35f2fec84a6dc4859cd5d3b2b7a880c256fa5b2f0e4598a8e39741bf8"
         }
       }
     },

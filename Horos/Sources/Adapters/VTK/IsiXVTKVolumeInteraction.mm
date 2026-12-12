@@ -15,6 +15,7 @@
 
 #import "IsiXVTKVolumeInteraction.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <vtkObjectFactory.h>
 #include <vtkRenderer.h>
@@ -509,7 +510,19 @@ double HorosBoxWidget::HandleRadius()
     return sqrt( radius) * 1.5 * this->HandleSize;
 }
 
-/// The handle under (x, y), front first, and where it was picked.
+double HorosBoxWidget::HandleDisplayRadius(vtkRenderer *renderer, int i, double radius, const double up[3], const double centre[3])
+{
+    const double *c = this->Points[8 + i];
+    double rim[3];
+    HorosVRInteractor::ComputeWorldToDisplay( renderer, c[0] + radius * up[0], c[1] + radius * up[1], c[2] + radius * up[2], rim);
+    // The view keeps its window's DPI at 72 times its backing scale.
+    vtkRenderWindow *window = renderer->GetRenderWindow();
+    return HorosCropHandleDisplayRadius( hypot( rim[0] - centre[0], rim[1] - centre[1]), window ? window->GetDPI() : 72);
+}
+
+/// The handle under (x, y) and where it was picked: anywhere on the disc Draw
+/// paints, its dark ring included; of overlapping ones the nearest, and of
+/// equally near ones the first, the one Draw paints on top.
 int HorosBoxWidget::PickHandle(int x, int y, double pick[3])
 {
     vtkRenderer *renderer = this->CurrentRenderer();
@@ -520,10 +533,9 @@ int HorosBoxWidget::PickHandle(int x, int y, double pick[3])
     double bestDepth = 2.0;
     for( int i = 0; i < 7; i++)
     {
-        double *c = this->Points[8 + i], centre[3], rim[3];
+        double *c = this->Points[8 + i], centre[3];
         HorosVRInteractor::ComputeWorldToDisplay( renderer, c[0], c[1], c[2], centre);
-        HorosVRInteractor::ComputeWorldToDisplay( renderer, c[0] + radius * up[0], c[1] + radius * up[1], c[2] + radius * up[2], rim);
-        double r = hypot( rim[0] - centre[0], rim[1] - centre[1]) + 1.0;
+        double r = this->HandleDisplayRadius( renderer, i, radius, up, centre) + HorosCropHandleOutline;
         if( hypot( x - centre[0], y - centre[1]) <= r && centre[2] < bestDepth)
         {
             best = i;
@@ -766,19 +778,30 @@ void HorosBoxWidget::Draw(id<IsiXVTKLineCanvas> canvas)
         [canvas end];
     }
 
-    // The handles, as discs of the spheres' size; the moving one red.
+    // The handles, as discs of the spheres' size and at least the floor, each
+    // inside a dark ring; the moving one red. PickHandle takes the same discs,
+    // rings included. They are painted far to near, and of equally near ones
+    // the first last, so that where they overlap the one on top is the one
+    // PickHandle takes. A handle whose depth is not a number is never picked:
+    // it is painted first, under the others.
     double radius = this->HandleRadius(), up[3], colour[3];
     renderer->GetActiveCamera()->GetViewUp( up);
     this->HandleProperty->GetColor( colour);
+    auto depth = [&]( int i) { double z = display[8 + i][2]; return std::isnan( z) ? HUGE_VAL : z; };
+    int order[7] = {0, 1, 2, 3, 4, 5, 6};
+    std::sort( order, order + 7, [&]( int a, int b) { return depth( a) != depth( b) ? depth( a) > depth( b) : a > b; });
     [canvas enable: PointSmooth];
-    for( int i = 0; i < 7; i++)
+    for( int i : order)
     {
-        double *c = this->Points[8 + i], rim[3];
-        HorosVRInteractor::ComputeWorldToDisplay( renderer, c[0] + radius * up[0], c[1] + radius * up[1], c[2] + radius * up[2], rim);
-        double r = hypot( rim[0] - display[8 + i][0], rim[1] - display[8 + i][1]);
+        double r = this->HandleDisplayRadius( renderer, i, radius, up, display[8 + i]);
+        [canvas colorR: 0 g: 0 b: 0 a: 1];
+        [canvas pointSize: (float)(2.0 * (r + HorosCropHandleOutline))];
+        [canvas begin: Points];
+        [canvas vertexX: (float)(display[8 + i][0]) y: (float)(display[8 + i][1])];
+        [canvas end];
         if( i == this->CurrentHandle) [canvas colorR: 1 g: 0 b: 0 a: 1];
         else [canvas colorR: (float)colour[0] g: (float)colour[1] b: (float)colour[2] a: 1];
-        [canvas pointSize: (float)MAX( 2.0, 2.0 * r)];
+        [canvas pointSize: (float)(2.0 * r)];
         [canvas begin: Points];
         [canvas vertexX: (float)(display[8 + i][0]) y: (float)(display[8 + i][1])];
         [canvas end];

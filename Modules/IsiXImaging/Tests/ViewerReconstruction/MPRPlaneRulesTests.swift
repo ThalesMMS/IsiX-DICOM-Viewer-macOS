@@ -35,6 +35,44 @@ import Testing
         #expect(centre == [10.25, 20.25, 30])
     }
 
+    /// A position in a plane's picture, in pixels from its upper-left corner
+    /// (the centre of pixel (column, row) is half a pixel past both), in the
+    /// patient and back, as the plane converts it from the corner it has for
+    /// an origin.
+    @Test func aPositionInAPlaneIsWhereTheResliceSamplesIt() {
+        // An oblique plane of 0.4 mm pixels: rows and columns turned 30 degrees about z.
+        let c = Float(0.8660254), s = Float(0.5)
+        let cosines: [Float] = [c, s, 0, -s, c, 0, 0, 0, 1], corner: [Float] = [-37.5, 12.25, 80]
+        // The cosines are single precision: a hundredth of a micrometre is far below the half pixel at stake.
+        let spacing = 0.4, tolerance = 1e-5
+        let first = MPRPlaneRules.pixelCentre(corner: corner, cosines: cosines, spacing: spacing)
+        let orientation = cosines.map(Double.init)
+        for (column, row) in [(0, 0), (7, 3), (255, 127)] {
+            // Where the reslice samples the pixel: whole pixels from the first centre.
+            let sampled = (0..<3).map { first[$0] + spacing * (Double(column) * orientation[$0] + Double(row) * orientation[$0 + 3]) }
+            let point = ImagePlaneCoordinates.patientPoint(
+                x: Double(column) + 0.5, y: Double(row) + 0.5, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre,
+                originX: Double(corner[0]), originY: Double(corner[1]), originZ: Double(corner[2]),
+                orientation: orientation, spacingX: spacing, spacingY: spacing)
+            #expect(abs(point.x - sampled[0]) < tolerance && abs(point.y - sampled[1]) < tolerance && abs(point.z - sampled[2]) < tolerance)
+            // As in an image read from a file, it lay half a pixel before, along the row and the column.
+            let asInAFile = ImagePlaneCoordinates.patientPoint(
+                x: Double(column) + 0.5, y: Double(row) + 0.5, pixelCenter: true,
+                originX: Double(corner[0]), originY: Double(corner[1]), originZ: Double(corner[2]),
+                orientation: orientation, spacingX: spacing, spacingY: spacing)
+            let off = (0..<3).map { [point.x, point.y, point.z][$0] - [asInAFile.x, asInAFile.y, asInAFile.z][$0] }
+            let half = (0..<3).map { 0.5 * spacing * (orientation[$0] + orientation[$0 + 3]) }
+            #expect((0..<3).allSatisfy { abs(off[$0] - half[$0]) < tolerance })
+            // And back: the position the point was marked at.
+            let back = ImagePlaneCoordinates.slicePoint(
+                point, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre,
+                originX: Double(corner[0]), originY: Double(corner[1]), originZ: Double(corner[2]),
+                orientation: orientation, spacingX: spacing, spacingY: spacing)
+            #expect(abs(back.x / spacing - (Double(column) + 0.5)) < tolerance && abs(back.y / spacing - (Double(row) + 0.5)) < tolerance)
+            #expect(abs(back.z) < tolerance)
+        }
+    }
+
     @Test func makesTheCubicPlaneOnAThinSlabOnly() {
         func draws(_ thickness: Float, thinEnd: Double, preference: Bool = true, fused: Bool = false) -> Bool {
             MPRPlaneRules.drawsCubicDisplayPlane(preference: preference, fused: fused, thickness: thickness, thinEnd: thinEnd)

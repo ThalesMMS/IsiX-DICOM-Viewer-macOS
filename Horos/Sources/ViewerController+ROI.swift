@@ -461,11 +461,11 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
         NotificationCenter.default.post(name: name, object: roi, userInfo: nil)
     }
 
-    /// Removes from every image of the current time point the ROIs `matching`
-    /// asks for, each announced first; returns how many.
+    /// Removes from every image of time point `movie`, the current one unless
+    /// given, the ROIs `matching` asks for, each announced first; returns how many.
     @discardableResult
-    static func remove(from viewer: ViewerController, matching: (ROI) -> Bool) -> Int {
-        guard let slices = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex)) else { return 0 }
+    static func remove(from viewer: ViewerController, movie: Int? = nil, matching: (ROI) -> Bool) -> Int {
+        guard let slices = ViewerROISlices(viewer, movie: movie ?? Int(viewer.horos_curMovieIndex)) else { return 0 }
         var removed = 0
         for index in 0..<slices.count {
             guard let list = slices.list(at: index) else { continue }

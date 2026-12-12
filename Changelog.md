@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Radiograph measurements
+
+- DX, MG and IO images without an image position now use calibrated Pixel Spacing directly. Previous versions could apply magnification twice, understating distances, areas and print scale. Detector spacing still uses the estimated magnification factor. Manual calibration is unchanged.
+
 ### Plugins: three formats in 6.0
 
 - New plugins use the plugin API version 1: `.isixplugin` bundles built in Swift against `IsiXPluginKit.framework`, the application's public plugin interface. The template, the SDK and its documentation are at [github.com/ThalesMMS/IsiXPluginTemplate](https://github.com/ThalesMMS/IsiXPluginTemplate).

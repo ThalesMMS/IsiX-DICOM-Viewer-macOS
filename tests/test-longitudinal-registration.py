@@ -193,6 +193,52 @@ let shifted = GuidedROICopy.plan(source: source, target: series(uid: "1.2.dst2",
 expect(shifted.placed.allSatisfy { $0.targetImageIndex == $0.sourceImageIndex + 1 }, "manual +2 mm offset moves one slice")
 expect(shifted.offsetMM == [0, 0, 2], "offset recorded in the plan")
 
+// 8c'. A Length and a path keep their points in the patient: the transform carries them whole, across
+// images, and the target image nearest their centre anchors them; the ROI beside them is copied as before.
+let pathSource = series(uid: "1.2.srcpath", frame: "1.2.frame.A", count: 8, spacing: 2, transform: nil)
+let pathRecord = polygon("Path4", [(10, 10), (20, 20), (30, 14)]); pathRecord.typeCode = ROIInterchangeType.openPolygon.rawValue
+let vertices: [[Double]] = [[-22, -22, 0], [-12, -12, 6], [-2, -18, 8]]
+pathRecord.volumePath = ["version": 1, "id": "path-1", "series": "1.2.srcpath", "frameOfReference": "1.2.frame.A", "temporalIndex": 0,
+                         "points": vertices, "smoothed": true]
+let lengthRecord = ROIInterchangeROI(); lengthRecord.name = "Length2"; lengthRecord.typeCode = ROIInterchangeType.length.rawValue
+lengthRecord.points = [NSValue(point: NSPoint(x: 10, y: 10)), NSValue(point: NSPoint(x: 10, y: 20))]
+lengthRecord.volumeLength = ["version": 1, "id": "length-1", "series": "1.2.srcpath", "frameOfReference": "1.2.frame.A", "temporalIndex": 0,
+                             "a": [-22.0, -22.0, 2.0], "b": [-22.0, -12.0, 10.0], "referenceA": ["sopInstanceUID": "src"], "referenceB": ["sopInstanceUID": "src"],
+                             "storageSOPInstanceUID": "1.2.srcpath.1", "storageFrame": 0]
+pathSource.images[4].rois = [polygon("Beside", [(1, 1), (5, 1), (5, 5)]), pathRecord]
+pathSource.images[1].rois = [lengthRecord]
+let pathTarget = series(uid: "1.2.dstpath", frame: "1.2.frame.B", count: 8, spacing: 2, transform: knownTransform)
+let pathPlan = GuidedROICopy.plan(source: pathSource, target: pathTarget, transform: knownTransform, offsetMM: [0, 0, 0])
+let pathStatus = Dictionary(uniqueKeysWithValues: pathPlan.placements.map { ($0.name, $0) })
+func near(_ a: [[Double]], _ b: [[Double]]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { $0.count == $1.count && zip($0, $1).allSatisfy { abs($0 - $1) < 1e-6 } } }
+let path4 = pathStatus["Path4"]!, length2 = pathStatus["Length2"]!
+expect(path4.status == .placed && path4.sourceROIIndex == 1, "a path is copied, keeping its index among the records of its image: \(path4.reason)")
+expect(near(path4.patientPoints, vertices.map { let p = knownTransform.apply(SIMD3($0[0], $0[1], $0[2])); return [p.x, p.y, p.z] }),
+       "the path's vertices are carried by the transform: \(path4.patientPoints)")
+expect(path4.targetImageIndex == 2 && near(path4.points, [[10, 10], [20, 20], [30, 14]]),
+       "the path is anchored on the image nearest its centre, with its vertices projected there: \(path4.targetImageIndex) \(path4.points)")
+expect(length2.status == .placed && length2.targetImageIndex == 3 && near(length2.points, [[10, 10], [10, 20]]),
+       "a Length whose ends are on images 2 and 6 is copied whole, anchored between them: \(length2.reason) \(length2.targetImageIndex) \(length2.points)")
+expect(pathStatus["Beside"]?.status == .placed && pathStatus["Beside"]!.targetImageIndex == 4, "the ROI beside the path is still copied")
+// The payloads the copies are registered with: the target's identity, a new id, the carried points.
+let pathPayload = GuidedROICopy.copiedPayload(of: pathRecord, placement: path4, series: "1.2.dstpath", frameOfReference: "1.2.frame.B", references: [])
+expect(pathPayload != nil && pathPayload!["series"] as? String == "1.2.dstpath" && pathPayload!["frameOfReference"] as? String == "1.2.frame.B"
+       && pathPayload!["id"] as? String != "path-1" && pathPayload!["temporalIndex"] as? Int == 0 && pathPayload!["smoothed"] as? Bool == true
+       && near(pathPayload!["points"] as? [[Double]] ?? [], path4.patientPoints), "the copied path's payload: \(String(describing: pathPayload))")
+let targetReferences: [[AnyHashable: Any]] = [["sopInstanceUID": "1.2.dstpath.1"], ["sopInstanceUID": "1.2.dstpath.5"]]
+let lengthPayload = GuidedROICopy.copiedPayload(of: lengthRecord, placement: length2, series: "1.2.dstpath", frameOfReference: "1.2.frame.B", references: targetReferences)
+expect(lengthPayload != nil && near([lengthPayload!["a"] as? [Double] ?? [], lengthPayload!["b"] as? [Double] ?? []], length2.patientPoints)
+       && (lengthPayload!["referenceB"] as? [AnyHashable: Any])?["sopInstanceUID"] as? String == "1.2.dstpath.5"
+       && lengthPayload!["storageSOPInstanceUID"] == nil && lengthPayload!["series"] as? String == "1.2.dstpath",
+       "the copied Length's payload: \(String(describing: lengthPayload))")
+expect(GuidedROICopy.copiedPayload(of: lengthRecord, placement: length2, series: "s", frameOfReference: "f", references: []) == nil,
+       "a Length needs a reference for each end")
+expect(GuidedROICopy.copiedPayload(of: polygon("Plain", [(1, 1), (2, 2), (3, 1)]), placement: length2, series: "s", frameOfReference: "f", references: targetReferences) == nil,
+       "a ROI drawn on one image has no payload in the patient")
+let noFrame = series(uid: "1.2.noframe", frame: "", count: 8, spacing: 2, transform: nil)
+let noFramePlan = GuidedROICopy.plan(source: pathSource, target: noFrame, transform: .identity, offsetMM: [0, 0, 0])
+expect(noFramePlan.placements.first { $0.name == "Path4" }?.status == .unsupportedGeometry, "a target without a Frame of Reference cannot keep a path")
+
 // 8d. Coronal target: polygons reprojected onto the coronal plane they share; pixel-geometry ROIs refused, by name.
 let coronal = series(uid: "1.2.cor", frame: "1.2.frame.A", count: 64, spacing: 1, transform: nil, coronal: true)
 let corPlan = GuidedROICopy.plan(source: source, target: coronal, transform: .identity, offsetMM: [0, 0, 0])

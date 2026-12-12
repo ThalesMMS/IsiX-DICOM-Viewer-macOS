@@ -641,7 +641,16 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
             // The capture draws the graphics alone, without colour bars, in
             // this view only, and stores nothing in the preferences.
             CaptureAnnotations.during([self]) {
-                let data = self.superGetRawPixels(&width, &height, &spp, &bpp, true, false, false)
+                // Monochrome captures are rendered at full resolution and
+                // cropped. Take the geometry from the same render as the pixels.
+                var position = [Float](repeating: 0, count: 3)
+                var spacing = [Float](repeating: 0, count: 2)
+                var offset: Int32 = 0
+                var signed: ObjCBool = false
+                let data = super.getRawPixelsWidth(&width, height: &height, spp: &spp, bpp: &bpp,
+                                                   screenCapture: true, force8bits: false, removeGraphical: false,
+                                                   squarePixels: true, allTiles: false, allowSmartCropping: false,
+                                                   origin: &position, spacing: &spacing, offset: &offset, isSigned: &signed)
 
                 if let data = data {
                     let exportDCM = DICOMExport()
@@ -652,7 +661,7 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
                     self.getWLWW(&cwl, &cww)
                     exportDCM.setDefaultWWWL(cLong(Double(cww)), cLong(Double(cwl)))
 
-                    exportDCM.setPixelSpacing(Float((curPix?.pixelSpacingX ?? 0) / Double(self.scaleValue)), Float((curPix?.pixelSpacingX ?? 0) / Double(self.scaleValue)))
+                    exportDCM.setPixelSpacing(spacing[0], spacing[1])
 
                     exportDCM.setSliceThickness(curPix?.sliceThickness ?? 0)
                     exportDCM.setSlicePosition(Float(curPix?.sliceLocation ?? 0))
@@ -661,11 +670,13 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
 
                     exportDCM.setOrientation(&o)
 
-                    let tempPt = self.convert(fromUpLeftView2GL: NSMakePoint(0, 0))				// <- Because we do screen capture !!!!!
-                    curPix?.convertX(Float(tempPt.x), pixY: Float(tempPt.y), toDICOMCoords: &o, pixelCenter: true)
-                    exportDCM.setPosition(&o)
+                    exportDCM.setPosition(&position)
 
                     _ = exportDCM.setPixelData(data, samplesPerPixel: Int32(truncatingIfNeeded: spp), bitsPerSample: Int32(truncatingIfNeeded: bpp), width: width, height: height)
+                    exportDCM.setSigned(signed.boolValue)
+                    exportDCM.setOffset(offset)
+                    // A picture of a plane cut through the volume, as the view shows it.
+                    exportDCM.writeNextAsPlaneOfItsOwn()
 
                     let f = exportDCM.writeDCMFile(nil)
                     if f == nil {

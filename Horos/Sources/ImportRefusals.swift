@@ -90,7 +90,14 @@ public final class ImportRefusals: NSObject {
             return "cannot be opened"
         }
         defer { try? handle.close() }
-        let head = handle.readData(ofLength: 132)
+        // read(upToCount:) throws when the read fails; readData(ofLength:)
+        // raised an exception Swift cannot catch.
+        let head: Data
+        do {
+            head = try handle.read(upToCount: 132) ?? Data()
+        } catch {
+            return "cannot be read"
+        }
         if head.count >= 132, head[128..<132].elementsEqual("DICM".utf8) {
             return "is DICOM the parser could not read"
         }

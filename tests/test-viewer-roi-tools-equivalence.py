@@ -243,6 +243,10 @@ HarnessWindow *NewWindow(NSString *name);
 @interface HorosVolumeLengthROI : ROI
 @property(nonatomic, copy) NSDictionary *volumeLength;
 @property(readonly) NSString *volumeIdentifier;
+/// Positions kept by an older revision are brought to the current one as the
+/// measure enters a viewer. It moves no ROI between lists, so it leaves no
+/// record here.
+- (void) bringPositionsUpToDateWith:(DCMPix*)image NS_SWIFT_NAME(bringPositionsUpToDate(with:));
 @end
 
 @class DicomSeries, DicomStudy;
@@ -796,6 +800,7 @@ static NSString *Points(NSArray *points) {
 @implementation HorosVolumeLengthROI
 - (void) setVolumeLength:(NSDictionary*)v { Record([NSString stringWithFormat: @"%@ volumeLength %@", Name(self), Name(v)]); v = [v copy]; [_volumeLength release]; _volumeLength = v; }
 - (NSString*) volumeIdentifier { return _volumeLength[@"id"]; }
+- (void) bringPositionsUpToDateWith:(DCMPix*)image {}
 @end
 
 @implementation DicomImage

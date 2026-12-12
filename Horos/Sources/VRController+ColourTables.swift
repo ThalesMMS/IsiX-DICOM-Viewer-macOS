@@ -291,19 +291,21 @@ extension VRController {
 
     @IBAction @objc(setModeIndex:)
     public final func setModeIndex(_ val: Int) {
-        modeMatrix?.selectCell(withTag: val)
-        setMode(modeMatrix)
+        applyVolumeMode(val)
     }
 
     @IBAction @objc(setMode:)
     public final func setMode(_ sender: Any!) {
-        let tag: Int
-        if let matrix = sender as? NSMatrix {
-            tag = matrix.selectedCell()?.tag ?? 0
-        } else {
-            tag = (sender as AnyObject?)?.tag ?? 0
-            modeMatrix?.setState(1, atRow: tag, column: 0)
-        }
+        if let popup = sender as? NSPopUpButton { applyVolumeMode(popup.selectedItem?.tag ?? 0) }
+        else if let matrix = sender as? NSMatrix { applyVolumeMode(matrix.selectedCell()?.tag ?? 0) }
+        else { applyVolumeMode((sender as AnyObject?)?.tag ?? 0) }
+    }
+
+    private func applyVolumeMode(_ selected: Int) {
+        let tag = selected == 4 ? 0 : selected
+        modeMatrix?.selectCell(withTag: tag)
+        modePopup?.selectItem(withTag: selected)
+        vrView?.cinematic = selected == 4 ? CinematicDisplay() : nil
         vrView?.setMode(tag)
         vrView?.setBlendingMode(tag)
         if tag == 1 {

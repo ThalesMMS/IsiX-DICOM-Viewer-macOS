@@ -524,7 +524,7 @@ request = send[send.find('private func sendRequest(to node'):send.find('// MARK:
 check(request.find('isDICOMwebServer') < request.find('DirectTransferPolicy.route') and 'route = .dicomweb' in request,
       'a DICOMweb destination is sent to before any DIMSE path')
 transport = text('Horos/Sources/ActivitySendTransport.swift') or ''
-check('DICOMwebSendActivity.send(files:' in transport and 'thread: thread' in transport
+check('DICOMwebSendActivity.sendHoldingNotice(files:' in transport and 'thread: thread' in transport
       and 'ActivityThread.run(' in transport, 'the send runs on the activity thread')
 activity = text('Horos/Sources/DICOMwebSendActivity.swift') or ''
 check('DICOMwebSender(node: node)' in activity and 'HorosDICOMWriter.transcodeFile(atPath:' in activity

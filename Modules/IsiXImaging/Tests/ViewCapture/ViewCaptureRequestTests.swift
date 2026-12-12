@@ -280,7 +280,7 @@ private func formerCapturedRect(bounds: NSRect, screenOrigin: NSPoint, includeAl
         for (width, height, size) in [(512, 400, Int32(128)), (300, 701, Int32(64)), (256, 256, Int32(256)), (513, 2, Int32(1))] {
             let side = width > height ? height : width
             let rescale = Float(size) / Float(width > height ? height : width)
-            let croppedOrigin = NSPoint(x: Double(width - side) / 2.0, y: Double(height - side) / 2.0)
+            let croppedOrigin = NSPoint(x: (width - side) / 2, y: (height - side) / 2)
             let geometry = ViewCaptureRequest.thumbnailGeometry(width: width, height: height, size: size)
             #expect(geometry.rescale == rescale && geometry.origin == croppedOrigin)
         }

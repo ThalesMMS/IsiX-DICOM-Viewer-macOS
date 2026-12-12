@@ -83,6 +83,9 @@ import Testing
         #expect(try marks("PreviousExamReference", "0", 0) == PreferenceChange())
         #expect(try marks("PreviousExamColoursLoneWindow", false, true) == expected)
         #expect(try marks("PreviousExamColoursLoneWindow", nil, 1) == expected)
+        // Registered on: unchecked in the Viewers pane, the viewers are marked again; checked as registered, nothing.
+        #expect(try #require(change([:], ["PreviousExamColoursLoneWindow": false])) == expected)
+        #expect(change([:], ["PreviousExamColoursLoneWindow": NSNumber(value: true)]) == nil)
 
         expected = PreferenceChange()
         expected.viewerRefresh = true

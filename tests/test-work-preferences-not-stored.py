@@ -308,7 +308,7 @@ do {
 // MARK: The zoom drags
 
 final class Pix { var pwidth = 256 }
-enum PreciseMouse { static func appliedDelta(_ delta: Double) -> Double { delta * 0.5 } }
+enum PreciseMouse { enum Movement { case zoom }; static func appliedDelta(_ delta: Double, for movement: Movement) -> Double { delta * 0.5 } }
 let kMouseClickZoomCentered: NSString = "MouseClickZoomCentered"
 struct DraggingDefaults { func draggingBoolForKey(_ key: NSString) -> Bool { controlled.bool(forKey: key as String) } }
 func standardDefaults() -> DraggingDefaults? { DraggingDefaults() }

@@ -412,7 +412,7 @@ public final class DicomSeries: NSManagedObject {
 
                                     thumbnailData = thumbnail.tiffRepresentation as NSData?
                                 } else if let path = image?.completePath(), let handle = FileHandle(forReadingAtPath: path),
-                                          { _ = handle.readData(ofLength: 100); return true }() { // This means the file is readable...
+                                          { do { _ = try handle.read(upToCount: 100); return true } catch { return false } }() { // This means the file is readable...
                                     var frame: Int32 = 0
 
                                     if files!.count == 1 && (image?.numberOfFrames?.int32Value ?? 0) > 1 {

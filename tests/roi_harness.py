@@ -779,6 +779,21 @@ def revision_overlay(revision, folder, config, former=()):
         for name in classes:
             text = re.sub(r'(?:^SWIFT_CLASS(?:_NAMED)?\("[^"]*"\)\n)?^@interface %s\b.*?^@end\n' % re.escape(name), '',
                           text, flags=re.M | re.S)
+        # A class written in Swift since the revision may descend from one of
+        # those: the generated interface declares it where its superclass
+        # was, before the revision's header is read, and a class cannot
+        # descend from one that is only named. The revision's sources know
+        # nothing of it, so its declaration leaves too, and its name stays for
+        # the declarations that mention it.
+        gone, found = set(classes), True
+        while found:
+            found = False
+            for name, parent in re.findall(r'^@interface\s+(\w+)\s*:\s*(\w+)', text, re.M):
+                if parent in gone and name not in gone:
+                    gone.add(name)
+                    found = True
+                    text = re.sub(r'(?:^SWIFT_CLASS(?:_NAMED)?\("[^"]*"\)\n)?^@interface %s\b.*?^@end\n' % re.escape(name),
+                                  '@class %s;\n' % name, text, flags=re.M | re.S)
         copy = overlay / f'Horos-Swift-{len(entries)}.h'
         copy.write_text(text, encoding='utf-8')
         entries.append((generated, copy))

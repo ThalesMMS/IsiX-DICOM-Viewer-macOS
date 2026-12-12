@@ -349,6 +349,20 @@ static void invalid()
     std::printf("ok invalid\n");
 }
 
+// A Number of Frames whose product with a large frame wraps past 2^64 to less
+// than the pixel data: the encoder refuses before reading past the samples.
+static void framesThatWrap()
+{
+    std::string name = "encode-frames-wrap";
+    DcmDataset d;
+    describe(&d, Case{8, false, 3, 0, 1565199712}, 60104, 65362);
+    const std::vector<Uint8> native(512, 7);
+    d.putAndInsertUint8Array(DCM_PixelData, native.data(), Uint32(native.size()));
+    CHECK(d.chooseRepresentation(EXS_JPEG2000LosslessOnly, NULL).bad(), "refused");
+    CHECK(!d.canWriteXfer(EXS_JPEG2000LosslessOnly) && d.canWriteXfer(EXS_LittleEndianExplicit), "native pixels kept");
+    std::printf("ok %s\n", name.c_str());
+}
+
 int main(int argc, char** argv)
 {
     HorosJPEG2000Registration::registerCodecs();
@@ -376,6 +390,7 @@ int main(int argc, char** argv)
     htj2k("htj2k-203-lossy", streams, {"ht-lossy12.j2c"}, Case{12, false, 1, 0, 1},
           EXS_HighThroughputJPEG2000, NULL, 8);
     invalid();
+    framesThatWrap();
     HorosJPEG2000Registration::cleanup();
     HorosJPEG2000Registration::cleanup();
     if (HorosJPEG2000RateForQuality(2, 512, 512) != 6 || HorosJPEG2000RateForQuality(2, 1024, 1024) != 8 ||

@@ -633,6 +633,12 @@ public final class GuidedROICopy: NSObject {
                 placement.sourceROIIndex = roiIndex; placement.name = roi.name; placement.typeCode = roi.typeCode
                 placement.provenance = provenance(source: source, image: image, roi: roi, transform: transform, offset: offset)
                 placements.append(placement)
+                if let points = patientPoints(of: roi) {
+                    // Its points on the image are only a preview of these.
+                    placeInPatient(placement, points: points, image: image, target: target, targetSlices: targetSlices,
+                                   transform: transform, offset: offset)
+                    continue
+                }
                 guard let sourceSlice = slicePoint(for: image) else {
                     placement.status = .invalidSource; placement.reason = "The source image has no position or orientation."; continue
                 }
@@ -706,6 +712,92 @@ public final class GuidedROICopy: NSObject {
             }
         }
         return GuidedCopyPlan(placements: placements, transform: transform, offsetMM: [offset.x, offset.y, offset.z])
+    }
+
+    // MARK: - Measurements in the patient
+
+    /// The ends of a Length or the vertices of a path through the volume,
+    /// in the patient; nil for a ROI drawn on one image.
+    static func patientPoints(of roi: ROIInterchangeROI) -> [SIMD3<Double>]? {
+        let points: [Any]
+        if let path = roi.volumePath {
+            points = path["points"] as? [Any] ?? []
+        } else if let length = roi.volumeLength {
+            points = [length["a"] as Any, length["b"] as Any]
+        } else {
+            return nil
+        }
+        return points.compactMap { point -> SIMD3<Double>? in
+            let values = (point as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.doubleValue }
+            guard values.count == 3, values.allSatisfy(\.isFinite) else { return nil }
+            return SIMD3(values[0], values[1], values[2])
+        }
+    }
+
+    /// A Length or a path keeps its points in the patient: the transform and
+    /// the offset carry them whole, and the target image of the same time
+    /// point nearest their centre anchors them, without their having to lie
+    /// on it. The placement's points are where they project on that image.
+    static func placeInPatient(_ placement: GuidedCopyPlacement, points: [SIMD3<Double>], image: ROIInterchangeImage,
+                               target: ROIInterchangeSeries, targetSlices: [ROISlicePoint?],
+                               transform: RegistrationTransform, offset: SIMD3<Double>) {
+        guard points.count >= 2 else {
+            placement.status = .invalidSource; placement.reason = "The measurement has no valid points in the patient."; return
+        }
+        guard !(target.seriesInstanceUID ?? "").isEmpty, !(target.frameOfReferenceUID ?? "").isEmpty else {
+            placement.status = .unsupportedGeometry
+            placement.reason = "\(placement.name) is measured in patient coordinates; the target series has no Frame of Reference to keep it in."
+            return
+        }
+        let moved = points.map { transform.apply($0) + offset }
+        placement.patientPoints = moved.map { [$0.x, $0.y, $0.z] }
+        let centre = moved.reduce(SIMD3<Double>(repeating: 0), +) / Double(moved.count)
+        var best: (index: Int, through: Double)?
+        for (index, slice) in targetSlices.enumerated() {
+            guard let slice, target.images[index].temporalIndex == image.temporalIndex,
+                  let projection = ROIIntersliceGeometry.projection(of: ROIPatientPoint(x: centre.x, y: centre.y, z: centre.z), onto: slice) else { continue }
+            if abs(projection.throughPlane) < (best?.through ?? .infinity) - 1e-9 { best = (index, abs(projection.throughPlane)) }
+        }
+        guard let best, let slice = targetSlices[best.index] else {
+            placement.status = .noSlice; placement.reason = "No target image of the same time point has a position and orientation."; return
+        }
+        var preview: [[Double]] = []
+        for point in moved {
+            guard let projection = ROIIntersliceGeometry.projection(of: ROIPatientPoint(x: point.x, y: point.y, z: point.z), onto: slice) else {
+                placement.status = .invalidSource; placement.reason = "Could not project the measurement onto the target image."; return
+            }
+            preview.append([projection.pixelX, projection.pixelY])
+        }
+        placement.targetImageIndex = best.index; placement.targetTemporalIndex = target.images[best.index].temporalIndex
+        placement.points = preview; placement.throughPlaneMM = best.through
+        placement.status = .placed
+        placement.reason = "Placed by patient position, in patient coordinates."
+    }
+
+    /// The payload of a Length or a path copied by `placement`: the source's,
+    /// with the placement's points, the target's series and Frame of
+    /// Reference, the target time point and a new identity. A Length names
+    /// the target images nearest its ends, `references`. Nil for a ROI drawn
+    /// on one image, or a Length without a reference for each end.
+    static func copiedPayload(of roi: ROIInterchangeROI, placement: GuidedCopyPlacement, series: String, frameOfReference: String,
+                              references: [[AnyHashable: Any]]) -> [String: Any]? {
+        var payload: [String: Any]
+        if let path = roi.volumePath {
+            payload = path
+            payload["points"] = placement.patientPoints
+        } else if let length = roi.volumeLength, placement.patientPoints.count == 2, references.count == 2 {
+            payload = length
+            payload["a"] = placement.patientPoints[0]; payload["b"] = placement.patientPoints[1]
+            payload["referenceA"] = references[0]; payload["referenceB"] = references[1]
+        } else {
+            return nil
+        }
+        // The anchor image of the source; the target's is set when the copy is registered.
+        payload.removeValue(forKey: "storageSOPInstanceUID"); payload.removeValue(forKey: "storageFrame")
+        payload["id"] = UUID().uuidString
+        payload["series"] = series; payload["frameOfReference"] = frameOfReference
+        payload["temporalIndex"] = placement.targetTemporalIndex
+        return payload
     }
 
     // MARK: - Brushes

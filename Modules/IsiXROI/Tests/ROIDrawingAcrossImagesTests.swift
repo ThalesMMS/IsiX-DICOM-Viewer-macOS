@@ -8,10 +8,22 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import CoreGraphics
 import Testing
 @testable import IsiXROI
 
 struct ROIDrawingAcrossImagesTests {
+
+    @Test func changingSpacingKeepsPatientPosition() {
+        let old = CGSize(width: 1, height: 2)
+        let new = CGSize(width: 0.5, height: 0.5)
+        for centres in [true, false] {
+            let shift = ROIPlanarGeometry.translation(from: CGPoint(x: 2, y: 3), spacing: old,
+                                                       to: CGPoint(x: 1, y: 4), newSpacing: new, centres: centres)
+            let mapped = CGPoint(x: (10.5 + shift.x) * 2, y: (20.5 + shift.y) * 4)
+            #expect(mapped == (centres ? CGPoint(x: 22.5, y: 78.5) : CGPoint(x: 23, y: 80)))
+        }
+    }
 
     private let axial: [Double] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
     private let coronal: [Double] = [1, 0, 0, 0, 0, -1, 0, 1, 0]

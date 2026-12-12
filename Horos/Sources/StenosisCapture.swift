@@ -48,6 +48,7 @@ enum StenosisCapture {
         let now = Calendar.current.dateComponents([.minute, .second], from: Date())
         export.setSeriesNumber(7600 + (now.minute ?? 0) + (now.second ?? 0))
         export.setSourceFile(sourceFile)
+        export.writeNextAsPlaneOfItsOwn() // a picture of the measurement, even with the matrix of the image it is filed with
         return export.setPixelNSImage(image) == 0 && GeneratedSeriesImport.process.add(into: database, writing: { export.writeDCMFile($0) }) != nil
     }
 }

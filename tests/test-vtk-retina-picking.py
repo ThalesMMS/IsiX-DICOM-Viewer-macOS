@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Click, scissors and crop stay aligned in VTK display pixels at 1x and 2x.
+"""Click and scissors stay aligned in VTK display pixels at 1x and 2x.
 
 The Retina mismatch: NSEvent points versus the VTK backing framebuffer.
-A click and the tool overlay must occupy the same display pixel; every crop
-handle must be hittable; a scissors stroke must reach every quadrant. Mixing
-AppKit frame points with backing mouse coordinates is the failure this guards.
+A click and the tool overlay must occupy the same display pixel; a scissors
+stroke must reach every quadrant. Mixing AppKit frame points with backing mouse
+coordinates is the failure this guards. The VR crop box draws and picks its
+handles in the same display pixels, at a size taken from the render window's
+DPI; tests/test-vr-crop-handles.py runs the box itself at 1x and 2x.
 """
 from pathlib import Path
 import subprocess
@@ -36,7 +38,6 @@ window.contentView!.addSubview(container)
 let view = BackingView(frame: NSRect(x: 20, y: 15, width: 400, height: 300))
 container.addSubview(view)
 
-let volume = (minX: 10.0, minY: 20.0, minZ: 30.0, maxX: 50.0, maxY: 80.0, maxZ: 90.0)
 let pointClicks = [
     NSPoint(x: 40, y: 50),
     NSPoint(x: 360, y: 50),
@@ -111,51 +112,11 @@ for scale in [CGFloat(1), CGFloat(2)] {
                                             width: displaySize.width, height: displaySize.height))
     }
     precondition(seen.count == 4, "Scissors must reach every quadrant at scale \(scale)")
-
-    let handles = VTKRetinaGeometry.projectedCropHandles(
-        minX: volume.minX, minY: volume.minY, minZ: volume.minZ,
-        maxX: volume.maxX, maxY: volume.maxY, maxZ: volume.maxZ,
-        displayWidth: displaySize.width, displayHeight: displaySize.height)
-    precondition(handles.count == 14)
-
-    let tolerance = VTKRetinaGeometry.cropHandleDisplayTolerance(pointTolerance: 8, scale: scale)
-    precondition(abs(tolerance - 8 * scale) < 1e-8)
-    for handle in 0..<7 {
-        let hx = handles[handle * 2].doubleValue
-        let hy = handles[handle * 2 + 1].doubleValue
-        let hit = VTKRetinaGeometry.cropHandleIndex(atX: hx, y: hy, handles: handles, tolerance: tolerance)
-        precondition(hit == handle, "Handle \(handle) must be selectable at \(scale)x")
-        let dragged = VTKRetinaGeometry.cropHandleIndex(atX: hx + 6 * scale, y: hy,
-                                                        handles: handles, tolerance: tolerance)
-        precondition(dragged == handle, "Handle \(handle) must stay selectable while dragging at \(scale)x")
-        if scale > 1 {
-            let pointSpaceMiss = VTKRetinaGeometry.cropHandleIndex(
-                atX: hx / scale, y: hy / scale, handles: handles, tolerance: 8)
-            precondition(pointSpaceMiss < 0,
-                         "A 1x click on a 2x handle display position must miss")
-        }
-    }
-
-    let moved = VTKRetinaGeometry.movedVolumeBounds(
-        movingHandle: 1, displayFromX: handles[2].doubleValue, fromY: handles[3].doubleValue,
-        toX: handles[2].doubleValue + 20 * scale, toY: handles[3].doubleValue,
-        minX: volume.minX, minY: volume.minY, minZ: volume.minZ,
-        maxX: volume.maxX, maxY: volume.maxY, maxZ: volume.maxZ,
-        displayWidth: displaySize.width, displayHeight: displaySize.height)
-    precondition(moved.count == 6)
-    precondition(abs(moved[0].doubleValue - volume.minX) < 1e-8)
-    precondition(moved[3].doubleValue > volume.maxX)
-
-    let followed = VTKRetinaGeometry.placedBox(
-        followingMinX: volume.minX + 5, minY: volume.minY, minZ: volume.minZ,
-        maxX: volume.maxX + 5, maxY: volume.maxY, maxZ: volume.maxZ)
-    precondition(abs(followed[0].doubleValue - (volume.minX + 5)) < 1e-8)
-    precondition(abs(followed[3].doubleValue - (volume.maxX + 5)) < 1e-8)
 }
 
 precondition(VTKRetinaGeometry.cropBoxEnabled(afterToggle: false))
 precondition(!VTKRetinaGeometry.cropBoxEnabled(afterToggle: true))
-print("PASS: VTK display pixels coincide at 1x/2x; scissors reach four quadrants; seven crop handles select and drag; box follows volume; enabled state toggles")
+print("PASS: VTK display pixels coincide at 1x/2x; scissors reach four quadrants; enabled state toggles")
 }
 '''
 

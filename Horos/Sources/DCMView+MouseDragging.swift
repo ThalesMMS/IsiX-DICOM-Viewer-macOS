@@ -500,7 +500,7 @@ extension DCMView {
     public dynamic func mouseDraggedZoom(_ event: NSEvent!) {
         let current = self.currentPoint(inView: event)
 
-        self.scaleValue = self.viewport.zoomDragScale(delta: PreciseMouse.appliedDelta(Double(current.y - self.horos_start.y)),
+        self.scaleValue = self.viewport.zoomDragScale(delta: PreciseMouse.appliedDelta(Double(current.y - self.horos_start.y), for: .zoom),
                                                       imageWidth: self.curDCM?.pwidth ?? 0)
 
         let centred = standardDefaults()?.draggingBoolForKey(kMouseClickZoomCentered) ?? false

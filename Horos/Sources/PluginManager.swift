@@ -235,7 +235,6 @@ public final class PluginManager: NSObject {
     /// former property was atomic; it is only used on the main thread, by the
     /// update alert and the download notifications.
     @objc public var downloadQueue: NSMutableArray!
-    private var startedUpdateProcess = false
 
     @objc(startProtectForCrashWithFilter:)
     public class func startProtectForCrash(withFilter filter: Any!) {
@@ -1759,195 +1758,26 @@ public final class PluginManager: NSObject {
     // MARK: auto update
 
     @objc(checkForHorosPluginsUpdates:)
-    func checkForHorosPluginsUpdates(_ sender: Any!) -> [Any]! {
-        #if MACAPPSTORE
-        return []
-        #else
-        let pluginsToUpdate = NSMutableArray()
-
-        var catalog: [Any]? = nil
-        var catalogError: NSError? = nil
-        let endpoints = NSOrderedSet(array: [HOROS_PLUGIN_LIST_URL, HOROS_PLUGIN_LIST_ALT_URL]).array
-        for endpoint in endpoints {
-            catalog = PluginManagerCAPILoadCatalog(NSURL(string: endpoint as! String) as URL?, 10, &catalogError)
-            if catalog != nil { break } // A valid empty catalog is a successful response.
-        }
-        guard let loaded = catalog else {
-            NSLog("Plugin update catalog unavailable (%@ %ld): %@", ObjC.arg(catalogError?.domain), catalogError?.code ?? 0, ObjC.arg(catalogError?.localizedDescription))
-            return pluginsToUpdate as? [Any]
-        }
-        let onlinePlugins = NSMutableArray(array: loaded)
-
-        if onlinePlugins.count > 0 {
-            let installedPlugins = PluginManager.pluginsList() ?? []
-
-            for case let installedPlugin as NSDictionary in installedPlugins {
-                let pluginName = installedPlugin.value(forKey: "name")
-
-                var onlinePlugin: NSDictionary? = nil
-                for case let plugin as NSDictionary in onlinePlugins {
-                    let name = PluginManagerCAPIDownloadName(plugin)
-
-                    if ObjC.isEqualToString(pluginName, name) {
-                        onlinePlugin = plugin
-                        break
-                    }
-                }
-
-                if let onlinePlugin = onlinePlugin, PluginManager.isVersion1Download(onlinePlugin.object(forKey: "download_url")) {
-                    let currVersion = installedPlugin.object(forKey: "version")
-                    let onlineVersion = onlinePlugin.object(forKey: "version")
-
-                    if PluginManagerCAPIVersionIsValid(currVersion) && PluginManagerCAPIVersionIsValid(onlineVersion) {
-                        if ObjC.isEqualToString(currVersion, onlineVersion as? String) == false && PluginManager.compareVersion(currVersion as? String, withVersion: onlineVersion as? String) < 0 {
-                            NSLog("PLUGIN UPDATE NEEDED -------> current vers: %@ versus online vers: %@ - %@", ObjC.arg(currVersion), ObjC.arg(onlineVersion), ObjC.arg(pluginName))
-                            let modifiedOnlinePlugin = NSMutableDictionary(dictionary: onlinePlugin as! [AnyHashable: Any])
-                            ObjC.set(modifiedOnlinePlugin, pluginName, "name")
-                            pluginsToUpdate.add(modifiedOnlinePlugin)
-                        }
-                    }
-                    onlinePlugins.remove(onlinePlugin)
-                }
-            }
-        }
-
-        return pluginsToUpdate as? [Any]
-        #endif
-    }
+    func checkForHorosPluginsUpdates(_ sender: Any!) -> [Any]! { [] }
 
     @objc(checkForOsiriXPluginsUpdates:)
-    func checkForOsiriXPluginsUpdates(_ sender: Any!) -> [Any]! {
-        #if MACAPPSTORE
-        return []
-        #else
-        let pluginsToUpdate = NSMutableArray()
-
-        var catalog: [Any]? = nil
-        var catalogError: NSError? = nil
-        let endpoints = NSOrderedSet(array: [OSIRIX_PLUGIN_LIST_URL, OSIRIX_PLUGIN_LIST_ALT_URL]).array
-        for endpoint in endpoints {
-            catalog = PluginManagerCAPILoadCatalog(NSURL(string: endpoint as! String) as URL?, 10, &catalogError)
-            if catalog != nil { break } // A valid empty catalog is a successful response.
-        }
-        guard let loaded = catalog else {
-            NSLog("Plugin update catalog unavailable (%@ %ld): %@", ObjC.arg(catalogError?.domain), catalogError?.code ?? 0, ObjC.arg(catalogError?.localizedDescription))
-            return pluginsToUpdate as? [Any]
-        }
-        let onlinePlugins = NSMutableArray(array: loaded)
-
-        if onlinePlugins.count > 0 {
-            let installedPlugins = PluginManager.pluginsList() ?? []
-
-            for case let installedPlugin as NSDictionary in installedPlugins {
-                let pluginName = installedPlugin.value(forKey: "name")
-
-                var onlinePlugin: NSDictionary? = nil
-                for case let plugin as NSDictionary in onlinePlugins {
-                    let name = PluginManagerCAPIDownloadName(plugin)
-
-                    if ObjC.isEqualToString(pluginName, name) {
-                        onlinePlugin = plugin
-                        break
-                    }
-                }
-
-                if let onlinePlugin = onlinePlugin, PluginManager.isVersion1Download(onlinePlugin.object(forKey: "download_url")) {
-                    let currVersion = installedPlugin.object(forKey: "version")
-                    let onlineVersion = onlinePlugin.object(forKey: "version")
-
-                    if PluginManagerCAPIVersionIsValid(currVersion) && PluginManagerCAPIVersionIsValid(onlineVersion) {
-                        if ObjC.isEqualToString(currVersion, onlineVersion as? String) == false && PluginManager.compareVersion(currVersion as? String, withVersion: onlineVersion as? String) < 0 {
-                            NSLog("PLUGIN UPDATE NEEDED -------> current vers: %@ versus online vers: %@ - %@", ObjC.arg(currVersion), ObjC.arg(onlineVersion), ObjC.arg(pluginName))
-                            let modifiedOnlinePlugin = NSMutableDictionary(dictionary: onlinePlugin as! [AnyHashable: Any])
-                            ObjC.set(modifiedOnlinePlugin, pluginName, "name")
-                            pluginsToUpdate.add(modifiedOnlinePlugin)
-                        }
-                    }
-                    onlinePlugins.remove(onlinePlugin)
-                }
-            }
-        }
-
-        return pluginsToUpdate as? [Any]
-        #endif
-    }
+    func checkForOsiriXPluginsUpdates(_ sender: Any!) -> [Any]! { [] }
 
     @IBAction @objc(checkForUpdates:)
     public func checkForUpdates(_ sender: Any!) {
-        #if !MACAPPSTORE
-        Thread.detachNewThreadSelector(#selector(checkForUpdatesInBackground(_:)), toTarget: self, with: nil)
-        #endif
+        checkForUpdatesInBackground(nil)
     }
 
     @objc(checkForUpdatesInBackground:)
     nonisolated func checkForUpdatesInBackground(_ sender: Any!) {
         #if !MACAPPSTORE
-        autoreleasepool {
-            Thread.current.name = "Check for plugins updates"
-
-            Thread.sleep(forTimeInterval: 10)
-
-            let pluginsToUpdate = NSMutableArray(array: self.checkForHorosPluginsUpdates(sender) ?? [])
-            pluginsToUpdate.addObjects(from: self.checkForOsiriXPluginsUpdates(sender) ?? [])
-
-            //ici
-            if pluginsToUpdate.count > 0 {
-                var title: String
-                var message = NSMutableString()
-
-                if pluginsToUpdate.count == 1 {
-                    title = NSLocalizedString("Plugin Update Available", comment: "")
-                    message.append(ObjC.format(NSLocalizedString("A new version of the plugin \"%@\" is available.", comment: ""), (pluginsToUpdate.object(at: 0) as! NSDictionary).object(forKey: "name")))
-                } else {
-                    title = NSLocalizedString("Plugin Updates Available", comment: "")
-                    message.append(NSLocalizedString("New versions of the following plugins are available:\n", comment: ""))
-                    for case let plugin as NSDictionary in pluginsToUpdate {
-                        message.append(ObjC.format("%@, ", plugin.object(forKey: "name")))
-                    }
-                    message = NSMutableString(string: message.substring(to: message.length - 2))
-                }
-
-                let messageDictionary = NSDictionary(objects: [title, message, pluginsToUpdate], forKeys: ["title" as NSString, "body" as NSString, "plugins" as NSString])
-
-                self.performSelector(onMainThread: #selector(displayUpdateMessage(_:)), with: messageDictionary, waitUntilDone: false)
-            }
-        }
+        Task { @MainActor in PluginCatalogPane.checkUpdates() }
         #endif
     }
 
     @objc(displayUpdateMessage:)
     public func displayUpdateMessage(_ messageDictionary: NSDictionary!) {
-        #if !MACAPPSTORE
-        autoreleasepool {
-            let button = HorosAlertPanel.run(title: messageDictionary?.object(forKey: "title") as? String,
-                                             message: ObjC.format("%@", messageDictionary?.object(forKey: "body")),
-                                             defaultButton: NSLocalizedString("Download", comment: ""),
-                                             alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil)
-
-            if HorosAlertPanel.defaultResponse == button {
-                startedUpdateProcess = true
-                let pluginManagerController = PluginManager.pluginManagerController()
-
-                if let pluginManagerController = pluginManagerController {
-                    let pluginsToDownload = messageDictionary?.object(forKey: "plugins") as? NSArray
-                    self.downloadQueue = NSMutableArray(array: (pluginsToDownload as? [Any]) ?? [])
-
-                    // objectAtIndex:0 of an empty list raises, as it did.
-                    let first = pluginsToDownload.flatMap { ObjC.object($0, at: 0) } as? NSDictionary
-
-                    NSLog("Download Plugin : %@", ObjC.arg(first?.object(forKey: "download_url")))
-
-                    let pluginURL = first?.object(forKey: "download_url") as? NSString
-
-                    if PluginManager.isVersion1Download(pluginURL) {
-                        _ = pluginManagerController.perform(NSSelectorFromString("downloadPluginUpdate:"), with: pluginURL)
-                    }
-                }
-            } else {
-                startedUpdateProcess = false
-            }
-        }
-        #endif
+        checkForUpdatesInBackground(nil)
     }
 
     /// [BLAuthentication sharedInstance], which the former header typed id.
@@ -1968,31 +1798,5 @@ public final class PluginManager: NSObject {
     }
 
     @objc(downloadNext:)
-    func downloadNext(_ notification: Notification!) {
-        #if !MACAPPSTORE
-        if !startedUpdateProcess {
-            return
-        }
-
-        if (downloadQueue?.count ?? 0) > 1 {
-            downloadQueue.removeObject(at: 0)
-
-            let pluginManagerController = PluginManager.pluginManagerController()
-
-            let first = downloadQueue.object(at: 0) as? NSDictionary
-
-            NSLog("Download Plugin : %@", ObjC.arg(first?.object(forKey: "download_url")))
-
-            let pluginURL = first?.object(forKey: "download_url") as? NSString
-
-            if PluginManager.isVersion1Download(pluginURL) {
-                _ = pluginManagerController?.perform(NSSelectorFromString("downloadPluginUpdate:"), with: pluginURL)
-            }
-        } else {
-            PluginManager.askForRestart(title: NSLocalizedString("Plugin Update Completed", comment: ""), message: NSLocalizedString("All your plugins are now up to date. Restart IsiX DICOM Viewer to use the new or updated plugins.", comment: ""))
-
-            startedUpdateProcess = false
-        }
-        #endif
-    }
+    func downloadNext(_ notification: Notification!) {}
 }

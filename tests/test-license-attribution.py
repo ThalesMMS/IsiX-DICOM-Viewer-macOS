@@ -212,9 +212,9 @@ if (root / 'Horos/Sources/DICOM-Swift').exists():
 import json
 package_lock = json.loads((root / 'Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved').read_text())
 client_pin = next(pin for pin in package_lock['pins'] if pin['identity'] == 'dicom-swift')
-if client_pin['location'] != 'https://github.com/ThalesMMS/DICOM-Swift.git' or client_pin['state']['version'] != '4.1.1':
+if client_pin['location'] != 'https://github.com/ThalesMMS/DICOM-Swift.git' or client_pin['state']['version'] != '4.2.0':
     fail('the public client pin is not the approved exact release')
-if client_pin['state']['revision'] != '795b9e0998b0583ecc26a6dde10011a051621374':
+if client_pin['state']['revision'] != 'e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e':
     fail('the public client revision differs from the selected release')
 client_family = next(component for component in provenance['components'] if component['id'] == 'dicom-swift')
 if client_family['selected_pin'] != client_pin:
@@ -279,6 +279,21 @@ for identifier, bundled in {
     path = root / 'Binaries/Splash/ThirdParty/DICOMSwift' / bundled
     if hashlib.sha256(path.read_bytes()).hexdigest() != materials[identifier]['sha256']:
         fail('public generated-dictionary material does not match its provenance: ' + identifier)
+# DicomJPEGXLCodec compiles the vendored JPEG XL core: every origin of that core
+# is named, and each of its materials ships byte for byte with the app.
+third_party_index = (root / 'Binaries/Splash/ThirdParty/licenses.html').read_text(encoding='utf-8')
+codec_origins = [item for item in public_provenance['embeddedOrigins']
+                 if any(path.startswith('Sources/DicomJPEGXL/') for path in item.get('destinationPatterns', []))]
+if 'DicomJPEGXLCodec' in client_family['direct_products']:
+    if set(client_family['codec_origin_ids']) != {item['id'] for item in codec_origins}:
+        fail('the JPEG XL core lost one of its original origins')
+    for identifier in sorted({material for item in codec_origins for material in item['materials']}):
+        bundled = materials[identifier]['path'].removeprefix('ThirdPartyLicenses/')
+        path = root / 'Binaries/Splash/ThirdParty/DICOMSwift' / bundled
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != materials[identifier]['sha256']:
+            fail('a JPEG XL core material is missing or differs from its provenance: ' + identifier)
+        if 'href="DICOMSwift/' + bundled + '"' not in third_party_index:
+            fail('a JPEG XL core material has no link in the third-party index: ' + identifier)
 
 code = r'''
 import Foundation
@@ -338,7 +353,7 @@ let dicomSwift = components.first { $0.identifier == "dicom-swift" }!
 precondition(dicomSwift.license == "Apache-2.0" && dicomSwift.incorporated)
 precondition(dicomSwift.sourcePath == "Binaries/Splash/DICOM-Swift-LICENSE.txt")
 precondition(dicomSwift.origin == "remote-package")
-precondition(dicomSwift.distributionNote.contains("4.1.1") && dicomSwift.distributionNote.contains("795b9e0998b0583ecc26a6dde10011a051621374"))
+precondition(dicomSwift.distributionNote.contains("4.2.0") && dicomSwift.distributionNote.contains("e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e"))
 precondition(!dicomSwift.distributionNote.contains("Horos/Sources/DICOM-Swift"))
 
 let nio = components.first { $0.identifier == "swift-nio" }!

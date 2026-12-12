@@ -55,6 +55,16 @@ public final class ROIPlanarGeometry: NSObject {
 
     // MARK: Points
 
+    /// Translation in the old pixels, before scaling a ROI to the new grid.
+    /// ROI coordinates start at the corner. For origins at pixel centres the
+    /// two corners are half of their respective spacings before the origins.
+    public static func translation(from origin: CGPoint, spacing: CGSize, to destination: CGPoint,
+                                   newSpacing: CGSize, centres: Bool) -> CGPoint {
+        let inset: CGFloat = centres ? 0.5 : 0
+        return CGPoint(x: (origin.x - destination.x + inset * (newSpacing.width - spacing.width)) / spacing.width,
+                       y: (origin.y - destination.y + inset * (newSpacing.height - spacing.height)) / spacing.height)
+    }
+
     /// The point at `ratio` of the way from `a` to `b`.
     @objc(pointBetweenPoint:and:ratio:)
     public static func point(between a: CGPoint, and b: CGPoint, ratio: Float) -> CGPoint {

@@ -52,6 +52,18 @@ public enum MPRPlaneRules {
         return (0..<3).map { i in Double(corner[i]).addingProduct(half, Double(cosines[i] + cosines[i + 3])) }
     }
 
+    /// Whether a plane's origin is the centre of its first pixel, as the
+    /// origin of an image read from a file is. It is not: the plane takes the
+    /// upper-left corner of its picture from the camera, half a pixel before
+    /// `pixelCentre` along the row and the column. A position in the picture
+    /// is counted from that corner, as a view counts it, and is converted to
+    /// the patient and back from the origin as it stands
+    /// (ImagePlaneCoordinates' `pixelCenter`, which takes half a pixel off for
+    /// an origin that is a centre). Converted as in an image read from a
+    /// file, a point marked in a plane lay half a pixel of the plane before
+    /// where it was marked, along both.
+    public static let originIsFirstPixelCentre = false
+
     /// The thickest slab the cubic display plane covers in a window whose
     /// thinnest slab is `thinEnd`: 1 mm, which a window opened with for
     /// slices 1 mm apart or more, or the thin end when that is thicker, and a

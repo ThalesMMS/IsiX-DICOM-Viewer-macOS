@@ -219,10 +219,13 @@ public enum SecondaryCaptureExport {
         public var orientation: [Float]
         public var position: [Float]?
         public var slicePosition: Float?
+        /// How the pixels were moved from the source's.
+        public var transform: PixelTransform
 
         public init(width: Int, height: Int, samplesPerPixel: Int, bitsPerSample: Int, isSigned: Bool, offset: Int32,
                     slope: Float, windowWidth: Int, windowLevel: Int, spacingX: Float, spacingY: Float,
-                    sliceThickness: Float, orientation: [Float], position: [Float]?, slicePosition: Float?) {
+                    sliceThickness: Float, orientation: [Float], position: [Float]?, slicePosition: Float?,
+                    transform: PixelTransform = .identity) {
             self.width = width
             self.height = height
             self.samplesPerPixel = samplesPerPixel
@@ -238,6 +241,7 @@ public enum SecondaryCaptureExport {
             self.orientation = orientation
             self.position = position
             self.slicePosition = slicePosition
+            self.transform = transform
         }
     }
 
@@ -248,13 +252,138 @@ public enum SecondaryCaptureExport {
         public var photometricInterpretation: String?
         public var rows: Int?
         public var columns: Int?
+        /// Patient Orientation (0020,0020), and the Anatomical Orientation
+        /// Type (0010,2210) its letters are of.
+        public var patientOrientation: String?
+        public var anatomicalOrientationType: String?
+        /// Whether the source places its image in the patient by a position,
+        /// and by an orientation (`placement(has:)`); nil when there is no
+        /// DICOM source, whose header the export writes itself.
+        public var hasImagePosition: Bool?
+        public var hasImageOrientation: Bool?
+        /// The Image Orientation (Patient) (0020,0037) of the source's own
+        /// frame, its six cosines, when its dataset has one; a multiframe
+        /// image places its frames in its functional groups instead.
+        public var imageOrientation: [Float]?
+        /// The values the source has of `keptAttributes`, by tag.
+        public var keptValues: [UInt32: String]
+        /// Image Type (0008,0008), every value.
+        public var imageType: String?
 
-        public init(modality: String? = nil, photometricInterpretation: String? = nil, rows: Int? = nil, columns: Int? = nil) {
+        public init(modality: String? = nil, photometricInterpretation: String? = nil, rows: Int? = nil, columns: Int? = nil,
+                    patientOrientation: String? = nil, anatomicalOrientationType: String? = nil,
+                    hasImagePosition: Bool? = nil, hasImageOrientation: Bool? = nil, imageOrientation: [Float]? = nil,
+                    keptValues: [UInt32: String] = [:], imageType: String? = nil) {
             self.modality = modality
             self.photometricInterpretation = photometricInterpretation
             self.rows = rows
             self.columns = columns
+            self.patientOrientation = patientOrientation
+            self.anatomicalOrientationType = anatomicalOrientationType
+            self.hasImagePosition = hasImagePosition
+            self.hasImageOrientation = hasImageOrientation
+            self.imageOrientation = imageOrientation
+            self.keptValues = keptValues
+            self.imageType = imageType
         }
+    }
+
+    /// The attributes that may place the frames of a source in the patient
+    /// besides an Image Position and an Image Orientation (Patient) of its
+    /// own: the shared and per-frame functional groups of a multiframe image,
+    /// and the detector information of nuclear medicine.
+    public static let framePlacements: [UInt32] = [0x5200_9229, 0x5200_9230, 0x0054_0022]
+
+    /// Whether a source places its image in the patient by a position and by
+    /// an orientation; `has` says whether the source has an attribute.
+    public static func placement(has: (UInt32) -> Bool) -> (position: Bool, orientation: Bool) {
+        let frames = framePlacements.contains(where: has)
+        return (frames || has(0x0020_0032), frames || has(0x0020_0037))
+    }
+
+    /// The image without the plane its source does not give. The viewer
+    /// gives every image an origin, a slice location, and an axial
+    /// orientation when its file has none, and a radiograph has none:
+    /// written over it, they placed in the patient an image that nothing
+    /// placed (a Slice Location of 0 included), and gave a reader an axial
+    /// orientation that disagrees with the letters of Patient Orientation.
+    static func placed(_ image: Image, by source: Source) -> Image {
+        var placed = image
+        if source.hasImagePosition == false {
+            placed.position = nil
+            placed.slicePosition = nil
+        }
+        if source.hasImageOrientation == false { placed.orientation = [0, 0, 0, 0, 0, 0] }
+        return placed
+    }
+
+    /// How far apart two direction cosines may be and still be the same
+    /// direction: written as text and read back in single precision, a
+    /// cosine moves by far less; a plane turned by more than a tenth of a
+    /// degree moves one by more.
+    static let orientationTolerance: Float = 0.001
+
+    /// The image as it stands to its source: `reformatted` when its rows and
+    /// columns, unmoved by its transform, are not shown to be the source
+    /// slice's. A plane reformatted from the volume (a reslice, an MPR, a
+    /// CPR) is written over the file of one of the slices it was made from,
+    /// with the orientation of its own plane, or with none, as a rendering of
+    /// the volume, a curved plane or a pasted picture is; the caller that
+    /// does not say what its pixels are says it so. Over a source slice that
+    /// the patient places, an image that gives no plane, or another plane,
+    /// is not that slice, even of its matrix: the slice's shutter, overlay
+    /// planes and letters do not hold on it, however the export turned it
+    /// (a curved reformation is turned a quarter turn). A view that mirrors
+    /// or turns the slice changes the orientation too, and says so by its
+    /// transform already. A source without an orientation (a radiograph)
+    /// tells nothing.
+    static func related(_ image: Image, to source: Source) -> Image {
+        let ours = image.orientation, theirs = source.imageOrientation ?? []
+        guard theirs.count >= 6, theirs[0..<6].contains(where: { $0 != 0 }) else { return image }
+        let givesNoPlane = ours.count < 6 || !ours[0..<6].contains(where: { $0 != 0 })
+        let anotherPlane = !givesNoPlane && image.transform.isUnmoved
+            && (0..<6).contains(where: { abs(ours[$0] - theirs[$0]) > orientationTolerance })
+        guard givesNoPlane || anotherPlane else { return image }
+        var other = image
+        other.transform = .reformatted
+        return other
+    }
+
+    /// The image as the rules write it over `source`: without the plane the
+    /// source does not give, and reformatted when it lies in another plane.
+    public static func written(_ image: Image, over source: Source) -> Image {
+        related(placed(image, by: source), to: source)
+    }
+
+    /// What the source says of its stored values in the group of the image
+    /// pixel module, which goes with every export. Wider grey pixels are the
+    /// source's values, and all of it stays true of them; a digital
+    /// radiograph requires them. A picture of the screen is not those values.
+    public static let storedValueAttributes: [UInt32] = [
+        0x0028_0301, // Burned In Annotation
+        0x0028_1040, // Pixel Intensity Relationship
+        0x0028_1041, // Pixel Intensity Relationship Sign
+    ]
+
+    /// Whether, how and how much the source's pixels were ever compressed
+    /// with loss, in the same group. An image made from pixels that lost
+    /// information keeps saying so, whatever it is (its values, a picture of
+    /// the screen, in grey or in colour): every export keeps them. A lossy
+    /// compression of the export itself later (a JPEG or JPEG 2000 transfer
+    /// syntax) sets 01 and adds its own ratio and method after these, as the
+    /// codecs add theirs to the values they find.
+    public static let lossyCompressionAttributes: [UInt32] = [
+        0x0028_2110, // Lossy Image Compression
+        0x0028_2112, // Lossy Image Compression Ratio
+        0x0028_2114, // Lossy Image Compression Method
+    ]
+
+    /// Both, read of the source before its group goes.
+    public static let keptAttributes = storedValueAttributes + lossyCompressionAttributes
+
+    /// Those written back over an export of `image`.
+    public static func keptAttributes(of image: Image) -> [UInt32] {
+        image.samplesPerPixel == 1 && image.bitsPerSample != 8 ? keptAttributes : lossyCompressionAttributes
     }
 
     /// The Photometric Interpretation of the pixels written. 8-bit grey is a
@@ -278,6 +407,16 @@ public enum SecondaryCaptureExport {
         source.rows == image.height && source.columns == image.width
     }
 
+    /// Whether the image's pixels stand where the source's did: its matrix,
+    /// neither mirrored nor turned, holding the source image's own values. A
+    /// mirrored image, or one turned half a turn (or a quarter, when square),
+    /// has the source's matrix, and the source's shutter, collimator edges and
+    /// overlays fall on the other side of it; a thick slab or a fusion is not
+    /// the slice they were drawn for.
+    public static func isInPlace(of source: Source, _ image: Image) -> Bool {
+        hasMatrix(of: source, image) && image.transform.isIdentity
+    }
+
     /// The Display Shutter module.
     public static let displayShutter: [UInt32] = [
         0x0018_1600, // Shutter Shape
@@ -287,13 +426,37 @@ public enum SecondaryCaptureExport {
         0x0018_1622, 0x0018_1623, 0x0018_1624, // its presentation value, overlay group and colour
     ]
 
+    /// The X-Ray Collimator module: the edges of the collimator, given in the
+    /// rows and columns of the source as those of the display shutter are.
+    public static let collimator: [UInt32] = [
+        0x0018_1700, // Collimator Shape
+        0x0018_1702, 0x0018_1704, 0x0018_1706, 0x0018_1708, // the edges of a rectangular one
+        0x0018_1710, 0x0018_1712, // the centre and the radius of a circular one
+        0x0018_1720, // Vertices of the Polygonal Collimator
+    ]
+
+    /// How the rows and columns of a radiograph stand to its detector: where
+    /// the field of view begins on it, and how the image was turned and
+    /// flipped from it. The three go together (each is required when another
+    /// is present). The shape and the dimensions of the field of view, in
+    /// millimetres on the detector, are not among them.
+    public static let fieldOfViewPlacement: [UInt32] = [
+        0x0018_7030, // Field of View Origin
+        0x0018_7032, // Field of View Rotation
+        0x0018_7034, // Field of View Horizontal Flip
+    ]
+
+    /// What the source places in its own rows and columns, outside the groups
+    /// that go whole: it holds only over the source's pixels in place.
+    public static let placedInSourceMatrix = displayShutter + collimator + fieldOfViewPlacement
+
     /// The groups of the source that go whole before the image is written:
     /// the image pixel module, which is written anew; the functional groups
     /// of a multiframe image, which is not exported; and the overlay planes
-    /// when the image does not have the source's matrix.
+    /// when the image's pixels are not in the source's place.
     public static func groupsRemoved(_ image: Image, source: Source) -> [UInt16] {
         var groups: [UInt16] = [0x0028, 0x5200]
-        if !hasMatrix(of: source, image) {
+        if !isInPlace(of: source, written(image, over: source)) {
             groups += stride(from: UInt16(0x6000), through: 0x601e, by: 2)
         }
         return groups
@@ -314,13 +477,18 @@ public enum SecondaryCaptureExport {
                    source: Source(modality: sourceModality))
     }
 
-    /// The same, over a source read whole: its Photometric Interpretation and
-    /// its matrix count too.
+    /// The same, over a source read whole: its Photometric Interpretation,
+    /// its matrix, its placement in the patient and its plane, its Patient
+    /// Orientation and what it says of its stored values count too.
     public static func imageEdits(_ image: Image, instanceNumber: Int32, modalityAsSource: Bool,
                                   source: Source) -> [Edit] {
+        let image = written(image, over: source)
         let sourceModality = source.modality
         var edits: [Edit] = []
-        let secondaryCapture = writesSecondaryCapture(modalityAsSource: modalityAsSource,
+        let radiograph = modalityAsSource && image.samplesPerPixel == 1 && image.bitsPerSample == 16
+            && RadiographSpacing.applies(to: sourceModality)
+        let calibration = radiograph ? radiographEdits(image, source: source) : nil
+        let secondaryCapture = (radiograph && calibration == nil) || writesSecondaryCapture(modalityAsSource: modalityAsSource,
                                                       samplesPerPixel: image.samplesPerPixel)
         if secondaryCapture {
             edits += [.put(0x0008_0060, "SC"), .putMeta(0x0002_0002, secondaryCaptureStorage),
@@ -341,11 +509,14 @@ public enum SecondaryCaptureExport {
             .put(0x0028_0102, String(format: "%d", layout.highBit)),
             .put(0x0028_0100, String(format: "%d", layout.bitsAllocated)),
             .put(0x0028_0101, String(format: "%d", layout.bitsAllocated)),
-            .remove(0x0018_1164), // Imager Pixel Spacing
-            .remove(0x0018_1114), // Estimated Radiographic Magnification Factor
         ]
-        if image.spacingX != 0 && image.spacingY != 0 {
-            edits.append(.put(0x0028_0030, String(format: "%f\\%f", image.spacingY, image.spacingX)))
+        if let calibration {
+            edits += calibration
+        } else {
+            edits += [.remove(0x0018_1164), .remove(0x0018_1114)]
+            if image.spacingX != 0 && image.spacingY != 0 {
+                edits.append(.put(0x0028_0030, String(format: "%f\\%f", image.spacingY, image.spacingX)))
+            }
         }
         edits.append(.remove(0x0018_0050))
         if image.sliceThickness != 0 {
@@ -369,8 +540,17 @@ public enum SecondaryCaptureExport {
             edits.append(.put(0x0028_0006, "0"))
         }
         edits += [.remove(0x7fe0_0010), .remove(0x0009_1110)] // GEIIS: a private, always JPEG, pixel data
-        if !hasMatrix(of: source, image) {
-            edits += displayShutter.map { .remove($0) }
+        if !isInPlace(of: source, image) {
+            edits += placedInSourceMatrix.map { .remove($0) }
+        }
+        if image.transform.isOblique {
+            edits += sourceSliceGeometry.map { .remove($0) }
+        }
+        if let type = derivedImageType(image, secondaryCapture: secondaryCapture, source: source) {
+            edits.append(.put(0x0008_0008, type))
+        }
+        if let orientation = movedPatientOrientation(of: image, source: source) {
+            edits.append(.put(0x0020_0020, orientation))
         }
         let modality = secondaryCapture ? "SC" : sourceModality
         let rescaleType = modality == "CT" ? "HU" : "US"
@@ -392,6 +572,7 @@ public enum SecondaryCaptureExport {
                 edits += [.remove(0x0028_1052), .remove(0x0028_1053), .remove(0x0028_1055)]
             }
         }
+        edits += keptAttributes(of: image).compactMap { tag in source.keptValues[tag].map { .put(tag, $0) } }
         return edits
     }
 

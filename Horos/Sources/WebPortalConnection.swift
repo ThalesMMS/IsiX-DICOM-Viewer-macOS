@@ -1294,7 +1294,7 @@ public final class WebPortalConnection: HTTPConnection {
             let file = POSTfilename.flatMap { FileHandle(forUpdatingAtPath: $0) }
 
             if let file = file {
-                file.seekToEndOfFile()
+                _ = try? file.seekToEnd()
                 multipartData?.add(file)
             } else {
                 NSLog("***** Failed to create file - processDataChunk : %@", POSTfilename ?? "(null)")

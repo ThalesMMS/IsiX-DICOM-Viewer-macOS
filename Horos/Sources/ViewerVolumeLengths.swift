@@ -134,6 +134,7 @@ private let volumeLengthStatesKey = IdentityToken()
     static func attach(_ roi: HorosVolumeLengthROI, movieIndex: Int, in viewer: ViewerController) {
         guard movieIndex >= 0, movieIndex < Int(MAX4D), let identifier = roi.volumeIdentifier, !identifier.isEmpty else { return }
         roi.isAliased = true
+        roi.bringPositionsUpToDate(with: viewer.horos_pixList(at: movieIndex)?.firstObject as? DCMPix)
         guard let slices = ViewerROISlices(viewer, movie: movieIndex) else { return }
         for index in 0..<slices.count {
             removeLengths(from: slices, at: index) { $0.volumeIdentifier == identifier }

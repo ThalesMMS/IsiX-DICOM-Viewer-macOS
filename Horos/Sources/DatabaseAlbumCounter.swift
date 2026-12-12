@@ -152,7 +152,8 @@ final class DatabaseAlbumCounter: AlbumStudyCounting, @unchecked Sendable {
     /// when the album retrieves automatically. `count` is counted as it
     /// goes, so that an exception leaves it where it got to.
     private func countSmartAlbum(_ ialbum: DicomAlbum, in idatabase: DicomDatabase, recomputeDistantStudies: Bool, count: inout Int) {
-        let found = idatabase.objects(forEntity: idatabase.studyEntity(), predicate: CoreDataAlbumStore.filterPredicate(of: ialbum)) ?? []
+        let albumFilter = CoreDataAlbumStore.filterPredicate(of: ialbum)
+        let found = idatabase.objects(forEntity: idatabase.studyEntity(), predicate: albumFilter) ?? []
         let localStudies = found.map { ($0 as? DicomStudy)?.studyInstanceUID }
         count = 0
 
@@ -175,8 +176,10 @@ final class DatabaseAlbumCounter: AlbumStudyCounting, @unchecked Sendable {
                 catalog.markDistantRecount(at: Date.timeIntervalSinceReferenceDate)
             }
 
+            // The nodes are asked only for a date and a modality: what the
+            // album counts and retrieves of theirs passes its filter too.
             var studyToAutoretrieve: [DistantStudySummary] = []
-            for distantStudy in distantStudies ?? [] {
+            for distantStudy in QueryControllerDistantStudies.summaries(distantStudies ?? [], keptByAlbumFilter: albumFilter) {
                 if !(distantStudy.studyInstanceUID.map { localStudies.contains($0) } ?? false) {
                     count += 1
                     if autoretrieve { studyToAutoretrieve.append(distantStudy) }

@@ -494,6 +494,7 @@
         "Horos/Sources/UserNotificationDelivery.swift",
         "Horos/Sources/VRFlyThruAdapter.swift",
         "Horos/Sources/VRPresetPreview.swift",
+        "Horos/Sources/ViewSecondaryCapture.swift",
         "Horos/Sources/ViewerColourTables.swift",
         "Horos/Sources/ViewerContextualMenuBuilder.swift",
         "Horos/Sources/ViewerController+Blending.swift",

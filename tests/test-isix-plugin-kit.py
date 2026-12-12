@@ -138,17 +138,20 @@ def build_refused(sdk, folder, arch, other_arch):
     return bundles
 
 
+mpr_only = '--mpr' in sys.argv[1:]
+
+
 def scenario(arch, work, host_kit, sdk):
     folder = work / arch
     folder.mkdir()
     other = 'x86_64' if arch == 'arm64' else 'arm64'
-    example = builder.build(sdk, folder, arch)
+    example = "--mpr" if mpr_only else builder.build(sdk, folder, arch)
     probe = builder.build(sdk, folder, arch, name='ProbePlugins', module='ProbePlugins',
                           sources=[FIXTURES / 'ProbePlugins.swift'],
                           info_changes={'CFBundleIdentifier': 'org.isix.plugin-probe',
                                         'NSPrincipalClass': 'ProbePlugins.ObserverPlugin',
                                         'IsiXPluginCapabilities': ['viewer.read', 'roi']})
-    refused = build_refused(sdk, folder, arch, other)
+    refused = [] if mpr_only else build_refused(sdk, folder, arch, other)
 
     loading = folder / 'loading'
     build_module('IsiXPluginLoading', loading, extra=['-target', f'{arch}-apple-macos15.0'])
@@ -291,6 +294,11 @@ VOLUME = {
 def verify(arch, report):
     tag = f'{arch}: '
     check(report['hostArchitecture'] == arch, tag + f'harness ran as {report["hostArchitecture"]}')
+    check(report.get('mpr') == ['refused', 'refused', 'read,open,change,input,draw,closed|redraw',
+                                'collinear,open,change,input,draw,closed|move,align,redraw'],
+          tag + f'MPR: {report.get("mpr")}')
+    if mpr_only:
+        return
     example = report['example']
     check(example.get('state') == 'active', tag + f'example not active: {example}')
     check(example.get('commands') == ['inspect-image|imageFilters|viewer', 'mark-centre|roiTools|viewer',

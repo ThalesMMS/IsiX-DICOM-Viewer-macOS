@@ -637,6 +637,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
         free(imagePtr)
 
+        emptyPix?.originIsFirstPixelCentre = MPRPlaneRules.originIsFirstPixelCentre
         emptyPix?.imageObjectID = oP?.imageObjectID
         emptyPix?.displayInverted = oP?.displayInverted ?? false
         emptyPix?.srcFile = oP?.srcFile
@@ -1424,9 +1425,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc(computeCrossReferenceLines:)
     public dynamic func computeCrossReferenceLines(_ sender: CPRMPRDCMView!) {
-        var a = [Float](repeating: 0, count: 6)
-        var b = [Float](repeating: 0, count: 6)
-
+        defer { IsiXPluginHost.shared.mpr.changed(self) }
+        var a = [Float](repeating: 0, count: 6), b = [Float](repeating: 0, count: 6)
         if sender != nil {
             if MPRController.planesLayoutZoomSync.value(in: self.preferenceStore) {
                 MPRZoomSynchronizer.carryZoom(of: self.selectedView(), to: [mprView1, mprView2, mprView3])
@@ -3276,7 +3276,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
                                         dicomExport?.setOrientation(&orientation)
                                         dicomExport?.setPosition(&origin)
-
+                                        dicomExport?.writeNextAsPlaneOfItsOwn() // a section across the path, not the source slice
                                         f = dicomExport?.writeDCMFile(nil)
                                         if f == nil {
                                             HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
