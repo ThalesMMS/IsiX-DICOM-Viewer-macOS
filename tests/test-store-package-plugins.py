@@ -238,11 +238,19 @@ for start in ('    class func loadPluginBundle(_ path: String!) {',
               '    @objc public class func activeDirectories() -> [Any]! {',
               '    @objc public class func inactiveDirectories() -> [Any]! {',
               '    @objc public class func pluginsList() -> [Any]! {',
-              '    public func checkForUpdates(_ sender: Any!) {',
               '    nonisolated func checkForUpdatesInBackground(_ sender: Any!) {'):
     name = start.split('func ')[1].split('(')[0]
     check(set(body(manager, start)) <= RETURNS_NOTHING, f'{name} does something in the store channel')
     check(body(manager, start, store=False) not in ([], body(manager, start)), f'{name} no longer does its work in the direct channel')
+# Both entry points forward to the same channel-specific implementation.
+for start in ('    public func checkForUpdates(_ sender: Any!) {',
+              '    public func displayUpdateMessage(_ messageDictionary: NSDictionary!) {'):
+    for store in (True, False):
+        check(body(manager, start, store=store) == ['checkForUpdatesInBackground(nil)'],
+              f'{start} must only forward to the channel-specific update check')
+updates = '    nonisolated func checkForUpdatesInBackground(_ sender: Any!) {'
+check(not body(manager, updates) and 'PluginCatalogPane.checkUpdates()' in '\n'.join(body(manager, updates, store=False)),
+      'only the direct channel may check the plugin catalog')
 check(manager.count('registerFormerPlugin(') == 2
       and 'registerFormerPlugin(atPath: resolved, declaration: declaration)' in member(manager, '    class func loadPluginBundle(_ path: String!) {'),
       'a plugin of the former API is registered from somewhere else than its loader, which the store channel leaves empty')
@@ -307,7 +315,7 @@ spec = importlib.util.spec_from_file_location('builtin_plugins', ROOT / 'tools/b
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 entries = tool.manifest()
-CARRIED = {'IsiXBackup', 'TransferSyntaxFinder', 'Dcmtag2table', 'IsiXAIChat', 'TotalSegmentator'}
+CARRIED = {'IsiXBackup', 'TransferSyntaxFinder', 'Dcmtag2table', 'IsiXAIChat', 'AnySeg', 'TotalSegmentator'}
 check(CARRIED <= {entry['folder'] for entry in entries},
       f'the list of the plugins the store package carries lost one of {sorted(CARRIED)}')
 manifest_lines = (BUILT_IN / 'BuiltInPlugins.json').read_text(encoding='utf-8').splitlines()

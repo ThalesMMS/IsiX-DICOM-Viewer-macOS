@@ -616,6 +616,10 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
                 return (try self.make(draft, on: located), located)
             }
         }
+        // One plugin batch is one edit. A rejected draft must leave both
+        // the ROI lists and the viewer's undo/redo history untouched.
+        guard !made.isEmpty else { return [] }
+        viewer.add(toUndoQueue: "roi")
         let view = viewer.imageView()
         for (roi, located) in made {
             view?.roiSet(roi)

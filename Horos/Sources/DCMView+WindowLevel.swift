@@ -959,9 +959,9 @@ extension DCMView {
     }
 
     @objc(roiRemoved:)
-    dynamic func roiRemoved(_ note: Notification!) {
-        // A ROI has been removed... do we display it? If yes, update!
-        self.redisplayForROINotification(note)
+    nonisolated dynamic func roiRemoved(_ note: Notification!) {
+        // The notification can come from the ROI's deinit. Pass only the view.
+        ViewROIEditing.invalidateAfterRemoval(self)
     }
 
     // ROIs are decoded and released on other threads too - the web portal reads

@@ -32,6 +32,7 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
     let identities = IsiXObjectIdentities()
     let mpr = PluginMPRWindows()
     private(set) var runtimes: [IsiXPluginRuntime] = []
+    private var planarCommands: [String: (id: String, symbol: String)] = [:]
     /// The events the plugins already answered, one of each kind (`takesViewerInput`).
     var answeredInputs: [IsiXViewerInput.Kind: AnsweredViewerInput] = [:]
     private var observers: [NSObjectProtocol] = []
@@ -111,6 +112,10 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
                                                           exception.description as NSString))
         }
         runtimes.append(runtime)
+        if let id = bundle.object(forInfoDictionaryKey: "IsiXPlanarToolbarCommand") as? String {
+            let symbol = bundle.object(forInfoDictionaryKey: "IsiXPlanarToolbarSymbol") as? String
+            planarCommands[manifest.identifier] = (id, symbol ?? "puzzlepiece.extension")
+        }
         installObservers()
         NSLog("Registering IsiX plugin %@ %@ (API %ld) from %@", manifest.identifier, manifest.version, manifest.apiVersion, url.path)
         return Outcome(state: .loaded, reason: "")
@@ -119,6 +124,7 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
     /// Deactivates every plugin, once, before the application quits.
     func deactivateAll() {
         for runtime in runtimes { runtime.deactivate() }
+        planarCommands.removeAll()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
     }
@@ -128,6 +134,56 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
     }
 
     // MARK: menus
+
+    // A bundle may offer one registered viewer command in the planar toolbar.
+    // Resolve it again at dispatch so an inactive plugin never receives a click.
+    private struct PlanarCommand {
+        let runtime: IsiXPluginRuntime
+        let command: IsiXCommand
+        let symbol: String
+        let identifier: String
+    }
+
+    private var planarItems: [PlanarCommand] {
+        runtimes.compactMap { runtime in
+            guard runtime.state == .active, let entry = planarCommands[runtime.info.identifier],
+                  let command = runtime.commands.first(where: { $0.id == entry.id && $0.requirement == .viewer })
+            else { return nil }
+            return PlanarCommand(runtime: runtime, command: command, symbol: entry.symbol,
+                                 identifier: "IsiX.Planar." + runtime.info.identifier)
+        }
+    }
+
+    var planarIdentifiers: [String] { planarItems.map(\.identifier) }
+
+    private final class PlanarItem: NSToolbarItem {
+        weak var viewer: ViewerController?
+    }
+
+    func planarItem(_ identifier: String, in viewer: ViewerController) -> NSToolbarItem? {
+        guard identifier.hasPrefix("IsiX.Planar."),
+              let entry = planarItems.first(where: { $0.identifier == identifier }) else { return nil }
+        let item = PlanarItem(itemIdentifier: NSToolbarItem.Identifier(identifier))
+        item.viewer = viewer
+        item.label = entry.command.title
+        item.paletteLabel = item.label
+        item.toolTip = item.label
+        item.image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: item.label)
+            ?? NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: item.label)
+        item.target = self
+        item.action = #selector(runPlanarCommand(_:))
+        return item
+    }
+
+    @objc private func runPlanarCommand(_ item: NSToolbarItem) {
+        guard let viewer = (item as? PlanarItem)?.viewer,
+              let entry = planarItems.first(where: { $0.identifier == item.itemIdentifier.rawValue })
+        else { return }
+        viewer.window?.makeKeyAndOrderFront(nil)
+        guard ViewerController.frontMostDisplayed2DViewer() === viewer,
+              entry.runtime.canRun(commandID: entry.command.id, frontmostViewerOpen: true) else { return }
+        run(runtime: entry.runtime, commandID: entry.command.id)
+    }
 
     /// Adds the commands of the active plugins to the menus the plugin
     /// manager builds, and remembers the menus to rebuild them when a plugin

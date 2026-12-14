@@ -59,6 +59,23 @@ enum ViewROIEditing {
 
     // MARK: - ROIs and points
 
+    /// A plugin can release the last reference inside removeObjects(at:).
+    /// Even an address comparison would retain elements while iterating the
+    /// changing list. Let the next draw read it, even when it is now empty.
+    nonisolated static func invalidateAfterRemoval(_ view: DCMView) {
+        @MainActor func invalidate(_ view: DCMView) {
+            if view.horos_curRoiList != nil && !view.needsDisplay { view.needsDisplay = true }
+        }
+
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { invalidate(view) }
+        } else {
+            DispatchQueue.main.async { [weak view] in
+                if let view { invalidate(view) }
+            }
+        }
+    }
+
     /// The ROIs of a list (an image's list, a copy of it, a selection), in order.
     static func rois(_ list: Any?) -> [ROI] {
         ((list as AnyObject?) as? [AnyObject])?.compactMap { $0 as? ROI } ?? []

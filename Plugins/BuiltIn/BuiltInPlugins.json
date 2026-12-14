@@ -5,6 +5,7 @@
     {"folder": "TransferSyntaxFinder", "swiftVersion": "5"},
     {"folder": "Dcmtag2table", "swiftVersion": "6"},
     {"folder": "IsiXAIChat", "swiftVersion": "5"},
+    {"folder": "AnySeg", "repository": "https://github.com/ThalesMMS/IsiX-AnySeg-Plugin.git", "revision": "96d424f024826f42d72ac4634c9b4f94cffe29ff", "script": "script/build.py"},
     {"folder": "TotalSegmentator", "repository": "https://github.com/ThalesMMS/IsiX-TotalSegmentator-Plugin.git", "revision": "a807fe822150bc049a79e2d663767b38744ff05c", "script": "script/build.py"}
   ]
 }

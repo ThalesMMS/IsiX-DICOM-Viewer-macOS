@@ -149,6 +149,7 @@ private let maxScreens = 10
     /// The item `itemIdent`: one of the viewer's, a plugin's item or one a
     /// plugin makes for it; nil for an identifier nobody knows.
     func item(for itemIdent: String, in viewer: ViewerController) -> NSToolbarItem? {
+        if let item = IsiXPluginHost.shared.planarItem(itemIdent, in: viewer) { return item }
         if let spaceItem = ToolbarPolicy.spaceItem(for: itemIdent) {
             return spaceItem
         }
@@ -407,7 +408,11 @@ private let maxScreens = 10
     /// The items shown by default, when no customization was saved or after
     /// the person reverts to it.
     func defaultIdentifiers() -> [NSToolbarItem.Identifier] {
-        Catalog.defaultIdentifiers.map { NSToolbarItem.Identifier($0) }
+        var identifiers = Catalog.defaultIdentifiers
+        if let tools = identifiers.firstIndex(of: Catalog.tools) {
+            identifiers.insert(contentsOf: IsiXPluginHost.shared.planarIdentifiers, at: tools + 1)
+        }
+        return identifiers.map { NSToolbarItem.Identifier($0) }
     }
 
     /// The items offered in Customize Toolbar: the viewer's, the plugins'
@@ -424,6 +429,7 @@ private let maxScreens = 10
                                        toolbarNames: (info?["ToolbarNames"] as? [Any])?.compactMap { $0 as? String })
         }
         identifiers += Catalog.pluginItems(entries) as [Any]
+        identifiers += IsiXPluginHost.shared.planarIdentifiers as [Any]
 
         let pluginAllowedIdentifiersSelector = #selector(HorosPluginFilterMessages.toolbarAllowedIdentifiers(forViewer:))
         for plugin in pluginFilters() where plugin.responds(to: pluginAllowedIdentifiersSelector) {
