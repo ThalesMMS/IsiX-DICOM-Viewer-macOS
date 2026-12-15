@@ -161,6 +161,7 @@ final class AIReportWindowController: NSWindowController, NSWindowDelegate,
         apiKeyField.placeholderString = "Chave da API da OpenAI"
         apiKeyField.delegate = self
         apiKeyField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        apiKeyField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         configure(saveKeyButton, title: "Salvar chave", action: #selector(saveKey(_:)))
         saveKeyButton.toolTip = "Armazenar no Acesso às Chaves do macOS. A chave não é gravada nas preferências."
         configure(deleteKeyButton, title: "Apagar chave salva", action: #selector(deleteKey(_:)))
@@ -175,6 +176,11 @@ final class AIReportWindowController: NSWindowController, NSWindowDelegate,
         let effortLabel = NSTextField(labelWithString: "Raciocínio:")
         let modelRow = horizontal([modelField, effortLabel, effortPopUp])
         modelField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        modelField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for field in [apiKeyField, modelField] {
+            field.setContentHuggingPriority(NSLayoutConstraint.Priority(rawValue: 249), for: .horizontal)
+            field.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        }
         effortPopUp.widthAnchor.constraint(equalToConstant: 130).isActive = true
 
         let contextScroll = textScroll(for: clinicalContextView, editable: true)

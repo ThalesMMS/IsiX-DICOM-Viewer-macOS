@@ -16,6 +16,11 @@ enum ReportModelTests {
             throw AIReportError("Model test: display must use a one-based slice without changing the stored z")
         }
         try fixture(location: nil).validate(for: volume)
+        let unlocalized = try JSONSerialization.jsonObject(with: JSONEncoder().encode(fixture(location: nil))) as? [String: Any]
+        let unlocalizedFindings = unlocalized?["findings"] as? [[String: Any]]
+        guard unlocalizedFindings?.first?["location"] is NSNull else {
+            throw AIReportError("Model test: exported unlocalized findings must retain explicit JSON null")
+        }
         for box in [
             AIReportLocation(z: 499, x: 2, y: 2, w: 10, h: 10),
             AIReportLocation(z: -1, x: 2, y: 2, w: 10, h: 10),

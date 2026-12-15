@@ -55,6 +55,23 @@ struct AIReportFinding: Codable, Identifiable, Equatable, Sendable {
     let confidence: String
     let location: AIReportLocation?
 
+    private enum CodingKeys: String, CodingKey {
+        case id, severity, title, description, confidence, location
+    }
+
+    // Keep the exported JSON compatible with the response schema, including
+    // the required explicit null for an unlocalized finding.
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(severity, forKey: .severity)
+        try values.encode(title, forKey: .title)
+        try values.encode(description, forKey: .description)
+        try values.encode(confidence, forKey: .confidence)
+        if let location { try values.encode(location, forKey: .location) }
+        else { try values.encodeNil(forKey: .location) }
+    }
+
     var severityTitle: String {
         switch severity {
         case 4: "Importante"
