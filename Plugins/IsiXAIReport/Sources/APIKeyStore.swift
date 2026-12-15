@@ -29,8 +29,8 @@ enum APIKeyStore {
 
     static func save(_ key: String) throws {
         let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value.utf8.count <= 4_096,
-              !value.contains(where: { $0.isWhitespace || $0.isNewline }),
+        guard !value.isEmpty, value.utf8.count <= 512,
+              value.unicodeScalars.allSatisfy({ $0.value >= 33 && $0.value <= 126 }),
               let data = value.data(using: .utf8) else {
             throw AIReportError("Informe uma chave da API válida, sem espaços ou quebras de linha.")
         }

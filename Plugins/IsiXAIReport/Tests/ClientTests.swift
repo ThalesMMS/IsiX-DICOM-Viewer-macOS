@@ -9,7 +9,8 @@ enum ClientTests {
     static func run() async throws {
         try testMultipart()
         try await testHappyPath()
-        for scenario in [Scenario.incomplete, .failed, .remoteCancelled, .refusal, .noInterpreter, .invalidBox,
+        try await testNullableLocation()
+        for scenario in [Scenario.incomplete, .failed, .remoteCancelled, .errorField, .refusal, .noInterpreter, .invalidBox,
                          .wrongVolume, .extraKey, .missingNullableLocation, .malformedResponse] {
             try await testRejectedOutput(scenario)
         }
@@ -38,7 +39,7 @@ enum ClientTests {
     }
 
     private enum Scenario: String, Sendable {
-        case success, incomplete, failed, remoteCancelled, refusal, noInterpreter, invalidBox, wrongVolume,
+        case success, nullLocation, incomplete, failed, remoteCancelled, errorField, refusal, noInterpreter, invalidBox, wrongVolume,
              extraKey, missingNullableLocation, malformedResponse,
              cleanupFailure, waiting, cancelCleanupFailure, creationFailure
     }
@@ -111,6 +112,14 @@ enum ClientTests {
         if scenario == .malformedResponse {
             _ = try request("POST", "/v1/responses/resp_test/cancel", in: MockURLProtocol.router.requests)
         }
+    }
+
+    private static func testNullableLocation() async throws {
+        let setup = try prepare(.nullLocation)
+        defer { setup.finish() }
+        let result = try await analyze(setup)
+        try require(result.document.findings.first?.location == nil, "Explicit nullable location was rejected or invented")
+        try assertAllDeletes(MockURLProtocol.router.requests)
     }
 
     private static func testCleanupContinuesAfterFailure() async throws {
@@ -228,6 +237,11 @@ enum ClientTests {
             findings[0].removeValue(forKey: "location")
             report["findings"] = findings
         }
+        if scenario == .nullLocation {
+            var findings = report["findings"] as! [[String: Any]]
+            findings[0]["location"] = NSNull()
+            report["findings"] = findings
+        }
         let reportText = String(decoding: try JSONSerialization.data(withJSONObject: report), as: UTF8.self)
         var output: [[String: Any]] = []
         if scenario != .noInterpreter {
@@ -243,10 +257,12 @@ enum ClientTests {
         case .remoteCancelled: status = "cancelled"
         default: status = "completed"
         }
-        return try JSONSerialization.data(withJSONObject: [
+        var response: [String: Any] = [
             "id": "resp_test", "status": status,
             "model": "test-model", "output": output, "usage": ["input_tokens": 123, "output_tokens": 45]
-        ])
+        ]
+        if scenario == .errorField { response["error"] = ["code": "server_error"] }
+        return try JSONSerialization.data(withJSONObject: response)
     }
 
     private static func waitForPoll() async throws {

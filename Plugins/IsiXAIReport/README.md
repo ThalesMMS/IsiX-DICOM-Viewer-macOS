@@ -136,6 +136,9 @@ resposta pendente e apagar resposta, container e arquivo, independentemente
 do êxito das outras exclusões. Falhas de limpeza são informadas. Essas chamadas
 não substituem as políticas de retenção do provedor; background usa
 `store: true`, portanto o fluxo não é apropriado para uma exigência de ZDR.
+Se a conexão cair durante a criação de um recurso antes de o cliente receber
+seu identificador, não é possível excluí-lo explicitamente por esta execução;
+as expirações configuradas para arquivo e container continuam sendo relevantes.
 
 O cancelamento é cooperativo, inclui as operações de rede e a compressão, e
 pode levar alguns segundos enquanto a limpeza remota termina. Encerrar à força

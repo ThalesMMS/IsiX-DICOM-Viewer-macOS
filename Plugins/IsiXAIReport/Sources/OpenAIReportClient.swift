@@ -86,6 +86,10 @@ struct OpenAIReportClient: Sendable {
                 guard response.id == resources.responseID else {
                     throw AIReportError("A API retornou uma identificação de análise inconsistente.")
                 }
+                if response.error != nil {
+                    resources.responseFinished = ["completed", "failed", "cancelled", "incomplete"].contains(response.status)
+                    throw AIReportError("O serviço retornou um erro na análise. Nenhum rascunho ou ROI foi aceito.")
+                }
                 switch response.status {
                 case "completed":
                     resources.responseFinished = true
@@ -170,6 +174,9 @@ struct OpenAIReportClient: Sendable {
         let model: String?
         let output: [OutputItem]?
         let usage: Usage?
+        let error: ServiceError?
+
+        struct ServiceError: Decodable { let code: String? }
 
         struct OutputItem: Decodable {
             let type: String
@@ -261,8 +268,8 @@ struct OpenAIReportClient: Sendable {
               apiKey.unicodeScalars.allSatisfy({ $0.value >= 33 && $0.value <= 126 }) else {
             throw AIReportError("Informe uma chave de API válida, sem espaços ou quebras de linha.")
         }
-        guard clinicalContext.utf8.count <= 50_000 else {
-            throw AIReportError("O contexto clínico ultrapassa o limite de 50 mil bytes.")
+        guard clinicalContext.utf8.count <= 16_000 else {
+            throw AIReportError("O contexto clínico ultrapassa o limite de 16 mil bytes.")
         }
         guard !volume.volumeID.isEmpty, volume.volumeID.utf8.count <= 100,
               volume.columns > 0, volume.rows > 0, volume.slices > 0,

@@ -148,13 +148,14 @@ private final class AIReportSession {
             window.setBusy(true)
             window.setStatus("Lendo o volume e preparando o NIfTI…")
             task = try context.startTask(named: "Rascunho de TC por IA") { [weak self] progress in
+                guard let self else { throw CancellationError() }
                 do {
                     let prepared = try await Self.prepare(viewer: viewer, phase: phase,
                                                           window: windowLevel, progress: progress)
                     defer { try? prepared.removeTemporaryFiles() }
                     try Task.checkCancellation()
                     try await MainActor.run {
-                        guard let self, self.generation == runID, !self.isClosed else {
+                        guard self.generation == runID, !self.isClosed else {
                             throw CancellationError()
                         }
                         try prepared.binding.validate(viewer: self.sourceViewer())
@@ -165,16 +166,16 @@ private final class AIReportSession {
                         apiKey: apiKey, configuration: configuration) { [weak self] message in
                             try? progress.reportIndeterminate(message: message)
                             Task { @MainActor [weak self] in
-                                guard let self, self.generation == runID, !self.isClosed,
+                                guard let self, self.task != nil, self.generation == runID, !self.isClosed,
                                       self.sourceIsValid else { return }
                                 self.window.setStatus(message)
                             }
                         }
                     try Task.checkCancellation()
-                    try await self?.complete(answer, prepared: prepared, runID: runID)
+                    try await self.complete(answer, prepared: prepared, runID: runID)
                     progress.report(1, message: "Rascunho disponível para revisão")
                 } catch {
-                    await self?.failed(error, runID: runID)
+                    await self.failed(error, runID: runID)
                     throw error
                 }
             }
@@ -194,6 +195,7 @@ private final class AIReportSession {
     }
 
     private func complete(_ answer: AIReportRun, prepared: ExportedCTVolume, runID: UUID) throws {
+        try Task.checkCancellation()
         guard generation == runID, !isClosed else { throw CancellationError() }
         try prepared.binding.validate(viewer: sourceViewer())
         try answer.document.validate(for: prepared.descriptor)
@@ -234,7 +236,7 @@ private final class AIReportSession {
     }
 
     private func roi(for finding: AIReportFinding, viewer: IsiXViewer) throws -> IsiXROIID? {
-        if let id = roiIDs[finding.id], (try? viewer.roi(withID: id)) != nil { return id }
+        if let id = roiIDs[finding.id], try containsROI(id, viewer: viewer) { return id }
         guard let box = finding.location else { return nil }
         let colors: [Int: IsiXROIColor] = [
             4: .init(red: 1, green: 0.32, blue: 0.08),
@@ -248,6 +250,11 @@ private final class AIReportSession {
             comment: "Rascunho por IA. \(finding.description)"))
         roiIDs[finding.id] = created.id
         return created.id
+    }
+
+    private func containsROI(_ id: IsiXROIID, viewer: IsiXViewer) throws -> Bool {
+        do { _ = try viewer.roi(withID: id); return true }
+        catch IsiXPluginError.roiNotFound { return false }
     }
 
     private func applyAllROIs() throws {
@@ -285,7 +292,7 @@ private final class AIReportSession {
         guard !roiIDs.isEmpty else { return }
         let viewer = try resultViewer()
         for (key, id) in Array(roiIDs) {
-            if (try? viewer.roi(withID: id)) != nil { try viewer.removeROI(id) }
+            if try containsROI(id, viewer: viewer) { try viewer.removeROI(id) }
             roiIDs.removeValue(forKey: key)
         }
         viewer.setNeedsDisplay()

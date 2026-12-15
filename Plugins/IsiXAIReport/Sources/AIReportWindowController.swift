@@ -404,13 +404,13 @@ final class AIReportWindowController: NSWindowController, NSWindowDelegate,
         guard !isBusy, !didClose, isSourceAvailable, consentCheckbox.state == .on,
               let onAnalyze else { return }
         let key = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, key.utf8.count <= 4_096,
-              !key.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+        guard !key.isEmpty, key.utf8.count <= 512,
+              key.unicodeScalars.allSatisfy({ $0.value >= 33 && $0.value <= 126 }) else {
             showError(AIReportError("Informe uma chave da API válida, sem espaços ou quebras de linha."))
             return
         }
         let clinicalContext = clinicalContextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clinicalContext.utf8.count <= 20_000 else {
+        guard clinicalContext.utf8.count <= 16_000 else {
             showError(AIReportError("O contexto clínico está muito longo. Resuma as informações e não inclua identificadores."))
             return
         }
