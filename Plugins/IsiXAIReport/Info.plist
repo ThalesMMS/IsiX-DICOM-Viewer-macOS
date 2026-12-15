@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>org.isix.AIReport</string>
+    <key>CFBundleName</key><string>IsiXAIReport</string>
+    <key>CFBundleDisplayName</key><string>Rascunho por IA</string>
+    <key>CFBundleExecutable</key><string>IsiXAIReport</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSPrincipalClass</key><string>IsiXAIReport.AIReportPlugin</string>
+    <key>IsiXPluginAPIVersion</key><integer>1</integer>
+    <key>IsiXPluginCapabilities</key>
+    <array>
+        <string>viewer.read</string><string>viewer.volume</string>
+        <string>roi</string><string>roi.color</string><string>roi.attributes</string>
+        <string>roi.identity</string><string>task.indeterminate</string><string>report</string>
+    </array>
+</dict>
+</plist>

@@ -1,0 +1,47 @@
+name: AI report plugin
+
+on:
+  push:
+    branches: [horos, codex/ai-volume-report-plugin]
+    paths:
+      - 'Plugins/IsiXAIReport/**'
+      - 'IsiXPluginKit/**'
+      - 'tools/build-isix-example-plugin.py'
+      - 'tools/export-isix-plugin-kit.py'
+      - '.github/workflows/ai-report-plugin.yml'
+  pull_request:
+    paths:
+      - 'Plugins/IsiXAIReport/**'
+      - 'IsiXPluginKit/**'
+      - 'tools/build-isix-example-plugin.py'
+      - 'tools/export-isix-plugin-kit.py'
+      - '.github/workflows/ai-report-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-report-plugin-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: |
+            IsiXPluginKit
+            Plugins/IsiXAIReport
+            tools
+          persist-credentials: false
+      - name: Compile universal plugin and run offline tests
+        run: python3 Plugins/IsiXAIReport/build.py --arch universal --test
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: IsiXAIReport-universal
+          path: build/IsiXAIReport/IsiXAIReport.isixplugin.zip
+          if-no-files-found: error
+          retention-days: 30
