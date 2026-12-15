@@ -8,6 +8,7 @@ enum VolumeExportTests {
     static func run() async throws {
         try voxelOrderAndHeader()
         try obliqueShearedGeometry()
+        try roundedLongStackGeometry()
         try invalidInputsAreRejected()
         try sourceBindingRejectsOtherImages()
         try liveViewerBindingUsesRetainedSource()
@@ -79,6 +80,50 @@ enum VolumeExportTests {
             try expect((expected - actual).length < 0.00001, "oblique/sheared voxel maps to the correct relative physical point")
         }
         try expect(abs(m[2]) > 0 && abs(m[8]) > 0, "non-axial and shear terms remain nonzero")
+    }
+
+    private static func roundedLongStackGeometry() throws {
+        let h = sqrt(0.5)
+        let row = vector(h, 0, h)
+        let column = vector(0, 1, 0)
+        let step = row.cross(column) * -1.8 + row * 0.2
+        let source = try volume(columns: 3, rows: 2, slices: 500,
+                                row: row, column: column, step: step)
+        let roundedGeometries = source.geometries.map { original in
+            var geometry = original
+            let p = geometry.imagePosition
+            geometry.imagePosition = vector((p.x * 1000).rounded() / 1000,
+                                            (p.y * 1000).rounded() / 1000,
+                                            (p.z * 1000).rounded() / 1000)
+            return geometry
+        }
+        let rounded = try IsiXVolume(viewerID: source.viewerID, phase: source.phase,
+                                     columns: source.columns, rows: source.rows, voxels: source.voxels,
+                                     geometries: roundedGeometries, attributes: source.attributes)
+        let first = roundedGeometries[0].imagePosition
+        let firstPairStep = roundedGeometries[1].imagePosition - first
+        let last = roundedGeometries[rounded.slices - 1].imagePosition
+        try expect((first + firstPairStep * Double(rounded.slices - 1) - last).length > 0.05,
+                   "fixture reproduces accumulated error from rounded first-pair spacing")
+
+        let result = try CTVolumeExporter.export(rounded, window: .init(center: 40, width: 400))
+        defer { try? result.removeTemporaryFiles() }
+        let bytes = try uncompressed(result.fileURL)
+        let matrix = (0..<12).map { Double(f32(bytes, 280 + 4 * $0)) }
+        for index in roundedGeometries.indices {
+            let lps = roundedGeometries[index].imagePosition - first
+            let expected = vector(-lps.x, -lps.y, lps.z)
+            let actual = vector(matrix[2] * Double(index), matrix[6] * Double(index),
+                                matrix[10] * Double(index))
+            try expect((actual - expected).length < 0.002,
+                       "long oblique stack retains millimetre geometry despite decimal rounding")
+        }
+
+        var irregular = roundedGeometries
+        irregular[250].imagePosition.z += 0.1
+        try rejected("endpoint fit must still reject an irregular interior slice") {
+            try exportReplacing(rounded, geometries: irregular)
+        }
     }
 
     private static func invalidInputsAreRejected() throws {

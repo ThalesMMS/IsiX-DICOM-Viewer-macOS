@@ -177,7 +177,12 @@ enum CTVolumeExporter {
         let yAxis = first.columnDirection * first.rowSpacing
         let zAxis: IsiXVector3
         if volume.slices > 1 {
-            zAxis = volume.geometries[1].imagePosition - first.imagePosition
+            // DICOM decimal positions can be rounded independently at each
+            // slice. Extrapolating the first pair multiplies that rounding
+            // error over a long stack. Fit the endpoints, then validate every
+            // slice against this affine below; irregular stacks still fail.
+            zAxis = (volume.geometries[volume.slices - 1].imagePosition - first.imagePosition)
+                * (1.0 / Double(volume.slices - 1))
         } else {
             let depth = abs(first.sliceInterval) > 0 ? abs(first.sliceInterval) : abs(first.sliceThickness)
             guard depth.isFinite, depth > 0 else {

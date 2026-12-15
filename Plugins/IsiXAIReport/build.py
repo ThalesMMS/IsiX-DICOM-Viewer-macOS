@@ -61,7 +61,7 @@ def main():
                            optimize=True, extra=['-lz'], resources=resources, identity=args.identity)
     subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
     binary = bundle / 'Contents' / 'MacOS' / 'IsiXAIReport'
-    subprocess.run(['xcrun', 'lipo', '-verify_arch', *arches, str(binary)], check=True)
+    subprocess.run(['xcrun', 'lipo', str(binary), '-verify_arch', *arches], check=True)
     if (bundle / 'Contents' / 'Frameworks').exists():
         raise SystemExit('The plugin must use the host framework, never embed another copy.')
 
