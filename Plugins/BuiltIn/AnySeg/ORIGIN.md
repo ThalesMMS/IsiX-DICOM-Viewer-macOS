@@ -3,7 +3,7 @@
 | | |
 | --- | --- |
 | Source | https://github.com/ThalesMMS/IsiX-AnySeg-Plugin, branch `main` |
-| Revision | `96d424f024826f42d72ac4634c9b4f94cffe29ff` (2026-12-14) |
+| Revision | `413338be055e47054614db3cb09793a0edd947be` (2026-12-16) |
 | Licence | LGPL-3.0-only (`LICENSE`, `COPYING.LESSER` and `COPYING` in the repository) |
 | Copyright | 2026 Thales Matheus M Santos (ThalesMMS) |
 
@@ -11,7 +11,9 @@ AnySeg uses clicks or brush strokes in the planar viewer to preview a mask.
 Users can exclude areas with Option, propagate in both directions in the same
 phase, then apply editable ROIs in one batch. The plugin runs MedSAM2 memory
 encoding and attention locally in Swift and MLX. Research and education only.
-Users must confirm the notice before use. The first gesture downloads weights
+Before use, users must confirm that they accept the model terms. The prompt
+explains that MedMLX converted WangLab’s weights without retraining.
+The first gesture downloads weights
 from the pinned MedMLX revision on Hugging Face. The plugin checks the size
 and SHA-256 and caches the model in the app container. Images remain local.
 
@@ -20,7 +22,8 @@ and SHA-256 and caches the model in the app container. Images remain local.
 The store builder fetches this revision and runs `script/build.py` against the
 host's IsiXPluginKit API 1. The arm64 slice includes the Swift inference engine
 and MLX. The x86_64 slice explains the Apple silicon requirement. The plugin
-carries the Metal library, licensing notices and credits for the port. The
+carries the Metal library, credits for the port and the full MedMLX weights
+notice in `Contents/Resources/Licenses/MedSAM2-Weights-NOTICE.txt`. The
 host offers the registered viewer command through its toolbar and menu.
 
 ## Left out

@@ -100,10 +100,20 @@ final class ProcessGraph: @unchecked Sendable {
     @MainActor var currentBrowser: BrowserController? { BrowserController.currentBrowser() }
 }
 
+// The refresh scenarios here open a single stack.
+extension BrowserController {
+    var viewerOpener: BrowserController { self }
+    func fileTimePoints(of images: [Any]) -> [[Any]]? { nil }
+}
+
 // The graph keeps the viewer's window level (ViewerWindowLevel.swift) and its
 // colour tables (ViewerColourTables.swift), which these blocks never reach:
 // made, not used.
 final class PresetMenuCache: @unchecked Sendable {}
+final class ViewerStructureMeasurements {}
+enum ViewerBoneRemoval {
+    static func updateButton(in viewer: ViewerController) {}
+}
 final class ViewerSyncState: @unchecked Sendable {
     func lockPan(of view: NSView) -> CGPoint { .zero }
     func setLockPan(_ pan: CGPoint, of view: NSView) {}
@@ -135,13 +145,6 @@ final class ViewerRegistry: @unchecked Sendable {
 @MainActor enum ViewerStructureCommand {
     static func installBrush(in viewer: ViewerController) {}
 }
-
-// This harness exercises the viewer lifecycle without CT tools or ROI drawing.
-@MainActor enum ViewerBoneRemoval {
-    static func updateButton(in viewer: ViewerController) {}
-}
-
-@MainActor final class ViewerStructureMeasurements {}
 
 // The fusion's part for a viewer that goes (ViewerFusion.swift), tested there
 // too: the freed viewer ends its fusion, which the record shows.
@@ -410,6 +413,9 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 @property(retain) NSManagedObjectContext *managedObjectContext;
 @property(retain) NSString *harnessSOP;
 @property(retain) NSNumber *frameID;
+@property(retain) NSNumber *sliceLocation;
+- (NSNumber*) width;
+- (NSNumber*) height;
 - (NSString*) sopInstanceUID;
 @end
 
@@ -820,6 +826,8 @@ void HarnessInstall(void) {
 @end
 @implementation DicomImage
 - (NSString*) sopInstanceUID { return self.harnessSOP; }
+- (NSNumber*) width { return @128; }
+- (NSNumber*) height { return @128; }
 @end
 @implementation DCMPix
 @end

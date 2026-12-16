@@ -745,12 +745,24 @@ import IsiXStorage
         return OrderlyQuit(work: OrderlyQuit.Work(
             // Before the database window exists the agreement has nothing to
             // ask: a quit during the launch is not refused, whoever asks.
-            agrees: { [unowned self] asking in BrowserQuitAgreement(browser: self.browser).given(asking: asking) },
-            begin: { [unowned self] in self.beginQuitting() },
+            agrees: { [unowned self] asking in
+                // Drain the modal panel's temporary objects before AppKit
+                // enters its termination loop.
+                autoreleasepool { BrowserQuitAgreement(browser: self.browser).allowsQuit(asking: asking) }
+            },
+            begin: { [unowned self] in
+                self.processGraph.databaseIngest.stopScheduler()
+                // A database move may already have closed the viewers.
+                if self.browser?.horos_databaseIvar != nil {
+                    BrowserQuitAgreement(browser: self.browser).closeViewersAndDetachDatabase()
+                }
+                self.beginQuitting()
+            },
             // The incoming import stops at its own gate: ThreadsManager may not
             // list it yet, and an import left reading a file when exit()
             // destroys DCMTK crashed quitting.
-            stopImports: { [unowned self] in self.processGraph.databaseIngest.stop() },
+            stopImports: { IncomingImportGate.shared.stop() },
+            resumeImports: { IncomingImportGate.shared.reopen() },
             // exit() destroys DCMTK's static loggers while a listener thread
             // that is still running reads them: the listener reads its abort
             // only after waiting up to a second for an association, so a fixed

@@ -384,7 +384,9 @@ for name, signature in (('the SQL rebuild', REBUILD_SQL), ('the rebuild', 'func 
           '%s is not listed for quitting' % name)
 agreement = (root / 'Horos/Sources/BrowserQuitAgreement.swift').read_text()
 terminate = method(agreement, 'func given(asking: Bool) -> Bool {')
-check(0 <= terminate.find('DatabaseRebuildService.waitForRebuildsBeforeQuitting()') < terminate.find('ViewerController.closeAllWindows()'),
+allows = method(agreement, 'func allowsQuit(asking: Bool) -> Bool {')
+check('DatabaseRebuildService.waitForRebuildsBeforeQuitting()' in allows
+      and 0 <= terminate.find('guard allowsQuit(asking: asking) else { return false }') < terminate.find('closeViewersAndDetachDatabase()'),
       'quitting closes the viewers before it waits for the rebuilds')
 wait = method(rebuild, 'static func waitForRebuildsBeforeQuitting() -> Bool {')
 check('IndexRebuildsUnderWay.shared' in wait and '.stopModal(withCode: .OK)' in wait and '.modalPanel' in wait,

@@ -142,7 +142,8 @@ def compile_framework(folder, archs, include_host_interface=True, extra=()):
     if framework.exists():
         shutil.rmtree(framework)
     version = make_framework_skeleton(framework)
-    module = version / 'Modules' / f'{NAME}.swiftmodule'
+    # swiftc runs inside scratch. Keep its module outputs relative to the caller's directory.
+    module = version.absolute() / 'Modules' / f'{NAME}.swiftmodule'
     with tempfile.TemporaryDirectory() as scratch:
         thin = []
         for arch in archs:

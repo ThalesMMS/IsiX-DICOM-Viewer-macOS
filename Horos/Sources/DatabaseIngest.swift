@@ -520,11 +520,9 @@ struct DatabaseIngest: DICOMIngesting {
         }
     }
 
-    /// Quitting: refuses new imports, cancels those under way at once, and
-    /// tells the scheduler, which ends its timer on its own time. The process's
-    /// exit waits at the gate, not here.
-    func stop() {
-        IncomingImportGate.shared.stop()
+    /// The scheduler cannot restart. Stop it only once the gate is closed
+    /// and every admitted import has returned.
+    func stopScheduler() {
         let scheduler = scheduler
         Task { await scheduler.stop() }
     }

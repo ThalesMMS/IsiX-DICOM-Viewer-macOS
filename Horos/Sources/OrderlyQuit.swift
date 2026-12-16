@@ -73,8 +73,8 @@ enum QuitRoute: Sendable, Equatable {
 /// session the system waits for the application only so long and then cancels
 /// the log out, the restart or the shut down. The reference gives no figure
 /// for that wait; reports of it put it at about half a minute, and the shared
-/// limit is then half of that. What has not stopped by its deadline is left to
-/// the exit, as it was before.
+/// limit is then half of that. An import still reading at its deadline
+/// cancels the quit before the application gives up its database.
 struct QuitTimeLimits: Sendable, Equatable {
     /// What one stop may take.
     let each: TimeInterval
@@ -138,12 +138,13 @@ struct QuitTimeLimits: Sendable, Equatable {
         /// Whether quitting may go on. With `asking` false no question is put:
         /// what a question would protect is given up, as if Quit were answered.
         var agrees: @MainActor (_ asking: Bool) -> Bool
-        /// The first step once quitting is agreed: what is done at once on
-        /// the main thread, before any wait.
+        /// Commits to quitting once the last import has left.
         var begin: @MainActor () -> Void
         /// Refuses new imports of the incoming folder and cancels those under
         /// way, without waiting.
         var stopImports: @MainActor () -> Void
+        /// Lets subsequent imports in again if a reader did not stop in time.
+        var resumeImports: @MainActor () -> Void
         /// Stops the DICOM listeners and waits for their threads until the
         /// deadline; whether they ended.
         var stopListeners: @Sendable (_ deadline: Date) -> Bool
@@ -230,7 +231,6 @@ struct QuitTimeLimits: Sendable, Equatable {
             }
             phase = .stopping
         }
-        work.begin()
         work.stopImports()
 
         let limits = QuitTimeLimits.limits(for: route)
@@ -238,15 +238,25 @@ struct QuitTimeLimits: Sendable, Equatable {
         let stopListeners = work.stopListeners, cancelThreads = work.cancelThreads
         let waitForImports = work.waitForImports, fromMainRunLoop = work.fromMainRunLoop, log = work.log
         waits.async {
+            // A cancelled thread may still be in a synchronous file read.
+            // Keep the database, scheduler and listeners usable until the
+            // gate is both closed and empty. Never run destructors under it.
+            if !waitForImports(limits.deadline(since: start)) {
+                log("Import still reading at its deadline. Cancelling quit.")
+                fromMainRunLoop {
+                    self.work.resumeImports()
+                    self.phase = .idle
+                    self.work.reply(false)
+                }
+                return
+            }
+            onMainRunLoopSync { self.work.begin() }
             if !stopListeners(limits.deadline(since: start)) {
                 log("DICOM listener still running at its deadline; quitting anyway")
             }
             let threadsDeadline = limits.deadline(since: start)
             while cancelThreads() > 0, Date() < threadsDeadline {
                 Thread.sleep(forTimeInterval: 0.05)
-            }
-            if !waitForImports(limits.deadline(since: start)) {
-                log("incoming import still running at its deadline; quitting anyway")
             }
             fromMainRunLoop { self.stopsEnded() }
         }

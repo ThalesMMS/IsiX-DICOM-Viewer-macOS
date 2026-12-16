@@ -33,6 +33,22 @@ import Testing
 }
 
 @Suite struct DatabaseRefreshPlanTests {
+    @Test func lateOrPartialMovieUpdateKeepsTheCurrentMovie() {
+        let displayed = [[1, 2], [3, 4]]
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: displayed) == nil)
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: [[1, 2, 5], [3, 4]]) == nil)
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: [[1, 2, 3, 4, 5]]) == nil)
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: [[1, 2, 5], [3, 6, 7]]) == nil)
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: [[1, 3, 5], [2, 4, 6]]) == nil)
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: [[1, 2, 5], [3, 4, 5]]) == nil)
+    }
+
+    @Test func movieGrowthPreservesPhaseIdentityAndAppendsNewTimes() {
+        let displayed = [[3, 4], [1, 2]]
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: [[1, 5, 2], [6, 3, 4]]) == [1, 0])
+        #expect(DatabaseRefreshPlan.movieOrder(displayed: displayed, proposed: [[5, 6], [3, 4], [1, 2]]) == [1, 2, 0])
+    }
+
     @Test func noListRebuildsTheSeriesList() {
         let plan = DatabaseRefreshPlan.plan(newImages: nil as [Int]?, showsAnImage: true,
                                             isOfOpenSeries: { _ in true }, isOfSamePatient: { _ in true })

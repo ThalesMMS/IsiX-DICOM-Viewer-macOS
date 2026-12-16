@@ -9,6 +9,8 @@ Modules folder out when it embeds the framework in the application
 an SDK. With a framework compiled by swiftc and laid out in those places,
 the test checks that:
 
+- --swiftc with a relative output path keeps the private modules under host
+  and exports only the public interface to the SDK;
 - the build product exports, with the configuration in SDK.json taken from
   its folder (Debug or Release), and only the public interface;
 - the embedded copy, made as Xcode's embedding makes it (without Modules), is
@@ -21,7 +23,6 @@ When this checkout has them, the same is checked on the real Debug build
 product and on the framework embedded in the development application.
 """
 from pathlib import Path
-import importlib.util
 import json
 import shutil
 import subprocess
@@ -44,17 +45,22 @@ def export(framework, output):
                           capture_output=True, text=True, timeout=120)
 
 
-def check_exports(framework, output, configuration, tag):
-    result = export(framework, output)
-    check(result.returncode == 0, f'{tag}: refused: {result.stderr[-1000:]}')
-    if result.returncode != 0:
-        return
+def check_sdk(output, configuration, tag):
     description = json.loads((output / 'SDK.json').read_text())
     check(description['configuration'] == configuration, f'{tag}: configuration {description["configuration"]}')
     module = output / f'{NAME}.framework' / 'Modules' / f'{NAME}.swiftmodule'
     names = sorted(p.name for p in module.iterdir())
-    check(names and all(n.endswith(('.swiftinterface', '.swiftdoc')) and '.private.' not in n for n in names),
+    interfaces = [n for n in names if n.endswith('.swiftinterface')]
+    check(interfaces and interfaces == description['interfaces'], f'{tag}: interfaces {interfaces}')
+    check(all(n.endswith(('.swiftinterface', '.swiftdoc')) and '.private.' not in n for n in names),
           f'{tag}: the SDK module holds {names}')
+
+
+def check_exports(framework, output, configuration, tag):
+    result = export(framework, output)
+    check(result.returncode == 0, f'{tag}: refused: {result.stderr[-1000:]}')
+    if result.returncode == 0:
+        check_sdk(output, configuration, tag)
 
 
 def check_embedded_refused(framework, output, tag):
@@ -70,13 +76,16 @@ if shutil.which('xcrun') is None:
     sys.stderr.write('needs xcrun (Xcode command line tools)\n')
     sys.exit(2)
 
-spec = importlib.util.spec_from_file_location('exporter', TOOL)
-exporter = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(exporter)
-
 with tempfile.TemporaryDirectory(prefix='export-isix-plugin-kit-') as temporary:
     work = Path(temporary)
-    built = exporter.compile_framework(work / 'compiled', ['arm64'])
+    subprocess.run([sys.executable, str(TOOL), '--swiftc', '--archs', 'arm64', '--keep-host-interface',
+                    '--output', 'compiled'], cwd=work, check=True, stdout=subprocess.DEVNULL)
+    check_sdk(work / 'compiled', 'swiftc', 'relative output')
+    built = work / 'compiled' / 'host' / f'{NAME}.framework'
+    module = built / 'Modules' / f'{NAME}.swiftmodule'
+    for suffix in ('swiftinterface', 'private.swiftinterface', 'swiftmodule'):
+        path = module / f'arm64-apple-macos.{suffix}'
+        check(path.is_file() and path.stat().st_size > 0, f'missing host module: {path.name}')
 
     product = work / 'build' / 'Build' / 'Products' / 'Debug' / f'{NAME}.framework'
     shutil.copytree(built, product, symlinks=True)

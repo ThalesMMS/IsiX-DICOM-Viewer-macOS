@@ -117,8 +117,14 @@ struct MediaVolumeScan {
 
         thread.status = NSLocalizedString("Scanning directories...", comment: "")
         timing.begin("listing")
+        guard !thread.isCancelled else { return false }
         guard let medium = MediaScanRules.FileSetDirectory(path) else { return false }
-        let listed = FileManager.default.enumerator(atPath: path, filesOnly: true).allObjects.compactMap { $0 as? String }
+        let enumerator = FileManager.default.enumerator(atPath: path, filesOnly: true)
+        var listed: [String] = []
+        while !thread.isCancelled, let entry = enumerator.nextObject() {
+            if let name = entry as? String { listed.append(name) }
+        }
+        guard !thread.isCancelled else { return false }
         let allpaths = NSMutableArray(array: (path as NSString).strings(byAppendingPaths: listed))
         timing.end("listing", count: allpaths.count, noun: "file")
         let pathsToScanAnyway = NSMutableArray()
@@ -137,7 +143,9 @@ struct MediaVolumeScan {
                 timing.begin("reading the index for")
                 // The reader has DCMTK's refusals as errors and raises nothing;
                 // the index is written by Core Data, which raises.
+                guard !thread.isCancelled else { return false }
                 let index = DicomdirReader().read(at: dicomdirPath, withPaths: listedPaths)
+                guard !thread.isCancelled else { return false }
                 pathsToScanAnyway.addObjects(from: index.pathsToScanAnyway)
                 HorosObjCException.logged("-[DicomDatabase(Scan) scanAtPath:isVolume:]", stack: true) {
                     images = self.indexing(entries: index.entries)
@@ -182,6 +190,7 @@ struct MediaVolumeScan {
 
                 var start = Date.timeIntervalSinceReferenceDate
                 for i in 0..<allpaths.count {
+                    guard !thread.isCancelled else { return false }
                     if Date.timeIntervalSinceReferenceDate - start > 0.5 || i == allpaths.count - 1 {
                         thread.progress = CGFloat(1.0 * Double(i) / Double(allpaths.count))
                         start = Date.timeIntervalSinceReferenceDate
@@ -194,6 +203,7 @@ struct MediaVolumeScan {
                     if MediaScanRules.skipsWhenScanning(path) { continue }
                     if !medium.contains(path) { continue }
 
+                    guard !thread.isCancelled else { return false }
                     examined += 1
 
                     if DicomFile.isDICOMFile(path) {
@@ -202,6 +212,7 @@ struct MediaVolumeScan {
                             dicomFilePaths.add(path)
                         }
                     } else if ArchiveImportLedger.isArchiveName(path) {
+                        guard !thread.isCancelled else { return false }
                         thread.enterOperation()
                         thread.status = NSLocalizedString("Processing ZIP file...", comment: "")
 
@@ -241,6 +252,7 @@ struct MediaVolumeScan {
                 }
             }
 
+            guard !thread.isCancelled else { return false }
             let foundByScan = dicomFilePaths.count
             timing.end("reading", count: examined, noun: "file")
 
@@ -260,7 +272,7 @@ struct MediaVolumeScan {
                   (path as NSString).lastPathComponent, allpaths.count, namedByIndex, foundByScan, images.count)
         }
 
-        if images.isEmpty {
+        if thread.isCancelled || images.isEmpty {
             return false
         }
 

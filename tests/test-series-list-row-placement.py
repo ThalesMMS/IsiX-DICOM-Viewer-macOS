@@ -9,7 +9,8 @@ row stayed empty. Auto Layout sizes the matrix from its intrinsic size, which
 has to follow the list when it changes length. The floating panel is a column at the side of the screen on
 any edge, so its list stays a column. The real geometry of the matrix and the
 real SeriesListLayout run on AppKit views; the viewer's fill and layout calls
-are read from ViewerController.m.
+are read from ViewerController.m. Two consecutive gestures at the edge must
+leave the strip in bounds when AppKit runs deferred scroll callbacks.
 
 `<git revision>` as an optional argument reads the three sources from that
 revision, the negative control.
@@ -98,6 +99,36 @@ GEOMETRY
 
 let count = 5
 
+/// Use the scroll view directly in an offscreen window. Nothing is posted
+/// to the system or to the application event queue.
+@MainActor func checkEdgeGestures(_ scroll: NSScrollView, _ step: String, row: Bool) {
+    func send(_ phase: CGScrollPhase) {
+        let delta: Int32 = phase == .ended ? 0 : 90
+        let data = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                           wheel1: row ? 0 : delta, wheel2: row ? delta : 0, wheel3: 0)!
+        data.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+        scroll.scrollWheel(with: NSEvent(cgEvent: data)!)
+    }
+    let clip = scroll.contentView
+    // Start just inside the document so ignoring the events cannot pass.
+    let start = row ? NSPoint(x: 4, y: 0) : NSPoint(x: 0, y: 4)
+    clip.scroll(to: start)
+    check(clip.bounds.origin == start, "\(step): the list can scroll along its strip")
+    for phase in [CGScrollPhase.began, .changed, .changed] {
+        send(phase)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+    }
+    // A second gesture can cancel a pending bounce before its block runs.
+    // There must be no turn of the run loop between these two events.
+    send(.ended)
+    send(.began)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+    check(clip.bounds.origin == .zero, "\(step): a new gesture at the edge stays in bounds")
+    send(.ended)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+    check(clip.bounds.origin == .zero, "\(step): no delayed bounce after the gesture ends")
+}
+
 /// The whole list as the user sees it: every cell drawn, and a click at the
 /// centre of each finds that cell.
 @MainActor func checkList(_ m: Matrix, _ step: String, row: Bool) {
@@ -142,11 +173,16 @@ let count = 5
     check(row ? clip.bounds.minY == 0 : clip.bounds.minX == 0,
           "\(step): the list does not move across its strip (\(clip.bounds.origin))")
     check(row ? clip.bounds.minX == 30 : clip.bounds.minY == 30, "\(step): the list moves along its strip (\(clip.bounds.origin))")
-    check(row ? scroll.verticalScrollElasticity == .none : scroll.horizontalScrollElasticity == .none,
-          "\(step): the list does not bounce across its strip")
     scroll.frame = shown
     scroll.tile()
     scrollTo(m, 0)
+    for style in [NSScroller.Style.legacy, .overlay] {
+        scroll.scrollerStyle = style
+        scroll.tile()
+        checkEdgeGestures(scroll, "\(step) (scroller \(style.rawValue))", row: row)
+    }
+    check(scroll.verticalScrollElasticity == .none && scroll.horizontalScrollElasticity == .none,
+          "\(step): the list must not queue a bounce on either axis before changing windows")
 }
 
 @main struct Check {
@@ -154,6 +190,9 @@ let count = 5
         NSApplication.shared.setActivationPolicy(.prohibited)
         // Shorter than the list either way, so reaching the last thumbnail scrolls.
         let split = NSSplitView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        let window = NSWindow(contentRect: split.frame, styleMask: .borderless, backing: .buffered, defer: true)
+        window.contentView!.addSubview(split)
+        defer { window.orderOut(nil) }
         let dock = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 300))
         let image = NSView(frame: NSRect(x: 109, y: 0, width: 191, height: 300))
         split.isVertical = true
@@ -190,10 +229,37 @@ let count = 5
         layOutShown(m, count, .left, floating: false)
         check(m.numberOfRows == count && m.numberOfColumns == 1, "docked left: one column")
         checkList(m, "docked left", row: false)
+
+        // The database replaces its matrix contents when the selected study
+        // changes. Both scroller styles must still reach the last thumbnail.
+        for style in [NSScroller.Style.legacy, .overlay] {
+            let browser = NSScrollView(frame: NSRect(x: 0, y: 0, width: 140, height: 240))
+            browser.scrollerStyle = style
+            browser.hasVerticalScroller = true
+            browser.constrainThumbnailScrolling()
+            let thumbnails = NSMatrix(frame: browser.bounds, mode: .listModeMatrix,
+                                      cellClass: NSButtonCell.self, numberOfRows: 1, numberOfColumns: 1)
+            browser.documentView = thumbnails
+            thumbnails.cellSize = NSSize(width: 100, height: 80)
+            thumbnails.renewRows(count, columns: 1)
+            thumbnails.sizeToCells()
+            browser.tile()
+            thumbnails.selectCell(atRow: count - 1, column: 0)
+            thumbnails.scrollCellToVisible(atRow: count - 1, column: 0)
+            check(browser.documentVisibleRect.contains(thumbnails.cellFrame(atRow: count - 1, column: 0)),
+                  "the browser scrolls to the selected thumbnail")
+            check(browser.horizontalScrollElasticity == .none && browser.verticalScrollElasticity == .none,
+                  "rebuilding the database matrix must not restore bounce")
+        }
         print("PASS: docked top and bottom rows and the floating column draw and click all \(count) thumbnails")
     }
 }
 '''.replace('GEOMETRY', geometry)
+
+# Keep the viewer regression runnable on revisions before the database
+# shared its elasticity policy. The database assertions still apply.
+if revision and 'func constrainThumbnailScrolling()' not in layout:
+    driver = driver.replace('browser.constrainThumbnailScrolling()', '')
 
 with tempfile.TemporaryDirectory(prefix='horos-series-list-row-placement-') as folder:
     folder = Path(folder)
@@ -205,6 +271,9 @@ with tempfile.TemporaryDirectory(prefix='horos-series-list-row-placement-') as f
     outcome = subprocess.run([str(folder / 'series-list-row-placement')])
     if outcome.returncode:
         sys.exit(outcome.returncode)
+
+if 'horos_thumbnailsScrollView?.constrainThumbnailScrolling()' not in read('Horos/Sources/BrowserController+Window.swift'):
+    fail('the database window does not constrain its thumbnail matrix')
 
 # The viewer builds the list through the same entry points: it lays the list
 # out for where it is shown and fills and scrolls to cells by list position.

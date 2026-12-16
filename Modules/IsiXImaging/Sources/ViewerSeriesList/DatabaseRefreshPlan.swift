@@ -41,4 +41,29 @@ public struct DatabaseRefreshPlan: Equatable, Sendable {
         }
         return plan
     }
+
+    /// Refresh a movie only when it has grown and each original phase is
+    /// still identifiable by its frames. Keep the operator's phase order
+    /// even if newly arrived files sort before the ones already displayed.
+    public static func movieOrder<Frame: Hashable>(displayed: [[Frame]], proposed: [[Frame]]) -> [Int]? {
+        guard displayed.count > 1, proposed.count >= displayed.count,
+              let length = proposed.first?.count, length > 0,
+              proposed.allSatisfy({ $0.count == length }),
+              proposed.count * length > displayed.reduce(0, { $0 + $1.count }) else { return nil }
+
+        var phaseOf: [Frame: Int] = [:]
+        for (index, frames) in proposed.enumerated() {
+            for frame in frames {
+                guard phaseOf.updateValue(index, forKey: frame) == nil else { return nil }
+            }
+        }
+        var order: [Int] = []
+        var matched = Set<Int>()
+        for frames in displayed {
+            guard let first = frames.first, let phase = phaseOf[first], matched.insert(phase).inserted,
+                  frames.allSatisfy({ phaseOf.removeValue(forKey: $0) == phase }) else { return nil }
+            order.append(phase)
+        }
+        return order + proposed.indices.filter { !matched.contains($0) }
+    }
 }

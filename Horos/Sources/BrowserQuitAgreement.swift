@@ -52,7 +52,16 @@ import AppKit
     /// Nil before the application has its database window.
     let browser: BrowserController?
 
+    /// A database move needs the database detached as soon as the user agrees.
     func given(asking: Bool) -> Bool {
+        guard allowsQuit(asking: asking) else { return false }
+        closeViewersAndDetachDatabase()
+        return true
+    }
+
+    /// The regular quit can still be refused by AppKit or a busy reader.
+    /// Leave the viewers and their databases intact until the gate drains.
+    func allowsQuit(asking: Bool) -> Bool {
         // No database window yet: nothing is under way that a question would
         // protect, and nothing to close or save.
         guard let browser else { return true }
@@ -62,20 +71,6 @@ import AppKit
             return false
         }
         if !DatabaseRebuildService.waitForRebuildsBeforeQuitting() { return false }
-        ViewerController.closeAllWindows()
-
-        let shown = browser.horos_databaseIvar
-        _ = shown?.save(nil)
-        // The other local databases the list has rows of, which a search
-        // across the databases added: the list keeps them open, nothing
-        // closes them before the application ends, and only a database that
-        // closes saves by itself.
-        FederatedStudySearch.saveOrigins(of: (browser.horos_outlineViewArray ?? []) + (browser.horos_originalOutlineViewArray ?? []),
-                                         besides: shown)
-        // And those no row is of any longer: the ones the patient history
-        // or a viewer closed just above was the last to hold.
-        FederatedStudySearch.saveOpenDatabases(besides: shown)
-
         if asking && (ThreadsManager.default()?.threadsCount() ?? 0) > 0 {
             let alert = NSAlert()
             alert.messageText = NSLocalizedString("Background Operations", comment: "")
@@ -84,12 +79,11 @@ import AppKit
             alert.addButton(withTitle: NSLocalizedString("Quit", comment: ""))
 
             // The alert closes by itself once the operations have ended.
-            let timer = Timer(timeInterval: 0.3, target: browser, selector: #selector(BrowserController.shouldTerminateCallback(_:)), userInfo: alert, repeats: true)
+            let timer = Timer(timeInterval: 0.3, target: browser, selector: #selector(BrowserController.shouldTerminateCallback(_:)), userInfo: nil, repeats: true)
             RunLoop.current.add(timer, forMode: .modalPanel)
+            defer { timer.invalidate() }
 
             let response = alert.runModal()
-
-            timer.invalidate()
 
             if (ThreadsManager.default()?.threadsCount() ?? 0) > 0 && response == .alertFirstButtonReturn {
                 return false
@@ -108,8 +102,19 @@ import AppKit
             }
         }
 
-        browser.database = nil
-
         return true
+    }
+
+    func closeViewersAndDetachDatabase() {
+        guard let browser else { return }
+        ViewerController.closeAllWindows()
+        let shown = browser.horos_databaseIvar
+        _ = shown?.save(nil)
+        // Save both the databases represented by search rows and those
+        // last held by a viewer or the patient history.
+        FederatedStudySearch.saveOrigins(of: (browser.horos_outlineViewArray ?? []) + (browser.horos_originalOutlineViewArray ?? []),
+                                         besides: shown)
+        FederatedStudySearch.saveOpenDatabases(besides: shown)
+        browser.database = nil
     }
 }

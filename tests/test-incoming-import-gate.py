@@ -88,21 +88,34 @@ check(re.search(r'if IncomingImportGate\.shared\.isStopped \{\s*return\s*\}', sc
 check('onMainRunLoop' in schedule and 'yieldsToViewers' in schedule[schedule.index('onMainRunLoop'):],
       'a request no longer asks about the viewers on the main run loop')
 scan = body(admission, 'private func importAdmittedFilesFromIncomingDir(')
-check(re.search(r'if !scanFailed, enumer\.nextObject\(\) != nil', scan) and 'scanFailed = true' in scan,
-      'a scan that raised asks for the next pass at once, and the passes never end')
+
+
+def guards_next_pass(source):
+    # A link replaced by a copy needs another pass even at the end of the
+    # enumeration. Both reasons to retry must be behind the failure check.
+    source = re.sub(r'//[^\n]*', '', source)
+    return 'scanFailed = true' in source and re.search(
+        r'if\s+!scanFailed,\s*replacedLinks\s*\|\|\s*enumer\.nextObject\(\)\s*!=\s*nil\s*\{\s*'
+        r'ingest\.requestImport\(of: database\)', source) is not None
+
+
+check(guards_next_pass(scan), 'a failed scan must suppress both reasons to request another pass')
+check(not guards_next_pass(scan.replace('!scanFailed,', '')),
+      'the next-pass check accepts a scan without the failure guard')
 ready = body(ingest, 'func isReadyForPass() -> Bool {')
 check('IncomingImportGate.shared.isStopped' in ready, 'a request waiting in the scheduler still starts a pass once quitting has begun')
-quit = body(ingest, 'func stop() {')
-check(-1 < quit.find('IncomingImportGate.shared.stop()') < quit.find('scheduler.stop()'),
-      'quitting does not close the gate at once, before it tells the scheduler')
+check('scheduler.stop()' in body(ingest, 'func stopScheduler() {'),
+      'the scheduler does not stop after draining imports')
 
 controller = class_text('AppController')
 # The rest of quitting is ApplicationLifecycle's, which says what each stop
 # does, and the order of the stops is OrderlyQuit's, the same for every route.
 work = body(controller, 'private func makeQuit() -> OrderlyQuit')
 check(work, 'the stops of quitting not found')
-check('stopImports: { [unowned self] in self.processGraph.databaseIngest.stop() }' in work,
-      'quitting does not stop the incoming import at its gate')
+check('stopImports: { IncomingImportGate.shared.stop() }' in work
+      and 'resumeImports: { IncomingImportGate.shared.reopen() }' in work
+      and 'databaseIngest.stopScheduler()' in body(work, 'begin:'),
+      'stopping the gate must be reversible until the import has ended')
 check('waitForImports: { deadline in IncomingImportGate.shared.waitUntilIdle(before: deadline) }' in work,
       'quitting does not wait for the incoming import at its gate')
 threads = work[work.find('cancelThreads:'):work.find('waitForImports:')]
@@ -114,9 +127,9 @@ listeners = proceed.find('if !stopListeners(')
 loop = proceed.find('while cancelThreads() > 0')
 wait = proceed.find('if !waitForImports(')
 ended = proceed.find('self.stopsEnded()')
-check(-1 < stop < listeners, 'quitting does not stop the incoming import first')
-check(-1 < listeners < loop < wait < ended,
-      'quitting does not wait for the incoming import after the threads and before the reply that lets AppKit terminate')
+begin = proceed.find('self.work.begin()')
+check(-1 < stop < wait < begin < listeners < loop < ended,
+      'quitting must drain imports before detaching the database, stopping services and replying')
 
 project = (root / 'Horos.xcodeproj/project.pbxproj').read_text(encoding='latin1')
 check('IncomingImportGate.swift in Sources' in project, 'IncomingImportGate.swift is not in the application target')
@@ -284,6 +297,13 @@ check(admitted.find('HorosObjCException.caught') < admitted.find('.leave(admissi
       'an exception of what is admitted never gives the admission back')
 scan = source_text('MediaVolumeScan')
 check('ingest.whileAdmitted { scanned() } ?? false' in scan, 'the scan of a medium passes no gate')
+listing = body(scan, 'private func scanned()')
+files = body(listing, 'for i in 0..<allpaths.count')
+cancel = 'guard !thread.isCancelled else { return false }'
+check('while !thread.isCancelled, let entry = enumerator.nextObject()' in listing
+      and 0 <= files.find(cancel) < files.find('continue') < files.find('if !medium.contains(path)')
+      < files.find(cancel, files.find('if !medium.contains(path)')) < files.find('DicomFile.isDICOMFile(path)'),
+      'cancellation must interrupt enumeration, skipped entries and the next DICOM probe')
 job = source_text('MediaImportJob')
 check('ingest.whileAdmitted { importing() } ?? MediaImportOutcome(stopped: true)' in job, 'the copy passes no gate')
 check('ingest.asPartOfAdmittedImport {' in body(job, 'func index(_ batch: MediaImportBatch)'), 'a batch of the copy passes no gate')

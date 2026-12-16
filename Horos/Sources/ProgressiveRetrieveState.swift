@@ -165,15 +165,19 @@ final class ProgressiveRetrieveState {
 
         let movieIndex = Int(viewer.horos_curMovieIndex)
         let firstObject = viewer.horos_fileList(at: movieIndex)?.firstObject as? DicomImage
-        let openSeries = firstObject?.series?.objectID
+        let phaseCount = max(Int(viewer.horos_maxMovieIndex), 1)
+        // A later batch may complete a phase other than the active one.
+        let openSeries = Set((0..<phaseCount).compactMap { time in
+            (viewer.horos_fileList(at: time)?.firstObject as? DicomImage)?.series?.objectID
+        })
         let patient = firstObject?.series?.study?.patientUID
 
         let plan = DatabaseRefreshPlan.plan(
             newImages: newImages.map { $0.map { $0 as? DicomImage } },
             showsAnImage: firstObject != nil,
             isOfOpenSeries: { image in
-                guard let id = image?.series?.objectID, let openSeries else { return false }
-                return id.isEqual(to: openSeries)
+                guard let id = image?.series?.objectID else { return false }
+                return openSeries.contains(id)
             },
             isOfSamePatient: { image in
                 guard let a = image?.series?.study?.patientUID, let patient else { return false }
@@ -207,18 +211,27 @@ final class ProgressiveRetrieveState {
             let shownIndex = curImage
 
             if let browser = viewer.sessionGraph.processGraph.currentBrowser {
-                let children = browser.childrenArray(firstObject?.series) ?? []
-                _ = browser.openViewer(fromImages: [children], movie: false, viewer: viewer, keyImagesOnly: false, tryToFlipData: true)
+                if phaseCount > 1 {
+                    guard let movie = updatedMovie(viewer, phaseCount: phaseCount, browser: browser) else {
+                        coalescer?.applied(at: Date.timeIntervalSinceReferenceDate)
+                        return true
+                    }
+                    _ = browser.openViewer(fromImages: movie, movie: true, viewer: viewer, keyImagesOnly: false, tryToFlipData: false)
+                } else {
+                    let children = browser.childrenArray(firstObject?.series) ?? []
+                    _ = browser.openViewer(fromImages: [children], movie: false, viewer: viewer, keyImagesOnly: false, tryToFlipData: true)
+                }
             }
             coalescer?.applied(at: Date.timeIntervalSinceReferenceDate)
 
-            // The series comes back as one stack or, held in several
-            // multi-frame files, with a time a file, one more with each file
-            // that arrives: the image shown is looked for in every time, and
-            // the instances are counted over all of them.
+            // The same SOP can contribute different frames to several phases.
             let times = (0..<max(Int(viewer.horos_maxMovieIndex), 1)).map { time in (viewer.horos_fileList(at: time) ?? []).compactMap { $0 as? DicomImage } }
             let sops = times.map { $0.map { $0.sopInstanceUID() ?? "" } }
-            let time = (shownSOP.isEmpty ? nil : sops.firstIndex { $0.contains(shownSOP) }) ?? min(movieIndex, times.count - 1)
+            let time = (shownSOP.isEmpty ? nil : times.indices.first { time in
+                times[time].indices.contains { index in
+                    sops[time][index] == shownSOP && Int(times[time][index].frameID?.int32Value ?? 0) == shownFrame
+                }
+            }) ?? min(movieIndex, times.count - 1)
             if !shownSOP.isEmpty && !times[time].isEmpty {
                 if time != Int(viewer.horos_curMovieIndex) { viewer.setMovieIndex(Int16(truncatingIfNeeded: time)) }
                 let frames = times[time].map { $0.frameID ?? NSNumber(value: 0) }
@@ -228,11 +241,69 @@ final class ProgressiveRetrieveState {
                     viewer.adjustSlider()
                 }
             }
-            RetrieveViewing.shared.localCountChanged(studyUID: viewer.currentStudy()?.studyInstanceUID ?? "",
-                                                     seriesUID: viewer.currentSeries()?.seriesDICOMUID ?? "",
-                                                     localCount: RetrieveViewing.uniqueInstanceCount(ofImages: times.flatMap { $0 }))
+            if openSeries.count > 1 {
+                for rows in times {
+                    guard let series = rows.first?.series else { continue }
+                    RetrieveViewing.shared.localCountChanged(studyUID: series.study?.studyInstanceUID ?? "",
+                                                             seriesUID: series.seriesDICOMUID ?? "",
+                                                             localCount: RetrieveViewing.uniqueInstanceCount(ofImages: rows))
+                }
+            } else {
+                RetrieveViewing.shared.localCountChanged(studyUID: viewer.currentStudy()?.studyInstanceUID ?? "",
+                                                         seriesUID: viewer.currentSeries()?.seriesDICOMUID ?? "",
+                                                         localCount: RetrieveViewing.uniqueInstanceCount(ofImages: times.flatMap { $0 }))
+            }
         }
         return true
+    }
+
+    private struct Frame: Hashable {
+        let sop: String
+        let number: Int
+    }
+
+    /// The open movie can be a selection of series or the times of a single
+    /// series. Reconstruct it in full before replacing any of its images.
+    /// An unchanged batch or an incomplete phase leaves the window intact.
+    private func updatedMovie(_ viewer: ViewerController, phaseCount: Int, browser: BrowserController) -> [[DicomImage]]? {
+        var displayed: [[DicomImage]] = []
+        var series: [DicomSeries] = []
+        for time in 0..<phaseCount {
+            guard let rows = viewer.horos_fileList(at: time) as? [DicomImage], let owner = rows.first?.series,
+                  rows.allSatisfy({ $0.series?.objectID == owner.objectID }) else { return nil }
+            displayed.append(rows)
+            series.append(owner)
+        }
+        let distinct = Set(series.map { $0.objectID }).count
+        var proposed: [[DicomImage]] = []
+        if distinct == 1 {
+            guard let rows = browser.childrenArray(series[0]) as? [DicomImage] else { return nil }
+            if let times = browser.viewerOpener.fileTimePoints(of: rows) as? [[DicomImage]] {
+                proposed = times
+            } else {
+                let groups = SeriesSplitting.movieGroups(sliceLocations: rows.map { $0.sliceLocation?.floatValue ?? 0 })
+                proposed = groups.map { $0.map { rows[$0] } }
+            }
+        } else {
+            guard distinct == phaseCount else { return nil }
+            for owner in series {
+                guard let rows = browser.childrenArray(owner) as? [DicomImage] else { return nil }
+                proposed.append(rows)
+            }
+        }
+
+        let sizes = proposed.map { $0.map {
+            FourDSeriesSelection.ImageSize(columns: $0.width()?.intValue ?? 0, rows: $0.height()?.intValue ?? 0)
+        } }
+        guard FourDSeriesSelection.check(sizes, maximum: Int(MAX4D)) == .accepted,
+              sizes[0][0].columns > 0, sizes[0][0].rows > 0 else { return nil }
+        func frames(_ rows: [DicomImage]) -> [Frame] {
+            rows.map { Frame(sop: $0.sopInstanceUID() ?? "", number: Int($0.frameID?.int32Value ?? 0)) }
+        }
+        let candidates = proposed.map(frames)
+        guard !candidates.contains(where: { $0.contains(where: { $0.sop.isEmpty }) }),
+              let order = DatabaseRefreshPlan.movieOrder(displayed: displayed.map(frames), proposed: candidates) else { return nil }
+        return order.map { proposed[$0] }
     }
 
     /// Refreshes `viewer` again `delay` seconds later with the same images.

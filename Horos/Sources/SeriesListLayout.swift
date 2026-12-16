@@ -12,6 +12,16 @@
 
 import AppKit
 
+extension NSScrollView {
+    /// A thumbnail matrix can change size or move between windows while
+    /// AppKit still has a bounce queued for its old bounds. Keep scrolling
+    /// within the document so that animation cannot move the new selection.
+    func constrainThumbnailScrolling() {
+        horizontalScrollElasticity = .none
+        verticalScrollElasticity = .none
+    }
+}
+
 /// Where the viewer's series list sits. The list is the strip of
 /// series thumbnails beside the image; it can dock on any edge, and the choice
 /// is a preference so it survives a relaunch.
@@ -71,6 +81,7 @@ public final class SeriesListLayout: NSObject {
                              floating: Bool, visible: Bool, thumbnailWidth: CGFloat,
                              placement: SeriesListPlacement) {
         guard splitView.subviews.count == 2 else { return }
+        scrollView.constrainThumbnailScrolling()
         // The dock is wherever the list already lives; before the first
         // placement it is the historical first subview. The other pane is the
         // image, and it is never removed.
@@ -112,10 +123,6 @@ public final class SeriesListLayout: NSObject {
         let row = placement.isHorizontalStrip && !floating
         scrollView.hasHorizontalScroller = row
         scrollView.hasVerticalScroller = !row
-        // The list moves along its strip only: a column never slides or
-        // bounces sideways, nor a row up and down.
-        scrollView.horizontalScrollElasticity = row ? .automatic : .none
-        scrollView.verticalScrollElasticity = row ? .none : .automatic
         scrollView.frame = dock.bounds
         splitView.dividerStyle = floating ? .thin : .thick
     }

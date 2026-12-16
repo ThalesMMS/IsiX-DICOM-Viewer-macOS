@@ -11,9 +11,9 @@ quitting.
 What must stay true:
 
 - AppKit's question before every orderly end, -applicationShouldTerminate:,
-  reaches OrderlyQuit, which answers "later", stops the incoming import, the
-  listeners and the background threads, waits for the import, and only then
-  replies;
+  reaches OrderlyQuit, which answers "later", drains the incoming import and
+  only then stops the listeners and background threads. A timeout reopens
+  admission and refuses termination before any irreversible stop;
 - the stops are the same, in the same order and made once, whether the Quit
   command, an Apple event of a person or the end of the session asked; the end
   of the session puts no question;
@@ -91,11 +91,13 @@ check(rest == ['quit.agree()', 'NSApp.terminate(sender)', 'quit.withdrawAgreemen
       "the rest of quitting has something other than AppKit's own termination, agreed beforehand")
 # One copy of each stop, in what OrderlyQuit is given.
 work = body(lifecycle, 'private func makeQuit() -> OrderlyQuit')
-for stop in ('databaseIngest.stop()', '.stopListeners(before:', 'cleanupFinishedThreads(nil)', 'waitUntilIdle(before:',
+for stop in ('databaseIngest.stopScheduler()', '.stopListeners(before:', 'cleanupFinishedThreads(nil)', 'waitUntilIdle(before:',
              'NSApp.reply(toApplicationShouldTerminate:'):
     check(lifecycle.count(stop) == 1 and stop in work, '%s is not made in one place, the stops given to OrderlyQuit' % stop)
-check('agrees: { [unowned self] asking in BrowserQuitAgreement(browser: self.browser).given(asking: asking) }' in work,
-      'the questions of quitting are not those of the database window')
+check('BrowserQuitAgreement(browser: self.browser).allowsQuit(asking: asking)' in body(work, 'agrees:')
+      and 'BrowserQuitAgreement(browser: self.browser).closeViewersAndDetachDatabase()' in body(work, 'begin:')
+      and 'stopScheduler()' in body(work, 'begin:'),
+      'quitting must keep the database and scheduler until the readers have left')
 check('drawsImages: { draws in ImageDrawingPause.set(!draws) }' in work,
       'quitting does not stop the image views from drawing')
 check('if !self.drawing || ImageDrawingPause.isOn { return }' in body(source_text('DCMView+Drawing'), 'open override func draw(_ r: NSRect)'),
@@ -111,7 +113,9 @@ request = body(order, 'func request(_ route: QuitRoute) -> Answer')
 check('work.agrees' not in request and 'work.begin' not in request,
       "something is done inside AppKit's question, where a modal loop may hold the main queue")
 window = (root / 'Horos/Sources/BrowserController+Window.swift').read_text()
-agreement = body(source_text('BrowserQuitAgreement'), 'func given(asking: Bool) -> Bool')
+agreement = body(source_text('BrowserQuitAgreement'), 'func allowsQuit(asking: Bool) -> Bool')
+check(all(action not in agreement for action in ('closeAllWindows()', 'closeViewersAndDetachDatabase()', 'browser.database = nil')),
+      'an agreement that can still be withdrawn closes viewers or detaches the database')
 check(statements(body(window, 'func shouldTerminate(_ sender: Any!) -> Bool')) == ['BrowserQuitAgreement(browser: self).given(asking: true)'],
       '-[BrowserController shouldTerminate:] no longer asks as before')
 check(len(re.findall(r'\bif asking && ', agreement)) == 2 and agreement.count('runModal()') + agreement.count('runInformational(') == 2,
@@ -206,12 +210,15 @@ final class Record: @unchecked Sendable {
     /// What the image views were told, in order: false to stop drawing.
     var draws: [Bool] = []
 
-    init() {
+    let gate = IncomingImportGate()
+    init(shortWait: Bool = false) {
         let record = record
+        let gate = gate
         quit = OrderlyQuit(work: OrderlyQuit.Work(
             agrees: { [unowned self] asking in record.add(asking ? "ask" : "agree without asking"); return agreement },
             begin: { record.add("begin") },
-            stopImports: { record.add("stop imports") },
+            stopImports: { gate.stop(); record.add("stop imports") },
+            resumeImports: { gate.reopen(); record.add("resume imports") },
             stopListeners: { [unowned self] deadline in
                 record.add("stop listeners")
                 listenerDeadline = deadline
@@ -234,10 +241,10 @@ final class Record: @unchecked Sendable {
                 if Thread.isMainThread { waitsOnMain = true }
                 return threadCounts.removeFirst()
             },
-            waitForImports: { [unowned self] _ in
+            waitForImports: { [unowned self] deadline in
                 record.add("wait for imports")
                 if Thread.isMainThread { waitsOnMain = true }
-                return true
+                return gate.waitUntilIdle(before: shortWait ? Date(timeIntervalSinceNow: 0.05) : deadline)
             },
             end: { record.add("end") },
             reply: { [unowned self] terminate in
@@ -261,8 +268,33 @@ final class Record: @unchecked Sendable {
     }
 }
 
-let stops = ["begin", "stop imports", "stop listeners", "cancel threads", "cancel threads", "cancel threads",
-             "wait for imports", "end", "reply yes"]
+let stops = ["stop imports", "wait for imports", "begin", "stop listeners",
+             "cancel threads", "cancel threads", "cancel threads", "end", "reply yes"]
+
+for route in [QuitRoute.person, .sessionEnd] {
+    // Hold the admission of a synchronous read even after cancellation.
+    let scenario = Scenario(shortWait: true)
+    let gate = scenario.gate
+    let readers = (0..<5).map { _ in Thread {} }
+    let held = readers.map { gate.admit(cancelling: $0)! }
+    expect(scenario.quit.request(route) == .later, "no wait for the reader")
+    scenario.serveUntilReply()
+    let actions = scenario.record.all.filter { !$0.hasPrefix("log:") }
+    let agreement = route == .person ? "ask" : "agree without asking"
+    expect(actions == [agreement, "stop imports", "wait for imports", "resume imports", "reply no"],
+           "a timed out read allowed teardown: \(actions)")
+    expect(!scenario.waitsOnMain && readers.allSatisfy { $0.isCancelled }, "readers not cancelled off the wait path")
+    expect(scenario.quit.phase == .idle && scenario.draws == [false, true], "could not resume after timeout")
+    expect(gate.isImporting && !gate.isStopped, "the old admissions were forgotten or the gate stayed closed")
+    if let next = gate.admit(cancelling: Thread {}) { gate.leave(next) }
+    else { expect(false, "cannot import after refusing to quit") }
+    held.forEach { gate.leave($0) }
+    expect(scenario.quit.request(route) == .later, "cannot retry quit")
+    scenario.serveUntilReply()
+    expect(scenario.replies == 2 && scenario.quit.phase == .stopped && gate.isStopped && !gate.isImporting,
+           "the retry must terminate exactly once with an idle closed gate")
+    expect(scenario.record.all.suffix(stops.count).elementsEqual(stops), "retry skipped a stop")
+}
 
 do { // a quit Apple event of a person: the Dock, a script
     let scenario = Scenario()
@@ -355,6 +387,7 @@ with tempfile.TemporaryDirectory() as folder:
     folder = Path(folder)
     (folder / 'main.swift').write_text(driver)
     build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', str(root / 'Horos/Sources/OrderlyQuit.swift'),
+                            str(root / 'Horos/Sources/IncomingImportGate.swift'),
                             str(root / 'Horos/Sources/MainActorCallbacks.swift'),
                             str(folder / 'main.swift'), '-o', str(folder / 'check')], capture_output=True, text=True)
     check(build.returncode == 0, 'OrderlyQuit.swift and its driver compile\n' + build.stderr[-3000:])

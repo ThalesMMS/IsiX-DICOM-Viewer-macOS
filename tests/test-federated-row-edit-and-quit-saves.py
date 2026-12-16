@@ -66,7 +66,7 @@ check(selection.count('if FederatedStudySearch.database(of: item, shown: databas
       'editing or tracking a cell asks the database shown, not the row\'s')
 
 agreement = member((ROOT / 'Horos/Sources/BrowserQuitAgreement.swift').read_text(encoding='utf-8'),
-                   '    func given(asking: Bool) -> Bool {')
+                   '    func closeViewersAndDetachDatabase() {')
 closed, shown = agreement.find('ViewerController.closeAllWindows()'), agreement.find('_ = shown?.save(nil)')
 others = agreement.find('FederatedStudySearch.saveOrigins(of: (browser.horos_outlineViewArray ?? []) '
                         '+ (browser.horos_originalOutlineViewArray ?? []),')
@@ -76,14 +76,14 @@ check('let shown = browser.horos_databaseIvar' in agreement and 0 <= closed < sh
       'database shown is let go')
 check('besides: shown)' in agreement[others:gone], 'quitting saves the database shown twice')
 held = agreement.find('FederatedStudySearch.saveOpenDatabases(besides: shown)')
-check(others < held < gone and held < agreement.find('if asking && '),
+check(others < held < gone,
       'quitting does not save the open databases no row of the list is of')
 every = member(search, '    @MainActor static func saveOpenDatabases(besides shown: DicomDatabase?) {')
 check('in DicomDatabase.allDatabases() ?? []' in every
       and 'where database !== shown && database.isLocal() && database.managedObjectContext?.hasChanges == true {' in every
       and '_ = database.save(nil)' in every,
       'the open databases saved at the end are not the local ones with changes, other than the one shown')
-check(others < agreement.find('if asking && '),
+check('if asking' not in agreement,
       'the databases of the rows are saved only when a question of quitting is answered')
 
 if failures:

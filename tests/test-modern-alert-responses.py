@@ -115,15 +115,15 @@ def swift_method(signature):
 
 # What -shouldTerminate: asks is BrowserQuitAgreement.swift; it runs against
 # peers with the real alert bridge (HorosAlertPanel.m).
-window_source = (root / 'Horos/Sources/BrowserQuitAgreement.swift').read_text()
-def window_method(signature):
-    start = window_source.index(signature)
-    opening = window_source.index('{', start)
+def window_method(file, signature):
+    source = (root / 'Horos/Sources' / file).read_text()
+    start = source.index(signature)
+    opening = source.index('{', start)
     depth, end = 1, opening + 1
     while depth:
-        depth += {'{': 1, '}': -1}.get(window_source[end], 0)
+        depth += {'{': 1, '}': -1}.get(source[end], 0)
         end += 1
-    return window_source[start:end]
+    return source[start:end]
 
 browser_program = r'''
 import AppKit
@@ -133,12 +133,17 @@ nonisolated(unsafe) var answer = NSApplication.ModalResponse.alertFirstButtonRet
 nonisolated(unsafe) var threadCount = 0
 nonisolated(unsafe) var drainDuringAlert = false
 nonisolated(unsafe) var modalCalls = 0
+nonisolated(unsafe) weak var lastFrame: NSView?
 let run: @convention(block) (NSAlert) -> NSApplication.ModalResponse = { alert in
     modalCalls += 1
     MainActor.assumeIsolated {
         check(alert.messageText == "Background Operations", "title")
         check(alert.informativeText.contains("will be cancelled"), "message")
         check(alert.buttons.map { $0.title } == ["Cancel", "Quit"], "buttons")
+        lastFrame = alert.window.contentView?.superview
+        check(lastFrame != nil, "missing alert frame")
+        // Model a temporary AppKit reference held until the current pool drains.
+        _ = Unmanaged.passRetained(alert).autorelease()
     }
     if drainDuringAlert { threadCount = 0 }
     return answer
@@ -149,7 +154,10 @@ final class DatabasePeer: NSObject {
     var saves = 0
     func save(_ error: Any?) -> Bool { saves += 1; return true }
 }
-enum ViewerController { static func closeAllWindows() {} }
+@MainActor enum ViewerController {
+    static var closures = 0
+    static func closeAllWindows() { closures += 1 }
+}
 final class ThreadsManager: NSObject {
     nonisolated(unsafe) static let manager = ThreadsManager()
     static func `default`() -> ThreadsManager? { manager }
@@ -185,6 +193,14 @@ enum FederatedStudySearch {
 }
 typealias BrowserController = BrowserPeer
 METHOD
+@MainActor final class LifecyclePeer {
+    let browser: BrowserController
+    init(_ browser: BrowserController) { self.browser = browser }
+    func agree() -> Bool {
+        let agrees: (Bool) -> Bool = AGREEMENT
+        return agrees(true)
+    }
+}
 MainActor.assumeIsolated {
     _ = NSApplication.shared
     let database = DatabasePeer()
@@ -198,6 +214,8 @@ MainActor.assumeIsolated {
         let result = BrowserQuitAgreement(browser: browser).given(asking: true)
         check(result == (scenario != 0), "result")
         check(browser.detached == before + (scenario != 0 ? 1 : 0), "detached")
+        check(ViewerController.closures == browser.detached, "cancel closed the viewers")
+        check(database.saves == browser.detached, "cancel saved the database")
         check(modalCalls == calls + (scenario != 2 ? 1 : 0), "asked")
     }
     // The end of the session puts no question: the operations are given up,
@@ -210,18 +228,34 @@ MainActor.assumeIsolated {
     check(BrowserQuitAgreement(browser: browser).given(asking: false), "result without asking")
     check(browser.detached == before + 1, "detached without asking")
     check(modalCalls == calls, "asked at the end of the session")
-    check(database.saves == 5, "saved")
+    check(database.saves == 4 && ViewerController.closures == 4, "saved and closed")
     // Each time, after the database shown: the rows listed and those a filter set aside.
-    check(originSaves.count == 5 && originSaves.allSatisfy { $0.rows == 3 && $0.shownSavedFirst }, "databases of the rows saved")
-    check(openSaves == [1, 2, 3, 4, 5], "the other open databases saved, each time after those of the rows")
+    check(originSaves.count == 4 && originSaves.allSatisfy { $0.rows == 3 && $0.shownSavedFirst }, "databases of the rows saved")
+    check(openSaves == [1, 2, 3, 4], "the other open databases saved, each time after those of the rows")
     // Before the database window exists there is nothing to ask, close or save.
     let asked = modalCalls
     check(BrowserQuitAgreement(browser: nil).given(asking: true), "result with no database window")
     check(BrowserQuitAgreement(browser: nil).given(asking: false), "result with no database window, not asking")
-    check(modalCalls == asked && database.saves == 5 && originSaves.count == 5 && openSaves.count == 5, "asked or saved with no database window")
+    check(modalCalls == asked && database.saves == 4 && originSaves.count == 4 && openSaves.count == 4, "asked or saved with no database window")
+    // On a regular quit the import can still time out after the agreement.
+    browser.database = database
+    threadCount = 1
+    answer = .alertSecondButtonReturn
+    let regular = BrowserQuitAgreement(browser: browser)
+    let lifecycle = LifecyclePeer(browser)
+    autoreleasepool {
+        check(lifecycle.agree(), "regular quit refused after agreement")
+        check(lastFrame == nil, "background alert frame still alive entering the termination loop")
+    }
+    check(browser.database === database && database.saves == 4 && ViewerController.closures == 4, "timed-out quit would lose the viewer or database")
+    threadCount = 0
+    regular.closeViewersAndDetachDatabase()
+    check(browser.database == nil && ViewerController.closures == 5 && database.saves == 5, "drained quit did not close and save once")
+    check(originSaves.count == 5 && openSaves.last == 5, "drained quit did not save the other databases")
     print("PASS: actual Browser termination Cancel/Quit/no-threads/drained-thread guards, and no question at the end of the session")
 }
-'''.replace('METHOD', window_method('@MainActor struct BrowserQuitAgreement'))
+'''.replace('METHOD', window_method('BrowserQuitAgreement.swift', '@MainActor struct BrowserQuitAgreement')).replace(
+    'AGREEMENT', window_method('ApplicationLifecycle.swift', 'agrees: { [unowned self] asking in').removeprefix('agrees: '))
 
 # The rebuild runs in Swift against peers; an Objective-C trampoline catches
 # the exception a refused rebuild raises, which Swift cannot.

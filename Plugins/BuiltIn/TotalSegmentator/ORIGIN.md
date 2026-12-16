@@ -3,7 +3,7 @@
 | | |
 | --- | --- |
 | Source | https://github.com/ThalesMMS/IsiX-TotalSegmentator-Plugin, branch `main` |
-| Revision | `a807fe822150bc049a79e2d663767b38744ff05c` (2026-12-08) |
+| Revision | `004f0996595230068ef0c6c4686e4934ba39dc22` (2026-12-16) |
 | Licence | LGPL-3.0-only (`LICENSE`, `COPYING.LESSER` and `COPYING` of the repository) |
 | Copyright | 2026 Thales Matheus Mendonça Santos |
 
@@ -26,7 +26,8 @@ universal as the application is. The x86_64 slice is the plugin's own sources
 without the engine: on an Intel Mac, or under Rosetta, its command says that
 TotalSegmentator needs Apple silicon. The bundle carries the licence texts of
 the plugin, the engine, MLX, mlx-swift and swift-numerics, and its licences
-window shows them with those of the downloaded models.
+window lists each distinct licence and notice of the downloaded models
+with the dataset numbers it covers.
 
 The models are downloaded from the releases of
 https://github.com/ThalesMMS/TotalSegmentator-MLX into the application's

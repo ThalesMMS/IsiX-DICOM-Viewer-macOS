@@ -203,6 +203,7 @@ extension BrowserController {
     /// list, the toolbar, the menus, Bonjour, the split views.
     private func wireViews(savedFrame: NSRect) {
         let center = NotificationCenter.default
+        horos_thumbnailsScrollView?.constrainThumbnailScrolling()
         center.addObserver(self, selector: #selector(previewMatrixScrollViewFrameDidChange(_:)), name: NSView.frameDidChangeNotification, object: horos_thumbnailsScrollView)
         previewMatrixScrollViewFrameDidChange(nil)
 
